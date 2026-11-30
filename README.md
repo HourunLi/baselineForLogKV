@@ -104,7 +104,7 @@ python -m lla_bench.unused.prepare_ruler_datasets --lengths 512k,1m \
 
 作者代码的训练配置为 **16,384 token、15 级读出**。超出此范围时继续执行二进制进位，每个新增层级使用当前 token 对最深已训练层的读出权重。结果 JSON 记录 `level_extrapolation=share_deepest_trained_lambda`。SSM 没有旋转位置编码，YaRN 只适用于对照侧。六档目标窗口均超过作者的训练配置。每个请求按实际进入模型的 token 数记录 `extrapolated_read_levels`，运行汇总给出实际越过训练层级的请求数。
 
-JSON、评分 CSV、压缩明细 CSV 与速度 XLSX 沿用参考导出。速度包含 TTFT、prefill/decode 吞吐、每 token 解码耗时、生成及打分吞吐。CUDA 峰值同时记录 allocated/reserved，使用相同的请求同步及重置边界。PyTorch 实现的数值顺序和速度与作者的融合 CUDA/Triton kernel 有差异。
+评测直接在终端打印任务得分、压缩和速度，详细结果保存在 JSON 中。速度包含 TTFT、prefill/decode 吞吐、每 token 解码耗时、生成及打分吞吐。CUDA 峰值同时记录 allocated/reserved，使用相同的请求同步及重置边界。PyTorch 实现的数值顺序和速度与作者的融合 CUDA/Triton kernel 有差异。
 
 ## 论文汇总表
 
@@ -117,7 +117,7 @@ python -m lla_bench.summary --model HAttention hattention.log \
 ```
 
 
-每个结果另有 `*.summary.csv`。它逐行保留 lm-eval 返回的任务、组、指标、filter 和标准误，包括 RULER 各长度、逐轮准确率、PPL、bits/byte 及 LongBench 各任务的评分。旧版 `*.csv` 保留主线使用的两列格式。速度 XLSX 依实际 prompt 长度分桶，覆盖 32K 至 1M 和超出 1M 的生成边界。单条日志包含样本编号，可关联打分、截断和缓存明细。
+完整 JSON 保留逐任务指标、分组、标准误及资源明细。单条日志包含样本编号，可关联打分、截断和缓存明细。
 
 同一命令可以从两侧的完整结果重新导出这些指标。参数使用带时间戳的结果 JSON，每次读取一个文件。相同窗口和阶段的结果应对照其 `inputs/text_set_sha256`，该摘要取自 lm-eval 的文档编号、filter 和文档、提示、答案哈希。摘要不同的两组结果可作任务级比较，逐样本比较需要相同输入；分词和截断还需结合实际长度明细。
 

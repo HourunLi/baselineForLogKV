@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import re
-import csv
 import glob
 import json
 import builtins
@@ -374,49 +373,6 @@ class SafeJSONEncoder(json.JSONEncoder):
         return super().default(obj)
 
 
-def extract_results_to_csv(results: dict, benchmark: str, output_path: Path) -> None:
-    """
-    从 results 中提取各数据集的 acc 或 acc_norm 数值，输出为 CSV 文件。
-    - HellaSwag 数据集：提取 acc_norm,none
-    - 其他数据集：提取 acc,none
-    """
-    csv_rows = []
-    tasks = benchmark.split(",") if benchmark != "debug" else ["piqa"]
-
-    results_data = results.get("results", {})
-
-    for task in tasks:
-        task = task.strip()
-        task_results = results_data.get(task, {})
-
-        # HellaSwag 使用 acc_norm，其他使用 acc
-        if task.lower() in ["hellaswag", "arc-c", "openbookqa"]:
-            metric_key = "acc_norm,none"
-            metric_name = "acc_norm"
-        else:
-            metric_key = "acc,none"
-            metric_name = "acc"
-
-        value = task_results.get(metric_key, None)
-
-        csv_rows.append({
-            "dataset": task,
-            # "metric": metric_name,
-            "value": value,
-        })
-
-    # 写入 CSV
-    csv_file = output_path.with_suffix(".csv")
-    try:
-        with open(csv_file, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=["dataset", "value"])
-            writer.writeheader()
-            writer.writerows(csv_rows)
-        print(f"📊 CSV 结果已保存到: {csv_file}")
-    except Exception as e:
-        print(f"❌ 保存 CSV 失败: {e}")
-
-
 import datasets.config as _hf_datasets_config
 import huggingface_hub.constants as _hf_hub_constants
 
@@ -436,8 +392,6 @@ except Exception:
 import dataclasses
 
 from lla_bench.model import HAttentionLM, HConfig
-from lla_bench.report import write_summary
-from lla_bench.long_eval_plan import LENGTHS
 from lla_bench.litgpt.tokenizer import Tokenizer
 from lm_eval import evaluator
 from lm_eval.api.model import LM
@@ -1668,7 +1622,7 @@ def main(
             [{"generation": lm_model.gen_metrics, "scoring": lm_model.ppl_metrics}], tag="inference speed",
         )
 
-        # 落盘阶段：只有 rank 0 写文件（建目录、写 json/csv/xlsx）。其它 rank 什么都
+        # 落盘阶段：只有 rank 0 写文件（建目录、写 JSON）。其它 rank 什么都
         # 不做，直接到下面的 barrier 等 rank 0 写完 —— 各 rank 同时往共享盘写同名文件
         # 会互相截断，而 mkdir/exists 各判各的又会引入分支不一致。
         if _is_main():
@@ -1727,7 +1681,9 @@ def main(
 
             # 🌟 第二步：打印表格
             from lm_eval.utils import make_table
-            print(make_table(results))
+            print(make_table(results), flush=True)
+            if results.get("groups"):
+                print(make_table(results, "groups"), flush=True)
 
             # 🌟 第三步：如果指定了输出路径，保存完整的JSON输出
             if output_path is not None:
@@ -1759,7 +1715,7 @@ def main(
                     "prefill_chunk_size": lm_model._prefill_chunk(),
                     "package_versions": {pkg: version(pkg) for pkg in
                                          ("torch", "lm-eval", "datasets", "transformers", "huggingface-hub",
-                                          "tokenizers", "numpy", "pyarrow", "pandas", "xlsxwriter")},
+                                          "tokenizers", "numpy", "pyarrow", "pandas")},
                     "inference_mlp_chunk_size": lm_model.config.inference_mlp_chunk_size,
                     "cache_budget": lm_model.cache_budget,
                     "kv_compression": compression_report,
@@ -1775,15 +1731,6 @@ def main(
                     output_file = base / f"eval_results_{ts}.json"
                 output_file.parent.mkdir(parents=True, exist_ok=True)
 
-                if compression_samples:
-                    compression_csv = output_file.with_suffix(".kv_compression.csv")
-                    columns = list(dict.fromkeys(key for row in compression_samples for key in row))
-                    with open(compression_csv, "w", encoding="utf-8", newline="") as f:
-                        writer = csv.DictWriter(f, fieldnames=columns)
-                        writer.writeheader()
-                        writer.writerows(compression_samples)
-                    print(f"📊 KV 槽位压缩明细已保存至 {compression_csv}")
-
                 try:
                     with open(output_file, "w", encoding="utf-8") as f:
                         json.dump(json_output, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
@@ -1797,46 +1744,6 @@ def main(
                         print(f"✅ 完整结果已以备用方案保存到: {output_file}")
                     except Exception as e2:
                         print(f"❌ 备用方案也失败了: {e2}")
-
-                with output_file.with_suffix(".summary.csv").open("w", encoding="utf-8", newline="") as stream:
-                    write_summary(stream, output_file.name, json_output)
-
-                # 🌟 第四步：保存推理时延 xlsx
-                inference_xlsx = output_file.with_suffix(".inference_metrics.xlsx")
-                try:
-                    import pandas as pd
-                    with pd.ExcelWriter(inference_xlsx) as writer:
-                        pd.DataFrame([
-                            {"request_type": kind,
-                             "inference_mlp_chunk_size": lm_model.config.inference_mlp_chunk_size,
-                             **inference_summary[kind]}
-                            for kind in ("generation", "scoring")
-                        ]).to_excel(writer, sheet_name="speed_summary", index=False)
-                        if gen_metrics:
-                            gen_df = pd.DataFrame(gen_metrics)
-                            gen_df.to_excel(writer, sheet_name="generate_until", index=False)
-                            # 按 prompt 长度分桶统计
-                            gen_df["prompt_bucket"] = pd.cut(gen_df["prompt_len"],
-                                bins=[0, 1024, 4096, 8192, 16384, *LENGTHS.values(), float("inf")],
-                                labels=["0-1K", "1K-4K", "4K-8K", "8K-16K", "16K-32K", "32K-64K",
-                                        "64K-128K", "128K-256K", "256K-512K", "512K-1M", ">1M"],
-                                include_lowest=True)
-                            summary = pd.DataFrame([
-                                {"prompt_bucket": str(bucket), **summarize_inference_metrics(
-                                    rows.to_dict("records"), [],
-                                )["generation"]}
-                                for bucket, rows in gen_df.groupby("prompt_bucket", observed=True)
-                            ])
-                            summary.to_excel(writer, sheet_name="gen_by_bucket", index=False)
-                        if ppl_metrics:
-                            ppl_df = pd.DataFrame(ppl_metrics)
-                            ppl_df.to_excel(writer, sheet_name="loglikelihood", index=False)
-                    print(f"📊 推理时延指标已保存至 {inference_xlsx}")
-                except Exception as e:
-                    print(f"⚠️ 推理时延 xlsx 保存失败: {e}")
-
-                # 🌟 第五步：生成 CSV 结果文件
-                extract_results_to_csv(results, benchmark, output_file)
 
         eval_done = True
     finally:
