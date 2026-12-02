@@ -11,6 +11,7 @@ import sys
 import yaml
 
 from ._vendor.niahlogkv import long_eval_plan as reference
+from .logkv_budget import WIDTHS, logkv_budget_bytes
 from .config import BASELINE_ROOT
 from .evaluate import BACKENDS, check_environment, configure_environment, run_evaluation, runtime_environment
 
@@ -60,7 +61,9 @@ def run_stage(args, row, config, model, tokenizer, output):
 
     os.environ["EVAL_OPTIONAL_TASKS"] = ",".join(row["optional"])
     options = dict(args.chunkkv_options)
-    if "kv_capacity_per_layer" in row:
+    if "kv_budget_bytes" in row:
+        options.update(budget="bytes", budget_bytes=row["kv_budget_bytes"])
+    elif "kv_capacity_per_layer" in row:
         options["budget"] = row["kv_capacity_per_layer"]
     needs_metadata = any(task.startswith(("niah_", "ruler_", "long_ppl", "infinitebench"))
                          for task in row["benchmark"].split(","))
@@ -92,7 +95,7 @@ def run_stage(args, row, config, model, tokenizer, output):
                         evaluation_code={str(p.relative_to(ROOT)): file_sha256(p) for p in ROOT.rglob("*")
                                          if p.is_file() and "__pycache__" not in p.parts},
                         compatibility_code={p: file_sha256(Path(__file__).with_name(p)) for p in
-                                            ("niah.py", "evaluate.py", "semanticlogkv_eval.py")},
+                                            ("niah.py", "evaluate.py", "semanticlogkv_eval.py", "logkv_budget.py")},
                         versions={p: importlib.metadata.version(p) for p in
                                   ("torch", "lm-eval", "datasets", "transformers", "tokenizers", "pyarrow")},
                         cache={k: os.getenv(k) for k in ("HF_HOME", "HF_DATASETS_CACHE", "HF_HUB_CACHE",
@@ -125,6 +128,11 @@ def main():
     parser.add_argument("--limit", type=int, default=os.getenv("LIMIT"))
     parser.add_argument("--long-limit", type=int, default=os.getenv("LONG_EVAL_LIMIT") or 100)
     parser.add_argument("--output", type=Path)
+    budget_source = parser.add_mutually_exclusive_group()
+    budget_source.add_argument("--logkv-budget-k", type=int, choices=tuple(WIDTHS),
+                               help="Match the Qwen3-8B LogKV v2 real-int8 cache at each selected window")
+    budget_source.add_argument("--logkv-budget-result", type=Path,
+                               help="Match cache_budget.persistent_cache_bytes from one Qwen3-8B LogKV evaluation JSON")
     parser.add_argument("--print-config", action="store_true")
     parser.add_argument("--stage", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--job-config", type=Path)
@@ -139,7 +147,7 @@ def main():
         if not isinstance(job, dict) or job.get("protocol") != "niahLogKV":
             parser.error("expected protocol: niahLogKV in job YAML")
         cli_fields = ("backend", "model_size", "reference", "lengths", "suites", "limit", "long_limit", "output")
-        unknown = set(job) - set(cli_fields) - {"protocol", "base_checkpoint", "cpt_checkpoint", "chunkkv", "main", "budget_by_length"}
+        unknown = set(job) - set(cli_fields) - {"protocol", "base_checkpoint", "cpt_checkpoint", "chunkkv", "main", "budget_by_length", "logkv_budget_k"}
         if unknown:
             parser.error(f"unknown job fields: {sorted(unknown)}")
         for field in cli_fields:
@@ -172,6 +180,22 @@ def main():
                                 prefill_chunk_size=config["log_kv_prefill_block"], budget="logkv")
     args.chunkkv_options.update(tuning)
     budgets = job.get("budget_by_length")
+    k = args.logkv_budget_k if args.logkv_budget_k is not None else (job.get("logkv_budget_k") if args.backend == "chunkkv" else None)
+    if args.backend == "chunkkv" and args.model_size == "8b" and k is None and budgets is None:
+        k = 12
+    if k is not None or args.logkv_budget_result is not None:
+        if args.backend != "chunkkv" or args.model_size != "8b":
+            parser.error("LogKV v2 byte matching requires the 8B chunkkv backend")
+        if k is not None and k not in WIDTHS:
+            parser.error("logkv_budget_k must be 12, 24 or 48")
+        if budgets is not None:
+            parser.error("Use either a LogKV byte budget or budget_by_length")
+        try:
+            for row in rows:
+                row["kv_budget_bytes"] = logkv_budget_bytes(row["config_overrides"]["block_size"], k or 12,
+                                                           args.logkv_budget_result)
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            parser.error(f"Invalid LogKV budget: {error}")
     if budgets is not None and args.backend == "chunkkv":
         if not isinstance(budgets, dict):
             parser.error("budget_by_length must map nominal context lengths to KV capacities")
@@ -194,6 +218,10 @@ def main():
     model = str((args.model or Path(default_checkpoint)).resolve())
     tokenizer = str((args.tokenizer or Path(config["ckpt_dir"])).resolve())
     output = (args.output or BASELINE_ROOT/"outputs/niahlogkv"/args.model_size/args.reference/args.backend).resolve()
+    if args.logkv_budget_result is not None:
+        output = output / f"matched-{args.logkv_budget_result.stem}"
+    elif k is not None:
+        output = output / f"logkv-v2-int8-k{k}"
     if args.print_config:
         print(json.dumps(dict(checkpoint=model, weight_role=args.weight_role, tokenizer=tokenizer, backend=args.backend,
                               reference_config=config, chunkkv=args.chunkkv_options, output=str(output), stages=rows), indent=2))

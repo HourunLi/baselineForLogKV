@@ -1,5 +1,22 @@
 # ChunkKV baseline（`chunkKV` 分支）
 
+## 与 Qwen3-8B LogKV v2 对齐常驻缓存字节
+
+按同一评测窗口的实体 int8 LogKV v2 已注册缓存字节给 baseline 定预算。默认 K=12、B′=695。
+可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 选择另外两组。下例评测 256K、K=24。
+
+```bash
+bash majob.sh configs/chunkkv/jobs/chunkkv_8b.yaml --lengths 256k --no-main --logkv-budget-k 24
+```
+
+如需对齐某一次运行，在单一窗口的命令中用 `--logkv-budget-result` 加该次 LogKV 结果 JSON 的路径。
+匹配读取 `cache_budget.persistent_cache_bytes` 并校验 Full KV 窗口和参考字节。Streaming ChunkKV 每条保留位置另计每层一份 int64 位置。容量向下取整到跨 36 层的完整位置。
+
+在结果的 `cache_budget` 核对 baseline 的 `persistent_cache_bytes`、参考的
+`reference_logkv_bytes` 和整数容量取整余量 `unused_reference_bytes`。
+对照质量时固定同一权重、tokenizer、窗口和样本。整卡 CUDA 峰值另行记录。
+
+
 ## niahLogKV 同缓存预算评测
 
 当前完整评测采用 `HourunLi/LogKV` 的 `niahLogKV@a126a1b`。ChunkKV 默认加载原始 Qwen3-1.7B-Base。LogKV 和它的 dense 同权重对照加载该规模的 gamma CPT checkpoint。`--model-size 8b` 同样按后端选择 8B Base 或 8B CPT。正式对照使用流式 ChunkKV，逐层常驻 K/V 和位置索引一并计入预算。六档长度、YaRN、任务、生成与评分接口随仓库提供。

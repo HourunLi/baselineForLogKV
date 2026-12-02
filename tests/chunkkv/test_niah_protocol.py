@@ -1,6 +1,7 @@
 """Regression tests for the niahLogKV entry point, its persistent storage and the reference request API."""
 import copy
 import json
+from pathlib import Path
 import subprocess
 import sys
 
@@ -29,16 +30,20 @@ def test_default_plan_and_length_specific_tasks():
         assert ("ruler_qa_squad" in rows[f"long{label}/niah"]["benchmark"]) == (power <= 2)
 
 
-def test_reference_harness_requests_and_fixed_storage(checkpoint, monkeypatch):
+@pytest.mark.parametrize("explicit_bytes", [False, True])
+def test_reference_harness_requests_and_fixed_storage(checkpoint, monkeypatch, explicit_bytes):
     from chunkkv._vendor.niahlogkv import eval as ref
     from chunkkv.semanticlogkv_eval import compression_snapshot, make_chunkkv_lm
 
-    cls = make_chunkkv_lm(ref, options(budget="logkv", streaming=True, prefill_chunk_size=12))
     common = dict(device="cpu", config_overrides={"block_size": 128}, tokenizer_dir=str(checkpoint), **LOGKV)
-    lm = cls(str(checkpoint), **common)
     oracle = ref.LogKVLM(str(checkpoint), **common)
     oracle._set_eval_cache()
     target = oracle.cache_budget["persistent_cache_bytes"]
+    tuning = options(budget="bytes" if explicit_bytes else "logkv", streaming=True, prefill_chunk_size=12)
+    if explicit_bytes:
+        tuning["budget_bytes"] = target
+    cls = make_chunkkv_lm(ref, tuning)
+    lm = cls(str(checkpoint), **common)
     budget = lm.cache_budget
     assert 0 <= target - budget["persistent_cache_bytes"] < budget["bytes_per_entry"]
     assert budget["reference_logkv_bytes"] == target
@@ -75,8 +80,8 @@ def test_checkpoint_defaults_and_override(size, backend, tmp_path):
     command = [sys.executable, "-m", "chunkkv.niah", "--print-config", "--backend", backend, "--model-size", size]
     cfg = json.loads(subprocess.check_output(command))
     source = cfg["reference_config"]
-    assert cfg["tokenizer"] == source["ckpt_dir"].rstrip("/")
-    assert cfg["checkpoint"] == (cfg["tokenizer"] if backend == "chunkkv" else source["save_path"])
+    assert cfg["tokenizer"] == str(Path(source["ckpt_dir"]).resolve())
+    assert cfg["checkpoint"] == (cfg["tokenizer"] if backend == "chunkkv" else str(Path(source["save_path"]).resolve()))
     assert cfg["weight_role"] == ("base" if backend == "chunkkv" else "cpt")
     override = json.loads(subprocess.check_output(command + ["--model", str(tmp_path)]))
     assert (override["checkpoint"], override["weight_role"], override["tokenizer"]) == (

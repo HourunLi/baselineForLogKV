@@ -12,6 +12,7 @@ lengths:
 - 128k
 - 256k
 long_limit: 100
+logkv_budget_k: 12
 chunkkv:
   chunk_size: 10
   window_size: 64
