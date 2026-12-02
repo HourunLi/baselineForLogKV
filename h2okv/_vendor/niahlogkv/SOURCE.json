@@ -1,0 +1,27 @@
+{
+  "repository": "https://github.com/HourunLi/LogKV",
+  "branch": "niahLogKV",
+  "commit": "a126a1b3a11262a5dea85c0416b57753a44e9c6f",
+  "license": "Apache-2.0",
+  "changes": [
+    "Private package imports and minimal litgpt exports",
+    "Configurable offline cache root",
+    "Strict checkpoint loading for same-weight comparisons",
+    "Normalize private import prefix only when fingerprinting upstream RULER generator source",
+    "Report the same dense KV denominator for reference and full attention backends",
+    "Resolve legacy LitGPT prompt style paths within the bundled package",
+    "Dispatch to project-owned streaming H2O after QK norm and RoPE, before dense KV expansion",
+    "Record evaluated backend and provenance in the reference result"
+  ],
+  "generator_sources": {
+    "ruler_patch.py": {
+      "upstream": "07a13cfb66e15b50a6fbaad631972f2e336cd413d98559e7c8b712d6812e061e",
+      "bundled": "54940d2b16030f072d177d767ff7cb59c2117a4de740cd0031c5d6ba6340d552"
+    },
+    "ruler_dataset_cache.py": {
+      "upstream": "23039e42bb98be62d71704b9aeea1a99bf42bdad216e3e6e3b05337e09a75328",
+      "bundled": "5da2065349934cdf95c60c26e78875ac8f5461e9215b84f1af2993511458bab5"
+    }
+  },
+  "packaging_source": "https://github.com/HourunLi/baselineForLogKV/tree/2d79e308e9879b4339aca70b8908580e1b24a533"
+}

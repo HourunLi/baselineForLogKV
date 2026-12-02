@@ -12,6 +12,11 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     echo "Default environment: conda torch218; set H2O_PYTHON to use an existing interpreter."
     exit 0
 fi
+FULL_PROTOCOL=0
+if [[ $# -gt 0 && -f "$1" ]] && grep -Eq '^protocol:[[:space:]]+niahlogkv' "$1"; then
+    FULL_PROTOCOL=1
+    set -- --config "$@"
+fi
 CONFIG_FILE=configs/qwen3_1.7b_32k_h2o.yaml
 if [[ $# -gt 0 && "$1" != -* ]]; then
     CONFIG_FILE=$1
@@ -21,6 +26,7 @@ fi
 # The formal protocol fixes tasks, NIAH lengths, window and offline data; only the
 # method, budget, output and a debugging --limit may be chosen here.
 for arg in "$@"; do
+    if (( FULL_PROTOCOL )); then break; fi
     case "$arg" in
         --suite|--suite=*|--tasks|--tasks=*|--eval-suites|--eval-suites=*|--include-path|--include-path=*|\
         --ruler-lengths|--ruler-lengths=*|--ruler-pretrained|--ruler-pretrained=*|\
@@ -37,6 +43,11 @@ if [[ -z "${H2O_PYTHON:-}" ]]; then
     H2O_PYTHON=$(python -c 'import sys; print(sys.executable)')
 fi
 set -u
+if (( FULL_PROTOCOL )); then
+    for arg in "$@"; do
+        if [[ "$arg" == --print-config ]]; then exec "$H2O_PYTHON" -m h2okv.niah "$@"; fi
+    done
+fi
 # Runtime settings of SemanticLogKV's eval.sh/majob.sh (commit 4fd97c7) on this platform. A training job's
 # default LD_LIBRARY_PATH can reach an older libcuda first; torch218's cu128 build needs these libraries first.
 # Its NVTE_*/CUDNN_PATH settings serve Transformer Engine, which this project does not use.
@@ -101,6 +112,11 @@ fi
 export KV_BASELINE_EXPECTED_WORLD_SIZE=$((NUM_NODES * GPUS_PER_NODE))
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 export NCCL_IB_TIMEOUT=${NCCL_IB_TIMEOUT:-22}
+
+if (( FULL_PROTOCOL )); then
+    export NPROC_PER_NODE="$GPUS_PER_NODE" MASTER_ADDR NODE_RANK EVAL_MASTER_PORT
+    exec "$H2O_PYTHON" -m h2okv.niah "$@"
+fi
 
 # The YAML's top-level context: key (32k when absent) picks the stages.
 CONTEXT=$(sed -n -E 's/^context:[[:space:]]*["'"'"']?([0-9a-z]+)["'"'"']?[[:space:]]*(#.*)?$/\1/p' "$CONFIG_FILE" | tail -n 1)

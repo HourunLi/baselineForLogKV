@@ -3,7 +3,7 @@
 ## 与 Qwen3-8B LogKV v2 对齐常驻缓存字节
 
 按同一评测窗口的实体 int8 LogKV v2 已注册缓存字节给 baseline 定预算。默认 K=12、B′=695。
-可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 选择另外两组。下例评测 256K、K=24。
+可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 将全套任务切换到另外两组预算。
 
 ```bash
 bash majob.sh configs/qwen3_8b_h2o.yaml --context 256k --logkv-budget-k 24
@@ -17,7 +17,7 @@ bash majob.sh configs/qwen3_8b_h2o.yaml --context 256k --logkv-budget-k 24
 对照质量时固定同一权重、tokenizer、窗口和样本。整卡 CUDA 峰值另行记录。
 
 
-本分支是一个**独立项目**：在 Qwen3 上实现 H2O（Heavy-Hitter Oracle），并按 SemanticLogKV 的数据集、请求接口和指标口径评测，用于横向对比。
+以下为旧版 1.7B 实验。本分支是一个**独立项目**：在 Qwen3 上实现 H2O（Heavy-Hitter Oracle），并按 SemanticLogKV 的数据集、请求接口和指标口径评测，用于横向对比。
 
 - H2O 的 prompt 压缩规则移植自 [KVCache-Factory](https://github.com/Zefan-Cai/KVCache-Factory)（MIT），见 [LICENSE](LICENSE)；可选的 decode 期淘汰按 [H2O 原实现](https://github.com/FMInference/H2O) 的 real-drop 策略自行实现。
 - 评测侧的模型、tokenizer、KV cache、生成、打分、指标和结果格式全部在本仓库实现。**不 import、不加载 litgpt / SemanticLogKV 的任何代码**，只依赖 PyTorch、tokenizers、lm-eval 等通用库。
