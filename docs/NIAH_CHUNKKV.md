@@ -26,8 +26,8 @@
 
 ## 评测内容与输出
 
-- 完整运行先跑原生 32K 主线的 49 个主入口及 20 个 NIAH 入口。主线 NIAH 按参考使用 1K–32K 六个长度。
-- 长度阶段按 32K、64K、128K、256K、512K、1M 分开，窗口均预留 1024，默认 YaRN 倍数为 1、2、4、8、16、32，32K 关闭缩放。每任务最多 100 条，主线已覆盖的 32K 项按参考计划去重。
+- `chunkkv_8b.yaml` 只运行六档长文本评测。1.7B 默认还跑原生 32K 主线，其中 49 个主入口及 20 个 NIAH 入口。主线 NIAH 使用 1K–32K 六个长度。
+- 长度阶段按 32K、64K、128K、256K、512K、1M 分开，窗口均预留 1024，默认 YaRN 倍数为 1、2、4、8、16、32，32K 关闭缩放。每任务最多 100 条，启用主线时，长文本阶段按参考计划去重已运行的 32K 项。
 - 各档支持 RULER、BABILong QA1–5、LongBench v2、多轮 NIAH、单点长文 PPL 和书籍 PPL 曲线。RULER 从 256K 起移除 SQuAD，512K/1M 使用参考的扩展生成协议。InfiniteBench 到 256K。书籍曲线各点预测末尾 4096 tokens。LongBench v2 使用各档截断上限，实际输入可短于档位。
 - 单独选 512K/1M 时，默认运行 RULER、BABILong、单点 PPL、书籍 PPL、多轮 NIAH 和 LongBench v2。8B 的默认任务全部必跑，缺少数据时会报错。1.7B 的默认任务沿用参考评测器的可选规则。
 - 使用参考的离线数据与 tokenizer，按任务设置 `HF_HOME`（或 `CHUNKKV_HF_CACHE`）、`BABILONG_DIR`、`LONGBENCH2_DIR`、`INFINITEBENCH_DIR`、`LONG_PPL_DATA`、`LONG_PPL_BOOKS`、`LONG_PPL_DOCS` 和可选的 `RULER_DATASET_CACHE_DIR`。预生成 RULER 缓存沿用参考源文件指纹。[参考数据协议](https://github.com/HourunLi/LogKV/blob/a126a1b3a11262a5dea85c0416b57753a44e9c6f/docs/eval-512k-1m.md)

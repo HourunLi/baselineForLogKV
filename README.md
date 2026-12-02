@@ -9,7 +9,7 @@
 bash majob.sh configs/chunkkv/jobs/chunkkv_8b.yaml
 ```
 
-命令先运行原生 32K 主线，再分档运行 32k、64k、128k、256k、512k、1M。各档包括 RULER、BABILong、LongBench v2、多轮 NIAH、总 PPL 和 Books PPL。InfiniteBench 覆盖至 256K，RULER SQuAD 覆盖至 128K。主线已完成的 32K 任务按名称去重。8B 任务缺数据时会报错。
+8B 配置分档运行 32K、64K、128K、256K、512K、1M。各档包括 RULER、BABILong、LongBench v2、多轮 NIAH、总 PPL 和 Books PPL。InfiniteBench 覆盖至 256K，RULER SQuAD 覆盖至 128K。8B 任务缺数据时会报错。
 
 总 PPL 使用 `HF_HOME/long_ppl_data/emozilla--pg19-test`。512K 和 1M 的 Books PPL 使用 `HF_HOME/long_ppl_books_1m/emozilla--pg19`。这两档的两个 PPL 语料都需要至少 1,048,576 token 的完整文档。
 

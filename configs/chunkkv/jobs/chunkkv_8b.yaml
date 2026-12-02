@@ -5,7 +5,7 @@ reference: baseline
 base_checkpoint: /home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-8B-Base/
 cpt_checkpoint: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-32k-gamma_k12_b128_p1024_2k
 output: outputs/niahlogkv/8b/baseline/chunkkv
-main: true
+main: false
 lengths:
 - 32k
 - 64k

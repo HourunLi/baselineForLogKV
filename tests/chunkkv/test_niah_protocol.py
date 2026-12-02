@@ -1,6 +1,7 @@
 """Regression tests for the niahLogKV entry point, its persistent storage and the reference request API."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +10,20 @@ import pytest
 
 from chunkkv.compare_results import CONTRACT_FIELDS, compare_results
 from .test_semanticlogkv_eval import LOGKV, checkpoint, options, requests, words
+
+
+def test_8b_long_context_stages():
+    result = subprocess.check_output(["bash", "majob.sh", "configs/chunkkv/jobs/chunkkv_8b.yaml", "--print-config"],
+                                     env={**os.environ, "CHUNKKV_PYTHON": sys.executable})
+    rows = {row["folder"]: row for row in json.loads(result)["stages"]}
+    lengths = {"32k": 32768, "64k": 65536, "128k": 131072, "256k": 262144, "512k": 524288, "1m": 1048576}
+    assert set(rows) == {f"long{label}/{phase}" for label in lengths for phase in ("main", "niah")}
+    for label, length in lengths.items():
+        main, niah = rows[f"long{label}/main"], rows[f"long{label}/niah"]
+        assert main["lengths"] == niah["lengths"] == [length]
+        assert not main["optional"]
+        assert {f"long_ppl_{label}", f"long_ppl_books_{label}", f"niah_turns_{label}"} <= set(main["benchmark"].split(","))
+        assert "niah_single_1" in niah["benchmark"].split(",")
 
 
 def test_default_plan_and_length_specific_tasks():
