@@ -3,11 +3,15 @@
 ## 与 Qwen3-8B LogKV v2 对齐常驻缓存字节
 
 按同一评测窗口的实体 int8 LogKV v2 已注册缓存字节给 baseline 定预算。默认 K=12、B′=695。
-可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 选择另外两组。下例评测 256K、K=24。
+可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 将全套任务切换到另外两组预算。
 
 ```bash
-bash majob.sh configs/chunkkv/jobs/chunkkv_8b.yaml --lengths 256k --no-main --logkv-budget-k 24
+bash majob.sh configs/chunkkv/jobs/chunkkv_8b.yaml
 ```
+
+命令先运行原生 32K 主线，再分档运行 32k、64k、128k、256k、512k、1M。各档包括 RULER、BABILong、LongBench v2、多轮 NIAH、总 PPL 和 Books PPL。InfiniteBench 覆盖至 256K，RULER SQuAD 覆盖至 128K。主线已完成的 32K 任务按名称去重。8B 任务缺数据时会报错。
+
+总 PPL 使用 `HF_HOME/long_ppl_data/emozilla--pg19-test`。512K 和 1M 的 Books PPL 使用 `HF_HOME/long_ppl_books_1m/emozilla--pg19`。这两档的两个 PPL 语料都需要至少 1,048,576 token 的完整文档。
 
 如需对齐某一次运行，在单一窗口的命令中用 `--logkv-budget-result` 加该次 LogKV 结果 JSON 的路径。
 匹配读取 `cache_budget.persistent_cache_bytes` 并校验 Full KV 窗口和参考字节。Streaming ChunkKV 每条保留位置另计每层一份 int64 位置。容量向下取整到跨 36 层的完整位置。

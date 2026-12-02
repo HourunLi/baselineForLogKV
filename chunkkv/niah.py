@@ -11,6 +11,7 @@ import sys
 import yaml
 
 from ._vendor.niahlogkv import long_eval_plan as reference
+from .full_eval_data import configure_ppl_sources
 from .logkv_budget import WIDTHS, logkv_budget_bytes
 from .config import BASELINE_ROOT
 from .evaluate import BACKENDS, check_environment, configure_environment, run_evaluation, runtime_environment
@@ -26,7 +27,9 @@ def stages(args):
     selected = args.lengths.lower()
     ultra_only = {name for name in selected.replace(",", " ").split()} <= {"512k", "1m"}
     include_main = args.main if args.main is not None else not ultra_only
-    suites = args.suites or ("ruler,babilong,ppl,books,turns,longbench2" if ultra_only else "")
+    full_8b = args.model_size == "8b"
+    default_suites = ",".join(s for s in reference.SUITES if not (ultra_only and s == "infinitebench"))
+    suites = args.suites or (default_suites if full_8b or ultra_only else "")
     rows = []
 
     def add(folder, tasks, overrides, lengths, limit, optional=()):
@@ -37,7 +40,7 @@ def stages(args):
     if include_main:
         if not args.niah_only:
             add("main", native_main, {"block_size": 32768}, MAIN_LENGTHS, args.limit,
-                ("niah_turns_32k", "long_ppl_books_32k"))
+                () if full_8b else ("niah_turns_32k", "long_ppl_books_32k"))
         add("niah", native_niah, {"block_size": 32768}, MAIN_LENGTHS, args.limit)
     if selected != "none":
         skip = reference.measured(",".join([] if args.niah_only else native_main),
@@ -59,6 +62,8 @@ def run_stage(args, row, config, model, tokenizer, output):
     from ._vendor.niahlogkv import eval as evaluator
     from .semanticlogkv_eval import file_sha256
 
+    if args.model_size == "8b":
+        configure_ppl_sources(max(row["lengths"]))
     os.environ["EVAL_OPTIONAL_TASKS"] = ",".join(row["optional"])
     options = dict(args.chunkkv_options)
     if "kv_budget_bytes" in row:
@@ -95,7 +100,7 @@ def run_stage(args, row, config, model, tokenizer, output):
                         evaluation_code={str(p.relative_to(ROOT)): file_sha256(p) for p in ROOT.rglob("*")
                                          if p.is_file() and "__pycache__" not in p.parts},
                         compatibility_code={p: file_sha256(Path(__file__).with_name(p)) for p in
-                                            ("niah.py", "evaluate.py", "semanticlogkv_eval.py", "logkv_budget.py")},
+                                            ("niah.py", "full_eval_data.py", "evaluate.py", "semanticlogkv_eval.py", "logkv_budget.py")},
                         versions={p: importlib.metadata.version(p) for p in
                                   ("torch", "lm-eval", "datasets", "transformers", "tokenizers", "pyarrow")},
                         cache={k: os.getenv(k) for k in ("HF_HOME", "HF_DATASETS_CACHE", "HF_HUB_CACHE",
