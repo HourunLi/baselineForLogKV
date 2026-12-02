@@ -1,4 +1,4 @@
-# niahLogKV@0f4396b exp/qwen8b-32k/arc_gamma_k12_b128_p1024_2k.yaml
+# niahLogKV@a126a1b exp/qwen8b-32k/arc_gamma_k12_b128_p1024_2k.yaml
 base_checkpoint_dir: /home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-8B-Base
 data_dir: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/data
 training_data: niahlogkv_chunks
