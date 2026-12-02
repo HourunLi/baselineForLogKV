@@ -127,8 +127,7 @@ def main():
     parser.add_argument("--tokenizer", type=Path)
     parser.add_argument("--lengths", default=os.getenv("EVAL_LENGTHS"))
     parser.add_argument("--suites", default=os.getenv("EVAL_SUITES"), help="comma-separated long-context suites")
-    parser.add_argument("--main", action=argparse.BooleanOptionalAction,
-                        default=None if "EVAL_MAIN" not in os.environ else os.environ["EVAL_MAIN"] == "1")
+    parser.add_argument("--main", action=argparse.BooleanOptionalAction)
     parser.add_argument("--niah-only", action="store_true", default=os.getenv("NIAH_ONLY") == "1")
     parser.add_argument("--yarn-mode", choices=("per_length", "fixed"), default=os.getenv("YARN_MODE","per_length"))
     parser.add_argument("--limit", type=int, default=os.getenv("LIMIT"))
@@ -152,6 +151,12 @@ def main():
     if args.model_size and args.model_size != size:
         parser.error("--model-size conflicts with the selected YAML")
     args.model_size = size
+    if "main" in config and not isinstance(config["main"], bool):
+        parser.error(f"{path}: main must be a YAML boolean")
+    if args.main is None:
+        args.main = config.get("main")
+    if args.main is None and "EVAL_MAIN" in os.environ:
+        args.main = os.environ["EVAL_MAIN"] == "1"
     args.backend = args.backend or config["backend"]
     if args.backend not in BACKENDS:
         parser.error(f"{path}: unknown backend {args.backend}")
