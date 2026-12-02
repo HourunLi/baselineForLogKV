@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 from dataclasses import asdict
 from types import SimpleNamespace
 
@@ -6,6 +9,19 @@ import pytest
 import torch
 import yaml
 
+
+def test_8b_long_context_stages():
+    result = subprocess.check_output(["bash", "majob.sh", "configs/niah/qwen8b.yaml", "--print-config"],
+                                     env={**os.environ, "H2O_PYTHON": sys.executable})
+    rows = {row["folder"]: row for row in json.loads(result)["stages"]}
+    lengths = {"32k": 32768, "64k": 65536, "128k": 131072, "256k": 262144, "512k": 524288, "1m": 1048576}
+    assert set(rows) == {f"long{label}/{phase}" for label in lengths for phase in ("main", "niah")}
+    for label, length in lengths.items():
+        main, niah = rows[f"long{label}/main"], rows[f"long{label}/niah"]
+        assert main["lengths"] == niah["lengths"] == [length]
+        assert not main["optional"]
+        assert {f"long_ppl_{label}", f"long_ppl_books_{label}", f"niah_turns_{label}"} <= set(main["benchmark"].split(","))
+        assert "niah_single_1" in niah["benchmark"].split(",")
 
 
 def test_matched_cache_on_reference_requests(tmp_path, monkeypatch):

@@ -6,11 +6,15 @@
 可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 将全套任务切换到另外两组预算。
 
 ```bash
-bash majob.sh configs/qwen3_8b_h2o.yaml --context 256k --logkv-budget-k 24
+bash majob.sh configs/niah/qwen8b.yaml
 ```
 
+8B 配置分档运行 32K、64K、128K、256K、512K、1M。各档包括 RULER、BABILong、LongBench v2、多轮 NIAH、总 PPL 和 Books PPL。InfiniteBench 覆盖至 256K，RULER SQuAD 覆盖至 128K。8B 任务缺数据时会报错。
+
+总 PPL 使用 `HF_HOME/long_ppl_data/emozilla--pg19-test`。512K 和 1M 的 Books PPL 使用 `HF_HOME/long_ppl_books_1m/emozilla--pg19`。这两档的两个 PPL 语料都需要至少 1,048,576 token 的完整文档。
+
 如需对齐某一次运行，在单一窗口的命令中用 `--logkv-budget-result` 加该次 LogKV 结果 JSON 的路径。
-匹配读取 `cache_budget.persistent_cache_bytes` 并校验 Full KV 窗口和参考字节。Streaming H2O 计入每个 KV 组的 BF16 K/V、FP32 累计分数和每层预分配的一块 K/V 空间。总容量在 recent 和 heavy hitters 之间按配置分配。长文本入口包含 RULER、BABILong 和总 PPL。同一数据目录需包含该长度的完整文档。
+匹配读取 `cache_budget.persistent_cache_bytes` 并校验 Full KV 窗口和参考字节。Streaming H2O 计入每个 KV 组的 BF16 K/V、FP32 累计分数和每层预分配的一块 K/V 空间。总容量在 recent 和 heavy hitters 之间按配置分配。
 
 在结果的 `cache_budget` 核对 baseline 的 `persistent_cache_bytes`、参考的
 `reference_logkv_bytes` 和整数容量取整余量 `unused_reference_bytes`。

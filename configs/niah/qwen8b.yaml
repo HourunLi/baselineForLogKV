@@ -2,6 +2,7 @@
 protocol: niahlogkv
 backend: h2o
 model_size: 8b
+main: false
 eval_lengths: [32k, 64k, 128k, 256k, 512k, 1m]
 long_limit: 100  # 每个长文本任务的样本数上限
 logkv_budget_k: 12  # LogKV v2 real-int8 persistent bytes per evaluation window
