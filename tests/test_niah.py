@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import os
 import subprocess
 import sys
@@ -9,6 +10,8 @@ import pytest
 import torch
 import yaml
 
+from pyramidkv.logkv_budget import logkv_budget_bytes
+
 
 @pytest.mark.parametrize("size", ["1.7b", "8b"])
 def test_reference_plan(size):
@@ -16,7 +19,7 @@ def test_reference_plan(size):
                                              env={**os.environ, "PYRAMIDKV_PYTHON": sys.executable}))
     rows = {r["folder"]: r for r in cfg["stages"]}
     assert cfg["weight_role"] == "base"
-    assert cfg["checkpoint"] == cfg["reference_config"]["ckpt_dir"].rstrip("/") == cfg["tokenizer"]
+    assert cfg["checkpoint"] == str(Path(cfg["reference_config"]["ckpt_dir"]).resolve()) == cfg["tokenizer"]
     assert cfg["checkpoint"].endswith(f"/Qwen3-{size.upper()}-Base")
     assert len(rows) == 14
     for power, label in enumerate(("32k", "64k", "128k", "256k", "512k", "1m")):
@@ -25,9 +28,12 @@ def test_reference_plan(size):
         assert row["lengths"] == [32768 << power]
         assert ("infinitebench" in row["benchmark"]) == (power <= 3)
         assert ("ruler_qa_squad" in rows[f"long{label}/niah"]["benchmark"]) == (power <= 2)
+        if size == "8b":
+            assert row["kv_budget_bytes"] == logkv_budget_bytes(row["config_overrides"]["block_size"])
 
 
-def test_matched_cache_on_reference_requests(tmp_path, monkeypatch):
+@pytest.mark.parametrize("explicit_bytes", [False, True])
+def test_matched_cache_on_reference_requests(tmp_path, monkeypatch, explicit_bytes):
     pytest.importorskip("lm_eval")
     from tokenizers import Tokenizer, models, pre_tokenizers
     from pyramidkv._vendor.niahlogkv import eval as ref
@@ -55,7 +61,8 @@ def test_matched_cache_on_reference_requests(tmp_path, monkeypatch):
     monkeypatch.setattr(ref, "LogKVLM", ref.LogKVLM)
     monkeypatch.setattr(ref, "cache_compression_snapshot", ref.cache_compression_snapshot)
     install_backend(ref, "pyramidkv", {}, dict(window_size=11, kernel_size=3, beta=12,
-                                               prefill_chunk_size=16, pooling="avgpool", gqa_score_agg="max"))
+                                               prefill_chunk_size=16, pooling="avgpool", gqa_score_agg="max"),
+                    target_cache_bytes=oracle.cache_budget["persistent_cache_bytes"] if explicit_bytes else None)
     lm = ref.LogKVLM(str(tmp_path), **kwargs)
     lm._set_eval_cache()
     budget = lm.cache_budget

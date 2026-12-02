@@ -1,5 +1,22 @@
 # PyramidKV baseline
 
+## 与 Qwen3-8B LogKV v2 对齐常驻缓存字节
+
+按同一评测窗口的实体 int8 LogKV v2 已注册缓存字节给 baseline 定预算。默认 K=12、B′=695。
+可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 选择另外两组。下例评测 256K、K=24。
+
+```bash
+bash majob.sh configs/niah/qwen8b.yaml --lengths 256k --no-main --logkv-budget-k 24
+```
+
+如需对齐某一次运行，在单一窗口的命令中用 `--logkv-budget-result` 加该次 LogKV 结果 JSON 的路径。
+匹配读取 `cache_budget.persistent_cache_bytes` 并校验 Full KV 窗口和参考字节。PyramidKV 将总预算向下取整为各层位置之和，再按金字塔分到各层。
+
+在结果的 `cache_budget` 核对 baseline 的 `persistent_cache_bytes`、参考的
+`reference_logkv_bytes` 和整数容量取整余量 `unused_reference_bytes`。
+对照质量时固定同一权重、tokenizer、窗口和样本。整卡 CUDA 峰值另行记录。
+
+
 ## 用原始 Qwen3 Base 运行 niahLogKV 评测
 
 在参考评测环境中，从仓库根目录按模型规模选择一条命令。多节点作业每节点执行同一条命令一次。
