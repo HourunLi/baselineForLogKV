@@ -120,20 +120,21 @@ def qwen3_17b_dir(tmp_path):
     return directory
 
 
-@pytest.mark.parametrize("context, window, factor, tasks, budget", [
-    ("64k", 66560, 2.0, "babilong_64k,long_ppl_32k,long_ppl_64k", 19173),
-    ("128k", 132096, 4.0, "babilong_128k,long_ppl_128k", 20794),
+@pytest.mark.parametrize("context, window, factor, tasks", [
+    ("64k", 66560, 2.0, "babilong_64k,long_ppl_32k,long_ppl_64k"),
+    ("128k", 132096, 4.0, "babilong_128k,long_ppl_128k"),
 ])
-def test_long_configs_fix_window_yarn_tasks_and_the_logkv_budget(qwen3_17b_dir, context, window, factor, tasks,
-                                                                 budget):
+def test_long_configs_fix_window_yarn_tasks_and_the_logkv_budget(qwen3_17b_dir, context, window, factor, tasks):
     config = REPO_ROOT / "configs" / f"qwen3_1.7b_{context}_h2o.yaml"
     long = evaluate.parse_args(["--config", str(config), "--suite", "long", "--model", str(qwen3_17b_dir)])
     assert (long.context, long.max_seq_length, long.rope_scaling["factor"]) == (context, window, factor)
     assert long.tasks == tasks and long.limit == 100 and long.include_path == str(evaluate.LONG_TASKS_DIR)
     assert long.metadata == {"pretrained": str(qwen3_17b_dir), "max_seq_lengths": [window - 1024]}
-    # K + V in bf16 and an fp32 score per KV head and layer must fit the LogKV cache's allocated bytes.
+    # Account for BF16 K/V, FP32 scores and the preallocated streaming chunk.
+    target = yaml.safe_load(config.read_text())["budget_bytes"]
+    budget = (target - 28 * 8 * 2048 * 512) // (28 * 8 * 516)
     assert long.max_capacity_prompt == budget and long.window_size == budget // 2 and long.streaming
-    assert 28 * 8 * budget * (2 * 128 * 2 + 4) <= yaml.safe_load(config.read_text())["budget_bytes"]
+    assert 0 <= target - 28 * 8 * (budget * 516 + 2048 * 512) < 28 * 8 * 516
     ruler = evaluate.parse_args(["--config", str(config), "--suite", "ruler", "--model", str(qwen3_17b_dir)])
     assert len(ruler.tasks.split(",")) == 13 and "ruler_qa_hotpot" in ruler.tasks and ruler.limit == 100
     settings = evaluate.evaluation_settings(ruler, 28)
@@ -171,5 +172,47 @@ def test_platform_launcher_runs_the_long_stages_of_a_long_config(tmp_path):
     assert result.returncode == 0, result.stderr
     calls = (tmp_path / "calls").read_text().splitlines()
     assert [call.split("--suite ")[1].split()[0] for call in calls] == ["long", "ruler"]
-    refused = subprocess.run(command + ["--context", "128k"], cwd=tmp_path, env=env, capture_output=True, text=True)
-    assert refused.returncode == 2 and "not allowed" in refused.stderr
+    overridden = subprocess.run(command + ["--context", "256k"], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert overridden.returncode == 0 and "Context 256k: suites long ruler" in overridden.stdout
+
+
+@pytest.mark.parametrize("context, window, k, entries", [
+    ("32k", 32768, 12, 20749), ("128k", 132096, 24, 30332),
+    ("256k", 263168, 48, 35081), ("1m", 1049600, 12, 39951),
+])
+def test_8b_same_byte_budget_and_context(tmp_path, context, window, k, entries):
+    from dataclasses import replace
+
+    model = replace(QWEN3_17B, num_hidden_layers=36, num_attention_heads=32, hidden_size=4096)
+    (tmp_path / "model_config.yaml").write_text(yaml.safe_dump(litgpt_model_config(model)))
+    (tmp_path / "lit_model.pth").touch()
+    suite = "niah" if context == "32k" else "ruler"
+    args = evaluate.parse_args(["--config", str(REPO_ROOT / "configs/qwen3_8b_h2o.yaml"),
+                                "--model", str(tmp_path), "--context", context, "--suite", suite,
+                                "--logkv-budget-k", str(k)])
+    assert args.max_seq_length == window and args.max_capacity_prompt == entries
+    assert args.window_size == entries // 2
+    if context in ("256k", "1m"):
+        assert "ruler_qa_squad" not in args.tasks and len(args.tasks.split(",")) == 12
+
+
+def test_matched_h2o_reserved_storage_with_short_first_chunk():
+    from types import SimpleNamespace
+    from h2okv import method
+
+    chunk = 8
+    requested = 16
+    args = SimpleNamespace(method="h2o", streaming=True, decode_evict=False, prefill_chunk_size=chunk,
+                           max_capacity_prompt=requested, window_size=8, gqa_score_agg="mean",
+                           score_chunk_size=4, kv_cache_granularity="kv_head")
+    model = tiny_model()
+    model.prefill_chunk_size = chunk
+    model.set_kv_cache(method.build_cache_factory(args, TINY.num_hidden_layers))
+    ids = torch.randint(0, TINY.vocab_size, (1, 34))
+    with torch.no_grad():
+        model(ids[:, :2], input_pos=torch.arange(2))
+        model(ids[:, 2:], input_pos=torch.arange(2, ids.size(1)), lm_head_start=31)
+    bound_per_position, slack = method.allocation_cost(args, TINY, 4)
+    actual = sum(t.untyped_storage().nbytes() for cache in model.caches
+                 for t in (cache._k, cache._v, cache.scores))
+    assert actual == requested * bound_per_position + slack

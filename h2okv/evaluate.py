@@ -4,7 +4,7 @@ Same tasks (the project-owned ``configs/eval_suites.yaml`` lists the reference's
 47 main entries and 3 NIAH entries at 32K, defined by the installed lm-eval), same
 offline HF/RULER caches, same prompt/scoring/generation rules, same KV-entry and
 speed metrics and the same result-file layout, so results line up with
-SemanticLogKV runs in the same environment. ``--context 64k|128k`` switches to
+SemanticLogKV runs in the same environment. ``--context 64k–1m`` switches to
 SemanticLogKV's long-context stages instead: window, YaRN and RULER length from
 ``configs/eval_suites.yaml``, the ``long`` suite (BABILong and long-document
 perplexity, task files under ``tasks/``) and the ``ruler`` suite (all 13 RULER
@@ -37,6 +37,7 @@ import yaml
 
 # Only torch-free modules at import time, so --print-config runs without torch or lm-eval.
 from . import method
+from .logkv_budget import WIDTHS, logkv_budget_bytes
 from .data_env import DEFAULT_HF_CACHE_BASE, configure_hf_environment
 from .options import LOGLIKELIHOOD_MODES
 from .qwen3_config import detect_weights_format, load_config
@@ -48,7 +49,7 @@ DEFAULT_EVAL_SUITES = REPO_ROOT / "configs" / "eval_suites.yaml"
 # Project copies of SemanticLogKV's long-context task files (BABILong by length, long-document perplexity).
 LONG_TASKS_DIR = REPO_ROOT / "tasks"
 SUITES = ("main", "longbench", "niah", "long", "ruler")
-CONTEXTS = ("32k", "64k", "128k")
+CONTEXTS = ("32k", "64k", "128k", "256k", "512k", "1m")
 SHORT_SUITES, LONG_SUITES = ("main", "longbench", "niah"), ("long", "ruler")
 ELEMENT_SIZE = {"bfloat16": 2, "float16": 2, "float32": 4}
 # Requirements of this code and the shared offline cache, not a target environment: evaluation adapts to
@@ -78,9 +79,9 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--weights-format", choices=("auto", "litgpt", "hf"), default="auto")
     group.add_argument("--suite", choices=SUITES, default=None,
                        help="Reference task group from --eval-suites; outputs go to <output>/<suite> "
-                            "(main/longbench/niah at 32k; long/ruler at 64k/128k)")
+                            "(main/longbench/niah at 32k; long/ruler at longer contexts)")
     group.add_argument("--context", choices=CONTEXTS, default="32k",
-                       help="32k: the formal 32K protocol; 64k/128k: SemanticLogKV's long-context window, YaRN "
+                       help="32k: the formal 32K protocol; other contexts: SemanticLogKV's long-context window, YaRN "
                             "and RULER length from --eval-suites")
     group.add_argument("--prefill-chunk-size", type=int, default=None,
                        help="Feed cached forwards through the model this many tokens at a time (streaming)")
@@ -122,6 +123,8 @@ def load_context(path: Path, context: str) -> dict | None:
     except (KeyError, TypeError) as error:
         raise ValueError(f"{path} defines no long context {context!r}") from error
     entry["ruler_tasks"] = list(config.get("ruler_tasks") or [])
+    if entry["ruler_length"] > 131072:
+        entry["ruler_tasks"] = [task for task in entry["ruler_tasks"] if task != "ruler_qa_squad"]
     entry["limit"] = config.get("long_limit")
     return entry
 
@@ -182,7 +185,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         if args.ruler_lengths is not None:
             parser.error("--suite fixes the NIAH lengths; --ruler-lengths applies to --tasks runs only")
         if (args.suite in LONG_SUITES) != (args.long_context is not None):
-            parser.error(f"--suite {args.suite} runs at {'64k/128k' if args.suite in LONG_SUITES else '32k'}, "
+            parser.error(f"--suite {args.suite} runs at {'64k/128k/256k/512k/1m' if args.suite in LONG_SUITES else '32k'}, "
                          f"not --context {args.context}")
         tasks, suite_lengths = load_eval_suite(args.eval_suites, args.suite, args.context)
         args.tasks = ",".join(tasks)
@@ -205,20 +208,37 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--prefill-chunk-size must be positive")
     if getattr(args, "streaming", False) and args.method != "fullkv" and not args.prefill_chunk_size:
         parser.error("--streaming needs --prefill-chunk-size (the prompt is evicted chunk by chunk)")
-    if getattr(args, "budget_bytes", None) and args.method != "fullkv":
+    matched = args.logkv_budget_k is not None or args.logkv_budget_result is not None
+    if matched and (args.method != "h2o" or not args.streaming or args.budget_bytes is not None
+                    or args.budget_from_result is not None):
+        parser.error("LogKV byte matching requires streaming H2O and a single budget source")
+    if args.method != "fullkv" and (args.budget_bytes is not None or matched):
         model_dir = Path(args.model).expanduser()
-        weights_format = detect_weights_format(model_dir) if args.weights_format == "auto" else args.weights_format
         try:
+            weights_format = detect_weights_format(model_dir) if args.weights_format == "auto" else args.weights_format
             model_config = load_config(model_dir, weights_format)
-        except (FileNotFoundError, OSError) as error:
-            parser.error(f"--budget-bytes needs the model configuration to size entries: {error}")
-        args.max_capacity_prompt = method.budget_from_bytes(args, model_config, ELEMENT_SIZE[args.dtype])
+            if matched:
+                if (model_config.num_hidden_layers, model_config.num_key_value_heads, model_config.head_dim) != (36, 8, 128):
+                    raise ValueError("LogKV v2 budget matching requires Qwen3-8B")
+                if args.dtype != "bfloat16" or args.kv_cache_granularity != "kv_head":
+                    raise ValueError("LogKV v2 budget matching uses BF16 K/V stored per KV group")
+                if args.logkv_budget_k is not None and args.logkv_budget_k not in WIDTHS:
+                    raise ValueError("logkv_budget_k must be 12, 24 or 48")
+                args.budget_bytes = logkv_budget_bytes(args.max_seq_length, args.logkv_budget_k or 12,
+                                                     args.logkv_budget_result)
+            args.max_capacity_prompt = method.budget_from_bytes(args, model_config, ELEMENT_SIZE[args.dtype])
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            parser.error(f"Invalid KV budget or model configuration: {error}")
     method.resolve_method_args(args)
     if args.output is None:
         budget = "full" if args.method == "fullkv" else f"b{args.max_capacity_prompt}"
         if args.method != "fullkv" and args.decode_evict:
             budget += "-evict"
         args.output = str(REPO_ROOT / "outputs" / f"{args.method}-{budget}")
+    if matched:
+        budget_label = (f"matched-{Path(args.logkv_budget_result).stem}" if args.logkv_budget_result
+                        else f"logkv-v2-int8-k{args.logkv_budget_k}")
+        args.output = str(Path(args.output) / budget_label / args.context)
     if args.suite is not None:
         args.output = str(Path(args.output) / args.suite)
     return args
@@ -528,6 +548,11 @@ def main(argv=None) -> None:
     check_evaluation_environment()
     # HF libraries read the cache variables at import time.
     configure_hf_environment(args.hf_cache_base, offline=True)
+    if args.logkv_budget_k is not None or args.logkv_budget_result is not None or args.context in ("256k", "512k", "1m"):
+        from .ruler_patch import apply_patch as apply_ruler_patch
+
+        os.environ.setdefault("RULER_SSL_NO_VERIFY", "0")
+        apply_ruler_patch()
     # The long-context task files read their data locations from these variables; the environment wins.
     for name, value in (("LONG_PPL_DATA", args.long_ppl_data), ("BABILONG_DATASET", args.babilong_dataset)):
         if value and not os.environ.get(name):
@@ -580,15 +605,18 @@ def main(argv=None) -> None:
         # map/filter results otherwise share one cache file across ranks on the shared mount.
         # load_dataset still reads the prepared offline source cache; transforms use private temp files.
         datasets.disable_caching()
+        from .ruler_dataset_cache import evaluation_sample_limit
+
         try:
-            results = evaluator.simple_evaluate(
-                model=lm, tasks=args.tasks.split(","),
-                confirm_run_unsafe_code=True, batch_size=1, metadata=settings["metadata"],
-                limit=args.limit, log_samples=True,
-                # lm-eval only forwards ``metadata`` to tasks through the TaskManager it builds itself.
-                task_manager=(TaskManager(include_path=args.include_path, metadata=settings["metadata"])
-                              if args.include_path else None),
-            )
+            with evaluation_sample_limit(args.limit):
+                results = evaluator.simple_evaluate(
+                    model=lm, tasks=args.tasks.split(","),
+                    confirm_run_unsafe_code=True, batch_size=1, metadata=settings["metadata"],
+                    limit=args.limit, log_samples=True,
+                    # lm-eval only forwards ``metadata`` to tasks through the TaskManager it builds itself.
+                    task_manager=(TaskManager(include_path=args.include_path, metadata=settings["metadata"])
+                                  if args.include_path else None),
+                )
         except ValueError as error:
             explained = offline_cache_error(error)
             if explained is None:
@@ -602,13 +630,13 @@ def main(argv=None) -> None:
             cache_budget = {"allocation": "dynamic", "persistent_cache_bytes": None,
                             **settings["method_config"]}
             if args.method != "fullkv" and args.streaming:
-                # Fixed budget: every layer and stored head holds at most max_capacity_prompt entries.
-                heads = (config.num_attention_heads if args.kv_cache_granularity == "query_head"
-                         else config.num_key_value_heads)
-                per_entry = method.h2o_settings(args).entry_bytes(config.head_dim, ELEMENT_SIZE[args.dtype])
-                cache_budget.update(allocation="fixed", persistent_cache_bytes=(
-                    config.num_hidden_layers * heads * args.max_capacity_prompt * per_entry),
-                    entry_bytes_per_head=per_entry)
+                per_retained, slack = method.allocation_cost(args, config, ELEMENT_SIZE[args.dtype])
+                allocated = args.max_capacity_prompt * per_retained + slack
+                cache_budget.update(allocation="fixed_capacity", persistent_cache_bytes=allocated,
+                                    prefill_slack_bytes=slack, bytes_per_retained_position=per_retained)
+                if args.budget_bytes is not None:
+                    cache_budget.update(reference_logkv_bytes=args.budget_bytes,
+                                        unused_reference_bytes=args.budget_bytes - allocated)
             prov = provenance(args, lm.model_info, hash_weights=not args.no_weight_hash)
             prov.update(world_size=world, device=torch.cuda.get_device_name(device)
                         if device.startswith("cuda") else device,

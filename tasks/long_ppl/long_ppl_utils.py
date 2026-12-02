@@ -1,10 +1,21 @@
-"""Long-document perplexity at a fixed context length (64K, 128K, and 32K for reference).
+"""Long-document perplexity at 32K through 1M, including curves on a shared long-document selection.
 
 Each document is cut to L tokens; the last TAIL tokens are scored given the L - TAIL before them, so the
 number says how well the model predicts text once most of its context is far behind it (in LogKV,
-compressed). The same documents serve every length: only documents of at least the longest length
-(131072 tokens) are taken, in file order, so 32K / 64K / 128K differ only in how much context precedes
-the same kind of tail.
+compressed). 32K / 64K / 128K share their documents: only documents of at least LONGEST (131072) tokens
+are taken, in file order, so the three differ only in how much context precedes the same kind of tail.
+256K takes its own documents, of at least 262144 tokens (LONGEST_256K), so that the shorter lengths keep
+the documents (and caches) they had; its numbers compare methods at 256K, not lengths.
+512K and 1M both select documents of at least 1048576 tokens into the same independent cache.
+Their book curves also share that selection, using min_length in the task YAML; older curves keep 256K books.
+
+The group long_ppl_books_<L> reads another source, LONG_PPL_BOOKS (books of at least 262144 tokens, e.g.
+PG19's train set, whose test set holds only 4 such books): its tasks long_ppl_books_<L>_8k, _16k, ... _<L> take
+the same first LONG_PPL_DOCS books and score the last TAIL tokens of each book cut to 8K, 16K, ... up to L. A
+point is the loss at that position with everything before it in context, so the curve shows how prediction
+changes as more of the context lies far behind (in LogKV, compressed); each point costs one forward of its
+length. The group's length names the configuration (its YaRN factor), so each configuration's curve keeps
+its own columns, and one task per point keeps lm-eval's --limit counting books.
 
 Data: LONG_PPL_DATA, a .parquet / .jsonl file or a directory of them (text in a "text", "content" or
 "code" column), e.g. held-out ProLong shards. LONG_PPL_DOCS caps the documents (default 100);
@@ -14,17 +25,21 @@ every node when HF_HOME is, else ~/.cache/logkv_long_ppl).
 """
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import math
 import os
 import shutil
+import tempfile
+import time
+import warnings
 from pathlib import Path
 
 import datasets
 
 LONGEST = 131072
+LONGEST_256K = 262144
+LONGEST_1M = 1048576
 TAIL = 4096
 COLUMNS = ("text", "content", "code")
 
@@ -56,18 +71,20 @@ def _files(source: str) -> list[Path]:
 
 def _texts(path: Path):
     if path.suffix == ".parquet":
-        import pyarrow.parquet as pq
+        from h2okv.long_ppl_input_files import open_parquet
 
-        pf = pq.ParquetFile(path)
-        column = next((c for c in COLUMNS if c in pf.schema_arrow.names), None)
-        if column is None:
-            return
-        for group in range(pf.num_row_groups):
-            for value in pf.read_row_group(group, columns=[column]).column(column).to_pylist():
-                if value:
-                    yield str(value)
+        with open_parquet(path) as pf:
+            column = next((c for c in COLUMNS if c in pf.schema_arrow.names), None)
+            if column is None:
+                return
+            for group in range(pf.num_row_groups):
+                for value in pf.read_row_group(group, columns=[column]).column(column).to_pylist():
+                    if value:
+                        yield str(value)
     else:
-        with open(path, encoding="utf-8") as f:
+        from h2okv.long_ppl_input_files import resolve_input
+
+        with open(resolve_input(path), encoding="utf-8") as f:
             for line in f:
                 try:
                     row = json.loads(line)
@@ -78,24 +95,51 @@ def _texts(path: Path):
                     yield str(value)
 
 
-def select_documents(source: str, tokenizer, count: int, concat: bool = False) -> list[list[int]]:
-    """The first ``count`` documents of at least LONGEST tokens (token ids, cut to LONGEST)."""
+def validate_inputs(source):
+    """Check the raw files as well as the selection cache during an offline preflight."""
+    from h2okv.long_ppl_input_files import open_parquet
+
+    files = _files(source)
+    if not files:
+        raise ValueError(f"No parquet/jsonl PPL input files in {source!r}")
+    for path in files:
+        if path.suffix == ".parquet":
+            with open_parquet(path):
+                pass
+
+
+def select_documents(source: str, tokenizer, count: int, concat: bool = False,
+                     longest: int | None = None, progress=None) -> list[list[int]]:
+    """The first ``count`` documents of at least ``longest`` (default LONGEST) tokens, cut to it."""
+    longest = longest or LONGEST
     found: list[list[int]] = []
+    report = progress if progress is not None else lambda message: None
     for path in _files(source):
+        report(f"PPL scan {path}: need {count} documents of >= {longest} tokens")
         pending: list[int] = []
-        for text in _texts(path):
-            if not concat and len(text) < LONGEST:  # fewer characters than tokens: too short
+        scanned = 0
+        for scanned, text in enumerate(_texts(path), 1):
+            if not concat and len(text) < longest:  # fewer characters than tokens: too short
+                if scanned % 100 == 0:
+                    report(f"PPL scan {path.name}: scanned {scanned} rows, selected {len(found)}/{count}")
                 continue
+            report(f"PPL tokenize {path.name} row {scanned}: {len(text)} characters, "
+                   f"selected {len(found)}/{count}")
+            started = time.monotonic()
             ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+            report(f"PPL tokenized {path.name} row {scanned}: {len(ids)} tokens "
+                   f"in {time.monotonic() - started:.1f}s (need >= {longest})")
             if concat:
                 pending += ids
-                if len(pending) < LONGEST:
+                if len(pending) < longest:
                     continue
                 ids, pending = pending, []
-            if len(ids) >= LONGEST:
-                found.append(ids[:LONGEST])
+            if len(ids) >= longest:
+                found.append(ids[:longest])
+                report(f"PPL selected {len(found)}/{count} documents")
                 if len(found) >= count:
                     return found
+        report(f"PPL finished {path.name}: scanned {scanned} rows, selected {len(found)}/{count}")
     return found
 
 
@@ -104,9 +148,10 @@ def cache_dir() -> Path:
     return Path(os.environ.get("LONG_PPL_CACHE") or default).expanduser()
 
 
-def cache_key(source: str, tokenizer_name: str, count: int, concat: bool) -> str:
+def cache_key(source: str, tokenizer_name: str, count: int, concat: bool, longest: int | None = None) -> str:
     """The documents depend on the data, the tokenizer's files (not the path it was named by: eval.sh names
-    the checkpoint, a warm-up may name the base model), the count and the concat flag."""
+    the checkpoint, a warm-up may name the base model), the count, the concat flag and the minimum length
+    (LONGEST by default, which keeps the keys of the caches written before 256K)."""
     digest = hashlib.sha256()
     folder = Path(tokenizer_name).expanduser()
     files = [folder / n for n in ("tokenizer.json", "tokenizer.model", "vocab.json", "merges.txt")]
@@ -115,7 +160,8 @@ def cache_key(source: str, tokenizer_name: str, count: int, concat: bool) -> str
         digest.update(f.read_bytes())
     if not files:
         digest.update(tokenizer_name.encode())
-    digest.update(json.dumps([os.path.abspath(os.path.expanduser(source)), count, concat, LONGEST]).encode())
+    digest.update(json.dumps([os.path.abspath(os.path.expanduser(source)), count, concat,
+                              longest or LONGEST]).encode())
     return digest.hexdigest()[:16]
 
 
@@ -128,41 +174,64 @@ def _tokenizer(kwargs):
     return name, AutoTokenizer.from_pretrained(name, trust_remote_code=True)
 
 
-def _documents(kwargs) -> list[list[int]]:
-    source = os.environ.get("LONG_PPL_DATA")
+def _write_selection_cache(cache: Path, docs: list[list[int]]) -> None:
+    """Stage outside the bucket; optional publication never uses shared PID-only temp names."""
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="logkv-ppl-", suffix=".json") as tmp:
+            json.dump(docs, tmp)
+            tmp.flush()
+            # mkdir success need not make a bucket directory immediately visible to open() on this node.
+            for attempt in range(3):
+                try:
+                    cache.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(tmp.name, cache)  # ordinary files; no bucket rename or symlink required
+                    return
+                except FileNotFoundError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.2 * (attempt + 1))
+    except OSError as error:
+        warnings.warn(
+            f"PPL selection cache could not be saved to {cache}: {error}. "
+            "Continuing with the selected documents; set LONG_PPL_CACHE to a writable node-local directory "
+            "to reuse them across curve points.", RuntimeWarning, stacklevel=2,
+        )
+
+
+def _documents(kwargs, longest: int | None = None, env: str = "LONG_PPL_DATA", progress=None) -> list[list[int]]:
+    source = os.environ.get(env)
     if not source:
-        raise ValueError("long_ppl needs LONG_PPL_DATA (a .parquet / .jsonl file or a directory, e.g. held-out "
-                         "ProLong shards; eval.sh exports the YAML's long_ppl_data)")
+        raise ValueError(f"long_ppl needs {env} (a .parquet / .jsonl file or a directory, e.g. held-out "
+                         f"ProLong shards; eval.sh exports the YAML's {env.lower()})")
     count = int(os.environ.get("LONG_PPL_DOCS", "100"))
     concat = os.environ.get("LONG_PPL_CONCAT", "0") == "1"
+    report = progress if progress is not None else lambda message: None
+    report(f"PPL load tokenizer: {kwargs.get('tokenizer') or kwargs.get('pretrained')}")
     name, tokenizer = _tokenizer(kwargs)
-    key = cache_key(source, name, count, concat)
+    longest = longest or LONGEST
+    key = cache_key(source, name, count, concat, longest)
     cache = cache_dir() / f"{key}.json"
-    if cache.is_file():
-        try:
-            return json.loads(cache.read_text())
-        except ValueError:  # another rank is still copying it (see below): build it here too
-            pass
-    docs = select_documents(source, tokenizer, count, concat)
-    if not docs:
-        raise ValueError(f"no document of {LONGEST} tokens or more in {source!r}; if its rows are pieces of longer "
-                         "texts, set LONG_PPL_CONCAT=1")
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(docs))
     try:
-        os.replace(tmp, cache)  # several ranks may build it at once
-    except OSError:  # a bucket mount (OBS) refuses the rename: copy the complete file over, then drop it
-        shutil.copyfile(tmp, cache)
-        with contextlib.suppress(OSError):
-            tmp.unlink()
+        report(f"PPL read selection cache: {cache}")
+        with cache.open(encoding="utf-8") as stream:
+            return json.load(stream)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as error:  # unavailable cache or a concurrent incomplete copy
+        report(f"PPL selection cache unavailable ({cache}): {error}; selecting from source")
+    docs = select_documents(source, tokenizer, count, concat, longest, progress=progress)
+    if not docs:
+        raise ValueError(f"no document of {longest} tokens or more in {source!r}; if its rows are pieces of longer "
+                         "texts, set LONG_PPL_CONCAT=1")
+    report(f"PPL write selection cache: {len(docs)} documents -> {cache}")
+    _write_selection_cache(cache, docs)
     return docs
 
 
-def build(length: int, kwargs) -> dict:
+def build(length: int, kwargs, longest: int | None = None, env: str = "LONG_PPL_DATA") -> dict:
     _, tokenizer = _tokenizer(kwargs)
     rows = []
-    for ids in _documents(kwargs):
+    for ids in _documents(kwargs, longest, env):
         context, tail = ids[:length - TAIL], ids[length - TAIL:length]
         continuation = tokenizer.decode(tail)
         # eval.py encodes the continuation on its own: count the tokens it scores.
@@ -182,6 +251,33 @@ def long_ppl_64k(**kwargs):
 
 def long_ppl_128k(**kwargs):
     return build(131072, kwargs)
+
+
+def long_ppl_256k(**kwargs):
+    return build(262144, kwargs, longest=LONGEST_256K)
+
+
+def long_ppl_512k(**kwargs):
+    return build(524288, kwargs, longest=LONGEST_1M)
+
+
+def long_ppl_1m(**kwargs):
+    return build(1048576, kwargs, longest=LONGEST_1M)
+
+
+def book_points(length: int) -> list[int]:
+    """8K, 16K, ... up to ``length``: the points of long_ppl_books_<length>'s curve."""
+    points, n = [], 8192
+    while n <= length:
+        points.append(n)
+        n *= 2
+    return points
+
+
+def long_ppl_books(**kwargs):
+    """long_ppl_books_<L>_<point>: the books cut to ``point`` (dataset_kwargs), their last TAIL tokens scored."""
+    return build(int(kwargs["point"]), kwargs, longest=int(kwargs.get("min_length", LONGEST_256K)),
+                 env="LONG_PPL_BOOKS")
 
 
 def process_results(doc, results):

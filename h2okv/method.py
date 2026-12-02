@@ -13,6 +13,7 @@ import json
 from functools import partial
 from pathlib import Path
 
+from .logkv_budget import WIDTHS
 from .options import GQA_SCORE_AGGS, GRANULARITIES, METHODS, H2OSettings
 
 DEFAULT_METHOD = "h2o"
@@ -37,6 +38,11 @@ def add_method_args(parser) -> None:
     group.add_argument("--budget-bytes", type=int, default=None,
                        help="Set --max-capacity-prompt to the most entries per layer and KV head whose persistent "
                             "K/V (and score) bytes fit this total, e.g. the LogKV cache's allocated bytes")
+    source = group.add_mutually_exclusive_group()
+    source.add_argument("--logkv-budget-k", type=int, choices=tuple(WIDTHS),
+                        help="Match the Qwen3-8B LogKV v2 real-int8 cache at the selected window")
+    source.add_argument("--logkv-budget-result", type=Path,
+                        help="Match cache_budget.persistent_cache_bytes from one Qwen3-8B LogKV evaluation JSON")
     group.add_argument("--score-chunk-size", type=int, default=512,
                        help="Prompt queries per chunk when accumulating attention scores (memory/speed only)")
     group.add_argument("--kv-cache-granularity", choices=GRANULARITIES, default="kv_head")
@@ -78,12 +84,23 @@ def h2o_settings(args, settings_class=H2OSettings):
                           score_chunk_size=args.score_chunk_size, streaming=bool(args.streaming))
 
 
-def budget_from_bytes(args, config, element_size: int) -> int:
-    """Entries per layer and stored head whose persistent bytes fit ``args.budget_bytes``."""
+def allocation_cost(args, config, element_size: int) -> tuple[int, int]:
+    """Return bytes per retained position and fixed streaming slack across all layers."""
     heads = config.num_attention_heads if args.kv_cache_granularity == "query_head" else config.num_key_value_heads
-    per_entry = H2OSettings(decode_evict=bool(args.decode_evict), streaming=bool(args.streaming)).entry_bytes(
-        config.head_dim, element_size)
-    return int(args.budget_bytes) // (config.num_hidden_layers * heads * per_entry)
+    lanes = config.num_hidden_layers * heads
+    settings = H2OSettings(decode_evict=bool(args.decode_evict), streaming=bool(args.streaming))
+    per_retained = lanes * settings.entry_bytes(config.head_dim, element_size)
+    # _stream preallocates K/V through capacity + one prefill block in every layer.
+    slack = lanes * 2 * config.head_dim * element_size * (args.prefill_chunk_size if args.streaming else 0)
+    return per_retained, slack
+
+
+def budget_from_bytes(args, config, element_size: int) -> int:
+    per_retained, slack = allocation_cost(args, config, element_size)
+    capacity = (int(args.budget_bytes) - slack) // per_retained
+    if capacity < 2:
+        raise ValueError(f"--budget-bytes {args.budget_bytes} is too small after {slack} prefill-slack bytes")
+    return capacity
 
 
 def method_config(args, num_hidden_layers: int | None = None, max_seq_length: int | None = None) -> dict:
@@ -92,7 +109,9 @@ def method_config(args, num_hidden_layers: int | None = None, max_seq_length: in
     settings = h2o_settings(args)
     config = {**settings.config(), "kv_cache_granularity": args.kv_cache_granularity,
               "budget_from_result": None if args.budget_from_result is None else str(args.budget_from_result),
-              "budget_bytes": args.budget_bytes}
+              "budget_bytes": args.budget_bytes,
+              "logkv_budget_k": args.logkv_budget_k if args.logkv_budget_result is None else None,
+              "logkv_budget_result": str(args.logkv_budget_result) if args.logkv_budget_result else None}
     if num_hidden_layers and max_seq_length:
         config["entries_per_layer_for_full_window_prompt"] = settings.budget_schedule(max_seq_length,
                                                                                        num_hidden_layers)
@@ -105,4 +124,5 @@ def build_cache_factory(args, num_hidden_layers: int):
     from .kv_cache import CompressedKVCache
 
     compressor = None if args.method == "fullkv" else h2o_settings(args, H2OCompressor)
-    return partial(CompressedKVCache, compressor=compressor, granularity=args.kv_cache_granularity)
+    return partial(CompressedKVCache, compressor=compressor, granularity=args.kv_cache_granularity,
+                   stream_chunk_size=args.prefill_chunk_size if args.streaming else None)

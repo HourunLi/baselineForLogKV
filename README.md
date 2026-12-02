@@ -1,5 +1,22 @@
 # H2O baseline（Qwen3-1.7B-Base，SemanticLogKV 评测口径）
 
+## 与 Qwen3-8B LogKV v2 对齐常驻缓存字节
+
+按同一评测窗口的实体 int8 LogKV v2 已注册缓存字节给 baseline 定预算。默认 K=12、B′=695。
+可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 选择另外两组。下例评测 256K、K=24。
+
+```bash
+bash majob.sh configs/qwen3_8b_h2o.yaml --context 256k --logkv-budget-k 24
+```
+
+如需对齐某一次运行，在单一窗口的命令中用 `--logkv-budget-result` 加该次 LogKV 结果 JSON 的路径。
+匹配读取 `cache_budget.persistent_cache_bytes` 并校验 Full KV 窗口和参考字节。Streaming H2O 计入每个 KV 组的 BF16 K/V、FP32 累计分数和每层预分配的一块 K/V 空间。总容量在 recent 和 heavy hitters 之间按配置分配。长文本入口包含 RULER、BABILong 和总 PPL。同一数据目录需包含该长度的完整文档。
+
+在结果的 `cache_budget` 核对 baseline 的 `persistent_cache_bytes`、参考的
+`reference_logkv_bytes` 和整数容量取整余量 `unused_reference_bytes`。
+对照质量时固定同一权重、tokenizer、窗口和样本。整卡 CUDA 峰值另行记录。
+
+
 本分支是一个**独立项目**：在 Qwen3 上实现 H2O（Heavy-Hitter Oracle），并按 SemanticLogKV 的数据集、请求接口和指标口径评测，用于横向对比。
 
 - H2O 的 prompt 压缩规则移植自 [KVCache-Factory](https://github.com/Zefan-Cai/KVCache-Factory)（MIT），见 [LICENSE](LICENSE)；可选的 decode 期淘汰按 [H2O 原实现](https://github.com/FMInference/H2O) 的 real-drop 策略自行实现。

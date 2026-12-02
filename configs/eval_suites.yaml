@@ -88,3 +88,18 @@ contexts:
     ruler_length: 131072
     rope_scaling: {factor: 4.0, beta_fast: 32, beta_slow: 1, original_max_seq_len: 32768}
     long_tasks: [babilong_128k, long_ppl_128k]
+  256k:
+    max_seq_length: 263168
+    ruler_length: 262144
+    rope_scaling: {factor: 8.0, beta_fast: 32, beta_slow: 1, original_max_seq_len: 32768}
+    long_tasks: [babilong_256k, long_ppl_256k]
+  512k:
+    max_seq_length: 525312
+    ruler_length: 524288
+    rope_scaling: {factor: 16.0, beta_fast: 32, beta_slow: 1, original_max_seq_len: 32768}
+    long_tasks: [babilong_512k, long_ppl_512k]
+  1m:
+    max_seq_length: 1049600
+    ruler_length: 1048576
+    rope_scaling: {factor: 32.0, beta_fast: 32, beta_slow: 1, original_max_seq_len: 32768}
+    long_tasks: [babilong_1m, long_ppl_1m]

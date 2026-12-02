@@ -48,13 +48,14 @@ class CompressedKVCache:
     """One layer, one request. ``compressor=None`` keeps the full cache (FullKV reference)."""
 
     def __init__(self, layer_idx: int, compressor=None, granularity: str = "kv_head",
-                 growth: int = 256):
+                 growth: int = 256, stream_chunk_size: int | None = None):
         if granularity not in GRANULARITIES:
             raise ValueError(f"kv_cache_granularity must be one of {GRANULARITIES}")
         self.layer_idx = layer_idx
         self.compressor = compressor
         self.granularity = granularity
         self.growth = growth
+        self.stream_chunk_size = stream_chunk_size
         self.reset()
 
     def reset(self) -> None:
@@ -150,9 +151,12 @@ class CompressedKVCache:
     def _stream(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         """Append the chunk, attend with scores, add them and evict back to the budget."""
         T = q.size(2)
+        if self.stream_chunk_size is not None and T > self.stream_chunk_size:
+            raise ValueError("Streaming H2O input exceeds its configured prefill chunk")
         if self._k is None:
-            self._k = k.new_empty(*k.shape[:2], self.compressor.max_capacity_prompt + T, k.size(3))
-            self._v = v.new_empty(*v.shape[:2], self.compressor.max_capacity_prompt + T, v.size(3))
+            capacity = self.compressor.max_capacity_prompt + (self.stream_chunk_size or T)
+            self._k = k.new_empty(*k.shape[:2], capacity, k.size(3))
+            self._v = v.new_empty(*v.shape[:2], capacity, v.size(3))
             self.prefill_tokens = T
         self._append(k, v)
         self.processed_tokens += T
