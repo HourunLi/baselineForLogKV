@@ -29,7 +29,7 @@ def snapshot(model, processed_tokens):
     return _with_ratios(dict(counts, processed_tokens=processed_tokens))
 
 
-def install_backend(evaluator, backend, provenance, settings=None, capacity_per_layer=None):
+def install_backend(evaluator, backend, provenance, settings=None, capacity_per_layer=None, target_cache_bytes=None):
     class RecordedLM(evaluator.LogKVLM):
         baseline_provenance = dict(provenance, model_backend=backend)
 
@@ -48,16 +48,20 @@ def install_backend(evaluator, backend, provenance, settings=None, capacity_per_
             if self._eval_cache_ready:
                 self._reset_eval_cache()
                 return
-            # Use the actual preset, dtype, device and model window for sizing.
-            super()._set_eval_cache()
-            reference_bytes = self.cache_budget["persistent_cache_bytes"]
-            dense = self.cache_budget["dense_cache_bytes"]
-            self.model.clear_kv_cache()
-            if torch.device(self._device).type == "cuda":
-                # Release unused allocator blocks from the sizing run before measuring requests.
-                with torch.cuda.device(self._device):
-                    torch.cuda.empty_cache()
-            slot_bytes = dense // (self.config.n_layer * self.model.max_seq_length)
+            if target_cache_bytes is None:
+                super()._set_eval_cache()
+                reference_bytes = self.cache_budget["persistent_cache_bytes"]
+                dense = self.cache_budget["dense_cache_bytes"]
+                self.model.clear_kv_cache()
+                if torch.device(self._device).type == "cuda":
+                    with torch.cuda.device(self._device):
+                        torch.cuda.empty_cache()
+                slot_bytes = dense // (self.config.n_layer * self.model.max_seq_length)
+            else:
+                dtype_size = next(self.model.parameters()).element_size()
+                slot_bytes = 2 * self.config.n_query_groups * self.config.head_size * dtype_size
+                dense = slot_bytes * self.config.n_layer * self.model.max_seq_length
+                reference_bytes = target_cache_bytes
             # One total capacity for every layer, as in SnapKV.
             all_layer_slot_bytes = slot_bytes * self.config.n_layer
             target = reference_bytes if capacity_per_layer is None else capacity_per_layer * all_layer_slot_bytes
@@ -73,6 +77,7 @@ def install_backend(evaluator, backend, provenance, settings=None, capacity_per_
                 allocated += sum(t.untyped_storage().nbytes() for t in (cache._k, cache._v))
             if not 0 <= target - allocated < all_layer_slot_bytes:
                 raise RuntimeError(f"SnapKV allocated {allocated} bytes for a {target}-byte target")
+            self._eval_cache_ready = True
             self.cache_budget = dict(method="SnapKV", entries_per_layer=[capacity] * self.config.n_layer,
                                      selection=method.config(), prefill_chunk=self._prefill_chunk(),
                                      persistent_cache_bytes=allocated, target_cache_bytes=target, reference_logkv_bytes=reference_bytes,
