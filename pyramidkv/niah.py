@@ -11,6 +11,7 @@ import sys
 import yaml
 
 from ._vendor.niahlogkv import long_eval_plan as reference
+from .full_eval_data import configure_ppl_sources
 from .logkv_budget import WIDTHS, logkv_budget_bytes
 from .data_env import configure_hf_environment, DEFAULT_HF_CACHE_BASE
 from .options import PyramidKVSettings
@@ -30,7 +31,9 @@ def stages(args):
     selected = args.lengths.lower()
     ultra_only = {name for name in selected.replace(",", " ").split()} <= {"512k", "1m"}
     include_main = args.main if args.main is not None else not ultra_only
-    suites = args.suites or ("ruler,babilong,ppl,books,turns,longbench2" if ultra_only else "")
+    full_8b = args.model_size == "8b"
+    default_suites = ",".join(s for s in reference.SUITES if not (ultra_only and s == "infinitebench"))
+    suites = args.suites or (default_suites if full_8b or ultra_only else "")
     rows = []
 
     def add(folder, tasks, overrides, lengths, limit, optional=()):
@@ -41,7 +44,7 @@ def stages(args):
     if include_main:
         if not args.niah_only:
             add("main", native_main, {"block_size": 32768}, MAIN_LENGTHS, args.limit,
-                ("niah_turns_32k", "long_ppl_books_32k"))
+                () if full_8b else ("niah_turns_32k", "long_ppl_books_32k"))
         add("niah", native_niah, {"block_size": 32768}, MAIN_LENGTHS, args.limit)
     if selected != "none":
         skip = reference.measured(",".join([] if args.niah_only else native_main),
@@ -60,6 +63,8 @@ def run_stage(args, row, config, model, tokenizer, output):
     configure_hf_environment(os.getenv("PYRAMIDKV_HF_CACHE") or os.getenv("HF_HOME") or DEFAULT_HF_CACHE_BASE)
     from ._vendor.niahlogkv import eval as evaluator
 
+    if args.model_size == "8b":
+        configure_ppl_sources(max(row["lengths"]))
     os.environ["EVAL_OPTIONAL_TASKS"] = ",".join(row["optional"])
     needs_metadata = any(task.startswith(("niah_", "ruler_", "long_ppl", "infinitebench"))
                          for task in row["benchmark"].split(","))
@@ -91,7 +96,7 @@ def run_stage(args, row, config, model, tokenizer, output):
                         evaluation_code={str(p.relative_to(ROOT)): file_sha256(p) for p in ROOT.rglob("*")
                                          if p.is_file() and "__pycache__" not in p.parts},
                         compatibility_code={p: file_sha256(Path(__file__).with_name(p)) for p in
-                                            ("niah.py", "niah_cache.py", "compressor.py", "kv_cache.py", "logkv_budget.py")},
+                                            ("niah.py", "full_eval_data.py", "niah_cache.py", "compressor.py", "kv_cache.py", "logkv_budget.py")},
                         versions={p: importlib.metadata.version(p) for p in
                                   ("torch", "lm-eval", "datasets", "transformers", "tokenizers", "pyarrow")},
                         cache={k: os.getenv(k) for k in ("HF_HOME", "HF_DATASETS_CACHE", "HF_HUB_CACHE",

@@ -3,11 +3,15 @@
 ## 与 Qwen3-8B LogKV v2 对齐常驻缓存字节
 
 按同一评测窗口的实体 int8 LogKV v2 已注册缓存字节给 baseline 定预算。默认 K=12、B′=695。
-可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 选择另外两组。下例评测 256K、K=24。
+可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 将全套任务切换到另外两组预算。
 
 ```bash
-bash majob.sh configs/niah/qwen8b.yaml --lengths 256k --no-main --logkv-budget-k 24
+bash majob.sh configs/niah/qwen8b.yaml
 ```
+
+命令先运行原生 32K 主线，再分档运行 32k、64k、128k、256k、512k、1M。各档包括 RULER、BABILong、LongBench v2、多轮 NIAH、总 PPL 和 Books PPL。InfiniteBench 覆盖至 256K，RULER SQuAD 覆盖至 128K。主线已完成的 32K 任务按名称去重。8B 任务缺数据时会报错。
+
+总 PPL 使用 `HF_HOME/long_ppl_data/emozilla--pg19-test`。512K 和 1M 的 Books PPL 使用 `HF_HOME/long_ppl_books_1m/emozilla--pg19`。这两档的两个 PPL 语料都需要至少 1,048,576 token 的完整文档。
 
 如需对齐某一次运行，在单一窗口的命令中用 `--logkv-budget-result` 加该次 LogKV 结果 JSON 的路径。
 匹配读取 `cache_budget.persistent_cache_bytes` 并校验 Full KV 窗口和参考字节。PyramidKV 将总预算向下取整为各层位置之和，再按金字塔分到各层。
@@ -30,7 +34,7 @@ bash majob.sh configs/niah/qwen8b.yaml
 
 `log_kv_*` 参数给出缓存预算的参照。PyramidKV 使用原始 Base 权重；`--backend logkv` 和 `--backend dense` 默认使用 `save_path` 中的 gamma CPT 对照权重。如需测量 PyramidKV 相对同权重 dense 的质量变化，在同一份 YAML 后加 `--backend dense --model /path/to/Qwen3-X-Base`。各次结果记录实际 checkpoint 的 SHA-256。单卡试跑可加 `--no-main --lengths 32k --suites ruler --limit 1`。结果写到 `outputs/niahlogkv/<规模>/<参考配置>/<后端>/`。共享数据路径沿用 `HF_HOME`、`LONG_PPL_DATA`、`LONG_PPL_BOOKS`、`BABILONG_DIR`、`LONGBENCH2_DIR` 和 `INFINITEBENCH_DIR`。
 
-原生主线含 49 个 main 入口及 20 个 NIAH 入口。长文本各档按参考计划去重，每任务默认最多 100 条，窗口为目标长度加 1024。各档包含 RULER、BABILong、多轮 NIAH、LongBench v2、长文 PPL 和书籍 PPL 曲线。InfiniteBench 到 256K，RULER SQuAD 到 128K。可选数据缺失及显式选择任务的行为继承参考评测器。仅选 512K/1M 时默认跑 RULER、BABILong、单点 PPL、书籍 PPL、多轮 NIAH 和 LongBench v2。源码与许可证见 `pyramidkv/_vendor/niahlogkv/SOURCE.json`。[参考配置](https://github.com/HourunLi/LogKV/blob/a126a1b3a11262a5dea85c0416b57753a44e9c6f/exp/qwen1.7b-32k/eval_full_baseline.yaml)
+原生主线含 49 个 main 入口及 20 个 NIAH 入口。长文本各档按参考计划去重，每任务默认最多 100 条，窗口为目标长度加 1024。各档包含 RULER、BABILong、多轮 NIAH、LongBench v2、长文 PPL 和书籍 PPL 曲线。InfiniteBench 到 256K，RULER SQuAD 到 128K。1.7B 的默认评测沿用参考评测器的可选任务规则。仅选 512K/1M 时默认跑 RULER、BABILong、单点 PPL、书籍 PPL、多轮 NIAH 和 LongBench v2。源码与许可证见 `pyramidkv/_vendor/niahlogkv/SOURCE.json`。[参考配置](https://github.com/HourunLi/LogKV/blob/a126a1b3a11262a5dea85c0416b57753a44e9c6f/exp/qwen1.7b-32k/eval_full_baseline.yaml)
 
 流式 PyramidKV 按 2048 tokens 分块 prefill，每块及每次 decode 后按 KV 头选取历史，保留最近 64 个位置。淘汰会影响后续块能访问的历史，与完整 prefill 后一次压缩的论文设置有区别。分配时先测同档 LogKV 的常驻张量存储（包含缓存元数据，排除共享 RoPE），再将总字节数分给各层，底层多、顶层少，每层最多一个完整窗口。每个槽包含一层全部 GQA 头的一对 K/V。槽数取整使两者常驻字节之差小于一个槽，两个 Qwen3 BF16 模型均为 4096 字节。超出某层容量的新块只在处理该层时临时拼接。
 
