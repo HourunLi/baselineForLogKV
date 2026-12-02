@@ -21,7 +21,10 @@ def test_reference_plan(size):
     assert cfg["weight_role"] == "base"
     assert cfg["checkpoint"] == str(Path(cfg["reference_config"]["ckpt_dir"]).resolve()) == cfg["tokenizer"]
     assert cfg["checkpoint"].endswith(f"/Qwen3-{size.upper()}-Base")
-    assert len(rows) == 14
+    assert len(rows) == (12 if size == "8b" else 14)
+    assert ("main" in rows) == (size == "1.7b")
+    assert ("niah" in rows) == (size == "1.7b")
+    assert ("niah_single_1" in rows["long32k/niah"]["benchmark"].split(",")) == (size == "8b")
     for power, label in enumerate(("32k", "64k", "128k", "256k", "512k", "1m")):
         row = rows[f"long{label}/main"]
         assert row["config_overrides"]["block_size"] == (32768 << power) + 1024
@@ -29,6 +32,8 @@ def test_reference_plan(size):
         assert ("infinitebench" in row["benchmark"]) == (power <= 3)
         assert ("ruler_qa_squad" in rows[f"long{label}/niah"]["benchmark"]) == (power <= 2)
         if size == "8b":
+            assert not row["optional"]
+            assert {f"long_ppl_{label}", f"long_ppl_books_{label}", f"niah_turns_{label}"} <= set(row["benchmark"].split(","))
             assert row["kv_budget_bytes"] == logkv_budget_bytes(row["config_overrides"]["block_size"])
 
 
