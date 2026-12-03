@@ -38,11 +38,17 @@ def run(mode, path):
             check=True,
         )
 
-    if mode in ("all", "check"):
+    output = Path(cfg["output_dir"])
+    reuse = mode == "all" and all(
+        (output / name).is_file() for name in ("training.json", "lit_model.pth", "model_config.yaml")
+    )
+    if reuse:
+        print(f"Using existing CPT export in {output} for full evaluation", flush=True)
+    if mode in ("all", "check") and not reuse:
         workers("deepseek4.preflight", 1, 0)
-    if mode in ("all", "prepare"):
+    if mode in ("all", "prepare") and not reuse:
         workers("deepseek4.train", 1, 1, "--prepare")
-    if mode in ("all", "train"):
+    if mode in ("all", "train") and not reuse:
         workers("deepseek4.train", nproc, 2)
     if mode == "all":
         subprocess.run(

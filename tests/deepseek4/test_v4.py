@@ -205,6 +205,17 @@ def test_all_handoff_and_stop(tmp_path, monkeypatch):
     assert "deepseek4.train" in calls[2] and "--prepare" not in calls[2]
     assert calls[3][-3:] == ["--full", "--checkpoint", str(output)]
 
+    output.mkdir()
+    (output / "lit_model.pth").touch()
+    (output / "model_config.yaml").touch()
+    record = output / "training.json"
+    record.touch()
+    calls.clear()
+    pipeline.run("all", path)
+    assert len(calls) == 1
+    assert calls[0][-3:] == ["--full", "--checkpoint", str(output)]
+    record.unlink()
+
     def fail(cmd, check):
         run(cmd, check)
         if "deepseek4.train" in cmd and "--prepare" not in cmd:

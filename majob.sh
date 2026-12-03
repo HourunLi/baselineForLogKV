@@ -23,6 +23,7 @@ mode=${1:-eval}
 if (( $# )); then shift; fi
 case "$mode" in
   eval) exec "$python_bin" -m deepseek4.evaluate "$@" ;;
+  # all reuses the final CPT export when available.
   all|check|prepare|train) exec "$python_bin" -m deepseek4.pipeline "$mode" "$@" ;;
   *) echo 'Usage: bash majob.sh {all|check|prepare|train|eval} [options]' >&2; exit 2 ;;
 esac
