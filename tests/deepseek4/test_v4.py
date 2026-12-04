@@ -214,7 +214,16 @@ def test_all_handoff_and_stop(tmp_path, monkeypatch):
     pipeline.run("all", path)
     assert len(calls) == 1
     assert calls[0][-3:] == ["--full", "--checkpoint", str(output)]
+    calls.clear()
+    pipeline.run("train", path)
+    assert not calls
     record.unlink()
+    (output / "model_config.yaml").unlink()
+    for mode in ("all", "train"):
+        with pytest.raises(RuntimeError, match="Partial final export"):
+            pipeline.run(mode, path)
+    assert not calls
+    (output / "lit_model.pth").unlink()
 
     def fail(cmd, check):
         run(cmd, check)
@@ -285,32 +294,51 @@ def test_reference_chunks_and_resume(tmp_path):
     torch.testing.assert_close(next(iter(reference_loader)), first)
 
 
+def recipe_manifest():
+    from deepseek4 import train
+
+    return dict(dict.fromkeys(train.RESUME_KEYS, 1), config=train.config(train.DEFAULT), git="original")
+
+
 def test_initialize_recipe_in_precreated_output(tmp_path):
     import json
+    import pytest
     from deepseek4.train import initialize_recipe
 
-    (tmp_path / "logs").mkdir()
-    (tmp_path / "logs" / "worker.log").write_text("existing")
+    manifest = recipe_manifest()
+    recipe = tmp_path / "recipe.json"
     (tmp_path / "recipe.tmp").write_text("partial")
-    (tmp_path / ".cpt.lock").touch()
-    manifest = {"world_size": 16}
-    initialize_recipe(tmp_path, {"world_size": 8})
-    artifacts = ["step-00000400", "lit_model.pth", "steps-from-00000000-1.jsonl", "model_config.yaml"]
-    for name in artifacts:
-        (tmp_path / name).touch()
-    (tmp_path / "evaluation" / "main").mkdir(parents=True)
     initialize_recipe(tmp_path, manifest)
-    assert all(not (tmp_path / name).exists() for name in [*artifacts, "evaluation"])
+    stored = recipe.read_bytes()
+    initialize_recipe(tmp_path, dict(manifest, git="new"))
+    assert recipe.read_bytes() == stored
+    # Legacy recipes lack a separate resume identity.
+    recipe.write_text(json.dumps(manifest))
     checkpoint = tmp_path / "checkpoint-00000400"
     checkpoint.mkdir()
-    initialize_recipe(tmp_path, manifest)
-    assert checkpoint.is_dir()
-    (tmp_path / "training.json").write_text("{}")
-    initialize_recipe(tmp_path, manifest)
-    assert not checkpoint.exists() and not (tmp_path / "training.json").exists()
-    assert json.loads((tmp_path / "recipe.json").read_text()) == manifest
-    assert (tmp_path / "logs" / "worker.log").read_text() == "existing"
+    initialize_recipe(tmp_path, dict(manifest, git="new"))
+    with pytest.raises(ValueError, match="world_size"):
+        initialize_recipe(tmp_path, dict(manifest, world_size=8))
+    for name in ("training.json", "lit_model.pth", "model_config.yaml"):
+        artifact = tmp_path / name
+        artifact.write_bytes(b"original")
+        with pytest.raises(FileExistsError, match=name):
+            initialize_recipe(tmp_path, manifest)
+        assert artifact.read_bytes() == b"original"
+        artifact.unlink()
+    assert json.loads(recipe.read_text()) == manifest
+    recipe.unlink()
+    with pytest.raises(FileExistsError, match="without"):
+        initialize_recipe(tmp_path, manifest)
+    assert checkpoint.is_dir() and not recipe.exists()
     assert (tmp_path / "recipe.tmp").read_text() == "partial"
+
+
+def test_training_code_never_deletes():
+    from pathlib import Path
+    for name in ("train.py", "pipeline.py"):
+        source = (Path(__file__).resolve().parents[2] / "deepseek4" / name).read_text()
+        assert not any(call in source for call in ("rmtree", ".unlink(", "os.remove", "shutil.move"))
 
 
 def test_checkpoint_publication_without_rename(tmp_path, monkeypatch):
@@ -326,7 +354,18 @@ def test_checkpoint_publication_without_rename(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "replace", unsupported)
     monkeypatch.setattr(Path, "rename", unsupported)
     (tmp_path / "recipe.tmp").write_text("old temporary file")
-    initialize_recipe(tmp_path, {"world_size": 1})
+    import os
+    import shutil
+    from deepseek4.train import save_model
+
+    monkeypatch.setattr(shutil, "rmtree", unsupported)
+    monkeypatch.setattr(Path, "unlink", unsupported)
+    monkeypatch.setattr(os, "remove", unsupported)
+    initialize_recipe(tmp_path, recipe_manifest())
+    initialize_recipe(tmp_path, recipe_manifest())
+    save_model(tiny(), tmp_path, 0, False)
+    with pytest.raises(FileExistsError):
+        save_model(tiny(), tmp_path, 0, False)
     model = torch.nn.Linear(2, 2)
     opt = torch.optim.AdamW(model.parameters())
     loader = Mock()
@@ -343,3 +382,20 @@ def test_checkpoint_publication_without_rename(tmp_path, monkeypatch):
     loader.load_state_dict.assert_called_once_with({"position": 123})
     with pytest.raises(FileExistsError):
         save_progress(tmp_path, 2, model, opt, loader, 2.5, 0, 1)
+
+
+def test_mmap_export_strict_load(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from deepseek4._vendor.niahlogkv import eval as evaluator
+    from deepseek4.train import save_model
+
+    original = tiny().to(torch.bfloat16)
+    save_model(original, tmp_path, 0, False)
+    load = Mock(wraps=torch.load)
+    monkeypatch.setattr(torch, "load", load)
+    weights = evaluator._load_lit_model_checkpoint(str(tmp_path), map_location="cpu")
+    assert load.call_args.kwargs["mmap"] is True
+    restored = tiny()
+    restored.load_state_dict(weights, strict=True, assign=True)
+    for expected, actual in zip(original.parameters(), restored.parameters()):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

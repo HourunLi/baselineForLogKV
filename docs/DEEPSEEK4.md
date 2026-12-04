@@ -25,7 +25,7 @@ bash majob.sh all
 1. 正式作业直接读取 8B LogKV 的 ProLong LitData 资产。按参照实现对 Qwen tokenizer 文件计算哈希，在 `DEEPSEEK4_DATA_DIR` 下定位 `litdata_<hash>_ctx32768`。`prepare` 核验索引和分片大小。两边使用同一底模、分片、LitData 版本、进程与 worker 数才能复现相同的输入顺序。每卡 16 个 worker，shuffle seed 42，块长 32,769，训练输入与目标相差一个 token。没有合成检索样本。
 2. 全模型 CPT 使用 next-token CE，加 CSA 索引器从本层注意力质量计算的辅助交叉熵。没有外部 teacher。模型采用 BF16、FULL_SHARD、激活重计算，每个 micro-batch 同步分片梯度。词表交叉熵复用参考实现，按 1,024 个 token 分块。AdamW 的 betas 为 (0.9, 0.95)，eps 为 1e-8，weight decay 为 0.1，名称含 bias、norm 或 ln_ 的参数免衰减。前 100 次更新线性预热至 5e-6，之后按参考代码用已完成更新数计算余弦衰减，目标下限为 3e-6。沿用对照的无梯度裁剪设置。
 3. 32,768 上下文 × 全局 batch 128 × 2,000 次优化器更新，共 8,388,608,000 个目标 token。8 卡、每卡 micro-batch 1 时累积 16 次。数据按相同配置最多遍历 10 个 epoch；如无法完成预算，作业报错。采用第 2,000 步权重作为正式评测点。[8B 对照配置](https://github.com/HourunLi/LogKV/blob/a126a1b3a11262a5dea85c0416b57753a44e9c6f/exp/qwen8b-32k/arc_gamma_k12_b128_p1024_2k.yaml) · [优化器与更新循环](https://github.com/HourunLi/LogKV/blob/a126a1b3a11262a5dea85c0416b57753a44e9c6f/demo.py)
-4. 每 400 步，各 rank 在断点目录直接写入权重分片、AdamW 状态和 LitData 读取位置。所有 rank 写完后由 rank 0 创建完成标记；续训跳过缺少标记的新格式断点。配方相同且训练尚未结束时从最近完整断点续训。配方变化或训练已完成后再次启动训练，会在原目录删除旧断点、权重、步日志和默认 evaluation 结果，从 Base 开始新一轮训练。默认输出为 `deepseek4/cpt-32k-b128-2k`。五个断点加最终 BF16 模型合计约 350 GB，使用独立共享存储。每次尝试保存独立的 `steps-from-*.jsonl`。最终 `training.json` 记录底模、分片索引指纹、依赖、实际步数、token 和 GPU 小时；GPU 小时包含之前尝试已记入日志的训练时间。评测前验证最终权重指纹。
+4. 每 400 步，各 rank 在断点目录直接写入权重分片、AdamW 状态和 LitData 读取位置。所有 rank 写完后由 rank 0 创建完成标记；续训跳过缺少标记的新格式断点。配方相同且训练尚未结束时从最近完整断点续训。续训配方不匹配或最终导出不全时停止并保留现场。最终三个文件齐全时，`all` 直接校验权重并评测，`train` 直接返回。新训练使用新的 `DEEPSEEK4_OUTPUT_DIR`。每次启动训练会在 `attempt-*.json` 记录版本、设备和来源断点，单独变更 Git 提交不影响续训。默认输出为 `deepseek4/cpt-32k-b128-2k`。五个断点加最终 BF16 模型合计约 350 GB，使用独立共享存储。每次尝试保存独立的 `steps-from-*.jsonl`。最终 `training.json` 记录底模、分片索引指纹、依赖、实际步数、token 和 GPU 小时；GPU 小时包含之前尝试已记入日志的训练时间。评测前验证最终权重指纹。
 5. 两种方法的输入和更新预算相同。CSA/HCA 模型的参数量、初始化、索引辅助损失和实际算力成本属于方法差异。历史 LogKV 作业实际完成的 token 和 GPU 小时需从该次作业日志核对。64K–1M 的五个档位属于训练长度外推。
 
 多节点需要共享资产和输出目录，使用 `MA_NUM_HOSTS`、`VC_TASK_INDEX`、`MASTER_ADDR`、`MASTER_PORT` 与 `MA_NUM_GPUS`。也支持 `NNODES`、`NODE_RANK` 与 `NPROC_PER_NODE`。一体化入口使用独立的 torchrun 进程依次启动各阶段，ModelArts 环境可由作业名、任务名及主节点索引推导主机地址。单节点使用 standalone，多节点各阶段使用不同 rendezvous 端口。评测使用现有 torch218 环境，检查 lm-eval 0.4.11 和 datasets 4.8.4。
@@ -41,6 +41,8 @@ bash majob.sh eval --no-main --lengths 512k,1m --suites ruler,turns,ppl,books,ba
 ```
 
 可用 `HF_HOME`、`BABILONG_DIR`、`LONGBENCH2_DIR`、`LONG_PPL_DATA`、`LONG_PPL_BOOKS`、`LONG_PPL_DOCS`、`INFINITEBENCH_DIR` 指定与参照相同的离线数据。每阶段保留 `protocol.json` 及参考评测结果文件，包含实际任务、环境、权重、样本和推理指标。重新运行时用新的输出路径。Qwen 的原生上下文是 32K，六档评测使用同一训练产物。
+
+评测用 mmap 读取最终权重。各 rank 的 `[mem]` 行记录加载前、权重转入设备后和评测结束时的 RSS、峰值及 cgroup 用量与上限，写结果的 rank 另记写完时的用量。共享映射的页可能计入多个 rank 的 RSS，分析节点内存以作业 cgroup 的统计范围为准。目标节点峰值待实测。
 
 ## 缓存和验证
 

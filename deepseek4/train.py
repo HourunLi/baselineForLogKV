@@ -7,7 +7,6 @@ import importlib.metadata
 import json
 import math
 import random
-import shutil
 import fcntl
 import os
 from pathlib import Path
@@ -99,7 +98,8 @@ def save_model(model, directory, rank, distributed):
                 for key, tensor in module.state_dict().items():
                     state[f"transformer.h.{i}.{key}"] = tensor.to(device="cpu", dtype=torch.bfloat16, copy=True)
     if rank == 0:
-        torch.save(state, directory / "lit_model.pth")
+        with (directory / "lit_model.pth").open("xb") as stream:
+            torch.save(state, stream)
 
 
 def accumulation_steps(cfg, world):
@@ -180,11 +180,25 @@ def restore_progress(folder, model, opt, loader, rank):
     return state["elapsed"]
 
 
+RESUME_KEYS = ("method", "layout", "attention", "base", "data", "world_size",
+               "accumulation_steps", "precision", "objective", "trainable")
+TRAIN_CONFIG_KEYS = ("training_data", "context_length", "global_batch_size", "micro_batch_size",
+                     "num_workers", "seed", "num_epochs", "steps", "warmup_steps", "learning_rate",
+                     "min_lr", "weight_decay", "entropy_chunk_size", "save_interval")
+
+
+def resume_identity(manifest):
+    identity = {key: manifest[key] for key in RESUME_KEYS}
+    identity["config"] = {key: manifest["config"][key] for key in TRAIN_CONFIG_KEYS}
+    return identity
+
+
+FINAL_FILES = ("training.json", "lit_model.pth", "model_config.yaml")
+
+
 def initialize_recipe(output, manifest):
     """Start in a pre-created directory, preserving unrelated ModelArts files."""
     recipe = output / "recipe.json"
-    reset = output / ".cpt-reset"
-    record = output / "training.json"
     for key in ("base_checkpoint_dir", "data_dir", "tokenized_dir"):
         path = manifest.get("config", {}).get(key)
         if path:
@@ -192,39 +206,25 @@ def initialize_recipe(output, manifest):
             destination = output.resolve()
             if asset.is_relative_to(destination) or destination.is_relative_to(asset):
                 raise ValueError(f"Training output {output} overlaps {key}={path}")
-    if recipe.is_symlink() or reset.is_symlink():
-        raise FileExistsError(f"Expected regular training metadata in {output}")
-    if recipe.is_file() and not reset.exists():
-        try:
-            previous = json.loads(recipe.read_text())
-        except json.JSONDecodeError:
-            previous = None
-        if previous == manifest:
-            if not record.exists():
-                return
-            try:
-                json.loads(record.read_text())
-            except json.JSONDecodeError:
-                final = output / f"checkpoint-{manifest['config']['steps']:08d}" / "complete"
-                if final.is_file():
-                    return  # Retry final export from the published last step.
-
-    # Keep the marker until cleanup and publication both finish. A retry under
-    # the output lock must never resume a partly deleted generation.
-    reset.touch()
-    record.unlink(missing_ok=True)
-    reserved = {"training.json.tmp", "model_config.yaml", "lit_model.pth", "lit_model.pth.tmp", "evaluation"}
-    for entry in output.iterdir():
-        if (entry.name in reserved or entry.match("step-" + "[0-9]" * 8)
-                or entry.match("checkpoint-" + "[0-9]" * 8) or entry.match("steps-from-*.jsonl")
-                or entry.name.startswith(".checkpoint-")):
-            if entry.is_symlink() or not entry.is_dir():
-                entry.unlink()
-            else:
-                shutil.rmtree(entry)
-    recipe.write_text(json.dumps(manifest, indent=2))
-    reset.unlink()
-    print(f"Starting a new CPT run in {output} from the Base checkpoint", flush=True)
+    for name in FINAL_FILES + (".cpt-reset",):
+        artifact = output / name
+        if artifact.exists() or artifact.is_symlink():
+            raise FileExistsError(f"Existing artifact {artifact}; inspect it or use a new DEEPSEEK4_OUTPUT_DIR")
+    if recipe.is_symlink():
+        raise FileExistsError(f"Expected regular file: {recipe}")
+    identity = resume_identity(manifest)
+    if recipe.is_file():
+        previous = json.loads(recipe.read_text())
+        stored = previous.get("resume_identity") or resume_identity(previous)
+        changed = [key for key in identity if identity[key] != stored.get(key)]
+        if changed:
+            raise ValueError(f"Recipe in {recipe} differs in {changed}; use a new DEEPSEEK4_OUTPUT_DIR")
+        return
+    for pattern in ("checkpoint-*", "step-*", "steps-from-*.jsonl", "attempt-*.json"):
+        for artifact in output.glob(pattern):
+            raise FileExistsError(f"Found {artifact} without {recipe}")
+    with recipe.open("x") as stream:
+        json.dump(dict(manifest, resume_identity=identity), stream, indent=2)
 
 
 def train(cfg):
@@ -283,6 +283,9 @@ def train(cfg):
             checkpoint = latest_checkpoint(output)
             if checkpoint is not None:
                 start[0] = checkpoint.name
+            attempt = {key: manifest[key] for key in ("git", "code_sha256", "versions", "device")}
+            with (output / f"attempt-{time.time_ns()}.json").open("x") as stream:
+                json.dump(dict(attempt, starting_checkpoint=start[0]), stream, indent=2)
         if multi:
             dist.broadcast_object_list(start, src=0)
         checkpoint_name = start[0]
@@ -347,7 +350,8 @@ def train(cfg):
         save_model(model, output, rank, multi)
         if not rank:
             log.close()
-            (output / "model_config.yaml").write_bytes((base / "model_config.yaml").read_bytes())
+            with (output / "model_config.yaml").open("xb") as stream:
+                stream.write((base / "model_config.yaml").read_bytes())
             # Earlier failed attempts may have progressed beyond the last published checkpoint.
             # Count their reported wall times as well as work on the final trajectory.
             attempt_seconds = time.monotonic() - started
@@ -361,12 +365,14 @@ def train(cfg):
                             last_seconds = json.loads(line)["attempt_seconds"]
                 attempt_seconds += last_seconds
             manifest.update(
+                attempts=sorted(p.name for p in output.glob("attempt-*.json")),
                 steps=cfg["steps"],
                 tokens=cfg["steps"] * tokens_per_update,
                 gpu_hours=attempt_seconds * world / 3600,
                 weight_sha256=sha256(output / "lit_model.pth"),
             )
-            record.write_text(json.dumps(manifest, indent=2))
+            with record.open("x") as stream:
+                json.dump(manifest, stream, indent=2)
         if multi:
             dist.barrier()
     finally:

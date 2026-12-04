@@ -961,6 +961,32 @@ def _checkpoint_file_for_loading(path: Path, wait_s: float = 120.0) -> Path:
     raise ValueError(details("Too many checkpoint reference hops (limit 16)"))
 
 
+def _log_memory(tag: str) -> None:
+    import resource
+
+    def cgroup_value(v2, v1):
+        for path in (Path("/sys/fs/cgroup") / v2, Path("/sys/fs/cgroup/memory") / v1):
+            try:
+                raw = path.read_text().strip()
+            except OSError:
+                continue
+            return f"{int(raw) / 2**30:.1f}" if raw.isdecimal() else raw
+        return "n/a"
+
+    rss = "n/a"
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                rss = f"{int(line.split()[1]) / 2**20:.1f}"
+                break
+    except OSError:
+        pass
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**30 if sys.platform == "darwin" else 2**20)
+    used = cgroup_value("memory.current", "memory.usage_in_bytes")
+    limit = cgroup_value("memory.max", "memory.limit_in_bytes")
+    print(f"[mem][{_rank_label()}] {tag}: rss={rss} peak={peak:.1f} cgroup={used}/{limit} GiB", flush=True)
+
+
 def _load_lit_model_checkpoint(
     checkpoint_dir: str, map_location: str | torch.device, wait_s: float = 120.0
 ) -> Any:
@@ -979,7 +1005,7 @@ def _load_lit_model_checkpoint(
     if _is_main():
         print(f"[eval] Checkpoint binary: {lit_path} ({lit_path.stat().st_size} bytes)", flush=True)
     try:
-        return torch.load(str(lit_path), map_location=map_location, weights_only=False)
+        return torch.load(str(lit_path), map_location=map_location, weights_only=False, mmap=True)
     except (pickle.UnpicklingError, EOFError) as error:
         with open(lit_path, "rb") as stream:
             head = stream.read(160)
@@ -1444,6 +1470,7 @@ class LogKVLM(LM):
                 print(f"🎯 retention heads {self.log_kv_retention_heads} (tag {self._retention_heads.tag()})")
 
         if is_master: print(f"🔄 正在加载权重...")
+        _log_memory("before weights")
         checkpoint = _load_lit_model_checkpoint(checkpoint_dir, map_location="cpu")
 
         # 🌟 核心修复：检查是不是被包裹过的 checkpoint 字典
@@ -1457,6 +1484,7 @@ class LogKVLM(LM):
         load_result = self.model.load_state_dict(state_dict, strict=True, assign=True)
         self.model.to(device=device, dtype=torch.bfloat16)
         del state_dict, checkpoint
+        _log_memory("weights on GPU")
 
         if is_master:
             print(f"✅ 权重加载完毕！缺失的 keys: {len(load_result.missing_keys)} 个")
@@ -2438,6 +2466,7 @@ def main(
                 limit=limit,
                 log_samples=True,
             )
+        _log_memory("after simple_evaluate")
         _hb("simple_evaluate 已返回")
         if results:
             _drop_empty_lengths(results)
@@ -2667,6 +2696,8 @@ def main(
 
                 # 🌟 第五步：生成 CSV 结果文件
                 extract_results_to_csv(results, benchmark, output_file)
+
+            _log_memory("after write")
 
         eval_done = True
     finally:

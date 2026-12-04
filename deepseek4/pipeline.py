@@ -7,11 +7,21 @@ import subprocess
 import sys
 
 from .evaluate import full_stages, gpu_count, launch_args
-from .train import DEFAULT, config
+from .train import DEFAULT, FINAL_FILES, config
 
 
 def run(mode, path):
     cfg = config(path)
+    output = Path(cfg["output_dir"])
+    reuse = False
+    if mode in ("all", "train"):
+        present = [name for name in FINAL_FILES if (output / name).exists() or (output / name).is_symlink()]
+        reuse = all((output / name).is_file() for name in FINAL_FILES)
+        if present and not reuse:
+            raise RuntimeError(f"Partial final export in {output}: {present}; inspect it before restarting")
+        if reuse and mode == "train":
+            print(f"CPT already complete in {output}; nothing to train", flush=True)
+            return
     nproc = 1 if mode == "prepare" else gpu_count()
     if mode in ("all", "check"):
         # niahLogKV's 8B recipe inherits both held-out PPL sources from the
@@ -38,10 +48,6 @@ def run(mode, path):
             check=True,
         )
 
-    output = Path(cfg["output_dir"])
-    reuse = mode == "all" and all(
-        (output / name).is_file() for name in ("training.json", "lit_model.pth", "model_config.yaml")
-    )
     if reuse:
         print(f"Using existing CPT export in {output} for full evaluation", flush=True)
     if mode in ("all", "check") and not reuse:
