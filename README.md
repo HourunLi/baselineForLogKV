@@ -1,25 +1,29 @@
-# H2O baseline（Qwen3-1.7B-Base，SemanticLogKV 评测口径）
+# H2O baseline
 
-## 与 Qwen3-8B LogKV v2 对齐常驻缓存字节
+## Qwen3-8B-Base，32K–1M 长评
 
-按同一评测窗口的实体 int8 LogKV v2 已注册缓存字节给 baseline 定预算。默认 K=12、B′=695。
-可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 将全套任务切换到另外两组预算。
+在 ModelArts 每个节点执行一次。使用原始 Base 权重，免训练。预算对齐 [LogKV Ulysses K48 Hybrid，P1024，B′=182](https://github.com/HourunLi/LogKV/blob/4f39a5c16d5e81e4df080180648c3269fc59f2b2/exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k48_p1024_hybrid.yaml)。该参照使用 K12 CPT 权重，比较时需区分权重差异。
 
 ```bash
 bash majob.sh configs/niah/qwen8b.yaml
 ```
 
-8B 配置分档运行 32K、64K、128K、256K、512K、1M。各档包括 RULER、BABILong、LongBench v2、多轮 NIAH、总 PPL 和 Books PPL。InfiniteBench 覆盖至 256K，RULER SQuAD 覆盖至 128K。8B 任务缺数据时会报错。
+每档先跑 BABILong、LongBench v2、多轮 NIAH、总 PPL、Books PPL 全部曲线点和支持的 InfiniteBench，再跑 RULER。每个任务最多 100 条，缺数据报错。InfiniteBench 到 256K，RULER SQuAD 到 128K。总 PPL 默认读 `$HF_HOME/long_ppl_data/emozilla--pg19-test`，六档 Books 共用 `$HF_HOME/long_ppl_books_1m/emozilla--pg19`。
 
-总 PPL 使用 `HF_HOME/long_ppl_data/emozilla--pg19-test`。512K 和 1M 的 Books PPL 使用 `HF_HOME/long_ppl_books_1m/emozilla--pg19`。这两档的两个 PPL 语料都需要至少 1,048,576 token 的完整文档。
+| 长度 | 含生成预留的窗口 | Ulysses 上限（B） | H2O 每层每组保留数 | H2O 常驻字节（B） | 字节压缩比 |
+|---|---:|---:|---:|---:|---:|
+| 32K | 33,792 | 3,244,618,368 | 19,801 | 3,244,576,896 | 1.54× |
+| 64K | 66,560 | 3,991,888,512 | 24,829 | 3,991,777,920 | 2.46× |
+| 128K | 132,096 | 4,739,158,656 | 29,858 | 4,739,127,552 | 4.11× |
+| 256K | 263,168 | 5,486,428,800 | 34,886 | 5,486,328,576 | 7.07× |
+| 512K | 525,312 | 6,233,698,944 | 39,915 | 6,233,678,208 | 12.43× |
+| 1M | 1,049,600 | 6,233,698,944 | 39,915 | 6,233,678,208 | 24.83× |
 
-如需对齐某一次运行，在单一窗口的命令中用 `--logkv-budget-result` 加该次 LogKV 结果 JSON 的路径。
-匹配读取 `cache_budget.persistent_cache_bytes` 并校验 Full KV 窗口和参考字节。Streaming H2O 计入每个 KV 组的 BF16 K/V、FP32 累计分数和每层预分配的一块 K/V 空间。总容量在 recent 和 heavy hitters 之间按配置分配。
+压缩比取同窗口 BF16 Full KV 字节除以常驻缓存字节。H2O 每层每组先预留 2,048 个 BF16 K/V 位置，再按每条 512 B K/V 和 4 B 累计分数向下取整。最近窗口占一半，奇数时多出的一条给 heavy hitters。共享 RoPE 和临时工作区不计入，CUDA 峰值单独记录。
 
-在结果的 `cache_budget` 核对 baseline 的 `persistent_cache_bytes`、参考的
-`reference_logkv_bytes` 和整数容量取整余量 `unused_reference_bytes`。
-对照质量时固定同一权重、tokenizer、窗口和样本。整卡 CUDA 峰值另行记录。
+结果在 `outputs/niahlogkv/8b/baseline/h2o/ulysses-k48-p1024-hybrid/long<长度>/{main,niah}/`。核对 JSON 的 `cache_budget` 中 `reference_logkv_bytes`、`persistent_cache_bytes`、`unused_reference_bytes` 和 `kv_byte_compression_factor`。加 `--print-config` 可预览 12 个阶段。显式传 `--logkv-budget-k 12`、`24` 或 `48` 仍选择旧版 v2 预算，单窗口可用 `--logkv-budget-result` 指定 LogKV 结果 JSON。
 
+## Qwen3-1.7B-Base 旧版评测
 
 以下为旧版 1.7B 实验。本分支是一个**独立项目**：在 Qwen3 上实现 H2O（Heavy-Hitter Oracle），并按 SemanticLogKV 的数据集、请求接口和指标口径评测，用于横向对比。
 

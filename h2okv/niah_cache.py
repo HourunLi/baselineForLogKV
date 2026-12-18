@@ -4,6 +4,7 @@ import torch
 from ._vendor.niahlogkv.litgpt.kv_compression import _with_ratios
 from .compressor import H2OCompressor
 from .kv_cache import CompressedKVCache
+from .logkv_budget import streaming_budget
 
 
 class ReferenceCache(CompressedKVCache):
@@ -50,7 +51,7 @@ def install_backend(evaluator, backend, provenance, settings, capacity_per_layer
     if backend != "h2o":
         evaluator.LogKVLM = RecordedLM
         return
-    if capacity_per_layer is not None or target_cache_bytes is None:
+    if target_cache_bytes is None:
         raise ValueError("The full H2O protocol requires a reference byte budget")
 
     chunk = settings["prefill_chunk_size"]
@@ -66,9 +67,9 @@ def install_backend(evaluator, backend, provenance, settings, capacity_per_layer
             dtype_size = next(self.model.parameters()).element_size()
             layers, groups = self.config.n_layer, self.config.n_query_groups
             kv_bytes = 2 * self.config.head_size * dtype_size
-            per_position = layers * groups * (kv_bytes + 4)
-            slack = layers * groups * chunk * kv_bytes
-            capacity = (target_cache_bytes - slack) // per_position
+            capacity, per_position, slack = streaming_budget(target_cache_bytes, chunk, layers * groups, kv_bytes)
+            if capacity_per_layer is not None and capacity != capacity_per_layer:
+                raise ValueError(f"H2O capacity {capacity} differs from the 8B BF16 plan ({capacity_per_layer})")
             compressor = H2OCompressor(max_capacity_prompt=capacity, window_size=capacity // 2,
                                        streaming=True, score_chunk_size=settings["score_chunk_size"],
                                        gqa_score_agg=settings["gqa_score_agg"])
@@ -84,10 +85,17 @@ def install_backend(evaluator, backend, provenance, settings, capacity_per_layer
             self.cache_budget = dict(method="H2O", allocation="fixed", entries_per_layer=[capacity] * layers,
                                      persistent_cache_bytes=allocated, reference_logkv_bytes=target_cache_bytes,
                                      target_cache_bytes=target_cache_bytes, dense_cache_bytes=dense,
+                                     dense_persistent_cache_bytes=dense,
+                                     dense_reference_window_tokens=self.model.max_seq_length,
+                                     kv_byte_compression_factor=dense / allocated,
+                                     kv_byte_retention_ratio=allocated / dense, kv_byte_saving_ratio=1 - allocated / dense,
                                      allocated_fraction_of_dense=allocated / dense,
                                      unused_reference_bytes=target_cache_bytes - allocated,
                                      prefill_chunk=chunk, prefill_slack_bytes=slack,
                                      selection=compressor.config())
+            if evaluator._is_main():
+                print(f"H2O: {capacity} slots per layer/group, {allocated}/{target_cache_bytes} bytes, "
+                      f"{dense / allocated:.2f}x vs BF16 Full KV", flush=True)
             self._eval_cache_ready = True
 
         def _reset_eval_cache(self):

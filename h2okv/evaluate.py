@@ -37,7 +37,7 @@ import yaml
 
 # Only torch-free modules at import time, so --print-config runs without torch or lm-eval.
 from . import method
-from .logkv_budget import WIDTHS, logkv_budget_bytes
+from .logkv_budget import ULYSSES, WIDTHS, budget_label, logkv_budget_bytes
 from .data_env import DEFAULT_HF_CACHE_BASE, configure_hf_environment
 from .options import LOGLIKELIHOOD_MODES
 from .qwen3_config import detect_weights_format, load_config
@@ -208,7 +208,9 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--prefill-chunk-size must be positive")
     if getattr(args, "streaming", False) and args.method != "fullkv" and not args.prefill_chunk_size:
         parser.error("--streaming needs --prefill-chunk-size (the prompt is evicted chunk by chunk)")
-    matched = args.logkv_budget_k is not None or args.logkv_budget_result is not None
+    if args.logkv_budget is not None and args.logkv_budget != ULYSSES:
+        parser.error(f"Unknown logkv_budget: {args.logkv_budget}")
+    matched = args.logkv_budget is not None or args.logkv_budget_k is not None or args.logkv_budget_result is not None
     if matched and (args.method != "h2o" or not args.streaming or args.budget_bytes is not None
                     or args.budget_from_result is not None):
         parser.error("LogKV byte matching requires streaming H2O and a single budget source")
@@ -219,13 +221,13 @@ def parse_args(argv=None) -> argparse.Namespace:
             model_config = load_config(model_dir, weights_format)
             if matched:
                 if (model_config.num_hidden_layers, model_config.num_key_value_heads, model_config.head_dim) != (36, 8, 128):
-                    raise ValueError("LogKV v2 budget matching requires Qwen3-8B")
+                    raise ValueError("LogKV budget matching requires Qwen3-8B")
                 if args.dtype != "bfloat16" or args.kv_cache_granularity != "kv_head":
-                    raise ValueError("LogKV v2 budget matching uses BF16 K/V stored per KV group")
+                    raise ValueError("LogKV budget matching uses BF16 K/V stored per KV group")
                 if args.logkv_budget_k is not None and args.logkv_budget_k not in WIDTHS:
                     raise ValueError("logkv_budget_k must be 12, 24 or 48")
-                args.budget_bytes = logkv_budget_bytes(args.max_seq_length, args.logkv_budget_k or 12,
-                                                     args.logkv_budget_result)
+                args.budget_bytes = logkv_budget_bytes(args.max_seq_length, args.logkv_budget_k,
+                                                       args.logkv_budget_result)
             args.max_capacity_prompt = method.budget_from_bytes(args, model_config, ELEMENT_SIZE[args.dtype])
         except (ValueError, OSError, KeyError, TypeError) as error:
             parser.error(f"Invalid KV budget or model configuration: {error}")
@@ -236,9 +238,8 @@ def parse_args(argv=None) -> argparse.Namespace:
             budget += "-evict"
         args.output = str(REPO_ROOT / "outputs" / f"{args.method}-{budget}")
     if matched:
-        budget_label = (f"matched-{Path(args.logkv_budget_result).stem}" if args.logkv_budget_result
-                        else f"logkv-v2-int8-k{args.logkv_budget_k}")
-        args.output = str(Path(args.output) / budget_label / args.context)
+        args.logkv_budget = budget_label(args.logkv_budget_k, args.logkv_budget_result)
+        args.output = str(Path(args.output) / args.logkv_budget / args.context)
     if args.suite is not None:
         args.output = str(Path(args.output) / args.suite)
     return args
@@ -548,7 +549,7 @@ def main(argv=None) -> None:
     check_evaluation_environment()
     # HF libraries read the cache variables at import time.
     configure_hf_environment(args.hf_cache_base, offline=True)
-    if args.logkv_budget_k is not None or args.logkv_budget_result is not None or args.context in ("256k", "512k", "1m"):
+    if args.logkv_budget or args.context in ("256k", "512k", "1m"):
         from .ruler_patch import apply_patch as apply_ruler_patch
 
         os.environ.setdefault("RULER_SSL_NO_VERIFY", "0")

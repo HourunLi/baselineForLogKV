@@ -177,6 +177,7 @@ def test_platform_launcher_runs_the_long_stages_of_a_long_config(tmp_path):
 
 
 @pytest.mark.parametrize("context, window, k, entries", [
+    ("32k", 32768, None, 19801), ("1m", 1049600, None, 39915),
     ("32k", 32768, 12, 20749), ("128k", 132096, 24, 30332),
     ("256k", 263168, 48, 35081), ("1m", 1049600, 12, 39951),
 ])
@@ -187,9 +188,9 @@ def test_8b_same_byte_budget_and_context(tmp_path, context, window, k, entries):
     (tmp_path / "model_config.yaml").write_text(yaml.safe_dump(litgpt_model_config(model)))
     (tmp_path / "lit_model.pth").touch()
     suite = "niah" if context == "32k" else "ruler"
+    override = [] if k is None else ["--logkv-budget-k", str(k)]
     args = evaluate.parse_args(["--config", str(REPO_ROOT / "configs/qwen3_8b_h2o.yaml"),
-                                "--model", str(tmp_path), "--context", context, "--suite", suite,
-                                "--logkv-budget-k", str(k)])
+                                "--model", str(tmp_path), "--context", context, "--suite", suite, *override])
     assert args.max_seq_length == window and args.max_capacity_prompt == entries
     assert args.window_size == entries // 2
     if context in ("256k", "1m"):

@@ -10,18 +10,66 @@ import torch
 import yaml
 
 
-def test_8b_long_context_stages():
-    result = subprocess.check_output(["bash", "majob.sh", "configs/niah/qwen8b.yaml", "--print-config"],
+def preview(*args):
+    result = subprocess.check_output(["bash", "majob.sh", "configs/niah/qwen8b.yaml", "--print-config", *args],
                                      env={**os.environ, "H2O_PYTHON": sys.executable})
-    rows = {row["folder"]: row for row in json.loads(result)["stages"]}
-    lengths = {"32k": 32768, "64k": 65536, "128k": 131072, "256k": 262144, "512k": 524288, "1m": 1048576}
-    assert set(rows) == {f"long{label}/{phase}" for label in lengths for phase in ("main", "niah")}
-    for label, length in lengths.items():
+    return json.loads(result)
+
+
+def test_8b_long_context_stages():
+    plan = preview()
+    assert plan["backend"] == "h2o" and plan["weight_role"] == "base"
+    assert plan["output"].endswith("/ulysses-k48-p1024-hybrid")
+    assert len(plan["stages"]) == 12
+    rows = {row["folder"]: row for row in plan["stages"]}
+    # Non-RoPE storage measured on Ulysses@4f39a5c1, H2O slots and byte compression.
+    expected = [
+        ("32k", 3244618368, 19801, 1.54), ("64k", 3991888512, 24829, 2.46),
+        ("128k", 4739158656, 29858, 4.11), ("256k", 5486428800, 34886, 7.07),
+        ("512k", 6233698944, 39915, 12.43), ("1m", 6233698944, 39915, 24.83),
+    ]
+    for i, (label, budget, slots, factor) in enumerate(expected):
+        length = 32768 << i
         main, niah = rows[f"long{label}/main"], rows[f"long{label}/niah"]
         assert main["lengths"] == niah["lengths"] == [length]
-        assert not main["optional"]
-        assert {f"long_ppl_{label}", f"long_ppl_books_{label}", f"niah_turns_{label}"} <= set(main["benchmark"].split(","))
-        assert "niah_single_1" in niah["benchmark"].split(",")
+        for row in (main, niah):
+            assert row["limit"] == 100 and not row["optional"]
+            assert row["config_overrides"]["block_size"] == length + 1024
+            rope = row["config_overrides"]["rope_adjustments"]
+            assert (rope or {}).get("factor", 1) == 2**i
+            assert (row["kv_budget_bytes"], row["kv_capacity_per_layer"]) == (budget, slots)
+        dense = (length + 1024) * 36 * 8 * 512
+        allocated = 36 * 8 * (slots * 516 + 2048 * 512)
+        assert 0 <= budget - allocated < 36 * 8 * 516
+        assert round(dense / allocated, 2) == round(dense / budget, 2) == factor
+        names = ["babilong", "long_ppl", "long_ppl_books", "niah_turns", "longbench2"]
+        if length <= 262144:
+            names.append("infinitebench")
+        assert main["benchmark"].split(",") == [f"{name}_{label}" for name in names]
+        ruler = niah["benchmark"].split(",")
+        assert len(ruler) == (13 if length <= 131072 else 12)
+        assert ("ruler_qa_squad" in ruler) == (length <= 131072)
+        assert {"niah_single_1", "niah_multikey_1", "ruler_qa_hotpot"} <= set(ruler)
+
+
+def test_v2_override_and_ultra_long_subset():
+    legacy = preview("--lengths", "1m", "--suites", "books,infinitebench", "--logkv-budget-k", "48")
+    assert legacy["output"].endswith("/logkv-v2-int8-k48")
+    assert len(legacy["stages"]) == 1
+    assert legacy["stages"][0]["benchmark"] == "long_ppl_books_1m"
+    assert legacy["stages"][0]["kv_budget_bytes"] == 6225723792
+
+
+def test_books_source_matches_ulysses_even_when_legacy_folder_exists(tmp_path, monkeypatch):
+    from h2okv.full_eval_data import configure_ppl_sources
+
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    monkeypatch.setenv("LONG_PPL_BOOKS", "")
+    monkeypatch.setenv("LONG_PPL_DATA", "")
+    (tmp_path / "long_ppl_books/emozilla--pg19").mkdir(parents=True)
+    configure_ppl_sources(32768)
+    assert os.environ["LONG_PPL_BOOKS"] == str(tmp_path / "long_ppl_books_1m/emozilla--pg19")
+    assert os.environ["LONG_PPL_DATA"] == str(tmp_path / "long_ppl_data/emozilla--pg19-test")
 
 
 def test_matched_cache_on_reference_requests(tmp_path, monkeypatch):
@@ -50,13 +98,15 @@ def test_matched_cache_on_reference_requests(tmp_path, monkeypatch):
     monkeypatch.setattr(ref, "cache_compression_snapshot", ref.cache_compression_snapshot)
     target = 15_000
     install_backend(ref, "h2o", {}, dict(score_chunk_size=8, prefill_chunk_size=16, gqa_score_agg="mean"),
-                    target_cache_bytes=target)
+                    capacity_per_layer=55, target_cache_bytes=target)
     lm = ref.LogKVLM(str(tmp_path), **kwargs)
     lm._set_eval_cache()
     budget = lm.cache_budget
     bytes_per_entry = config.n_layer * config.n_query_groups * (2 * config.head_size * 2 + 4)
     assert 0 <= target - budget["persistent_cache_bytes"] < bytes_per_entry
     assert budget["prefill_chunk"] == 16
+    assert budget["dense_reference_window_tokens"] == 1024
+    assert budget["kv_byte_compression_factor"] == 1024 * 3 * 2 * 32 / budget["persistent_cache_bytes"]
 
     def storage():
         return {tensor.data_ptr(): tensor.untyped_storage().nbytes() for layer in lm.model.transformer.h

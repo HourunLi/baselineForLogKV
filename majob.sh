@@ -7,6 +7,7 @@ cd "$(dirname "$0")"
 usage="Usage: bash majob.sh [configs/qwen3_1.7b_32k_h2o.yaml] [evaluation options, e.g. --limit 4 --output DIR]"
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     echo "$usage"
+    echo "For the full Qwen3-8B H2O evaluation (32K through 1M): bash majob.sh configs/niah/qwen8b.yaml"
     echo "Runs configs/eval_suites.yaml: main (47 entries), then NIAH (3 entries, 32768 only);"
     echo "Use --context 64k, 128k, 256k, 512k or 1m to run the long and RULER suites at that length."
     echo "Default environment: conda torch218; set H2O_PYTHON to use an existing interpreter."
@@ -115,6 +116,7 @@ export NCCL_IB_TIMEOUT=${NCCL_IB_TIMEOUT:-22}
 
 if (( FULL_PROTOCOL )); then
     export NPROC_PER_NODE="$GPUS_PER_NODE" MASTER_ADDR NODE_RANK EVAL_MASTER_PORT
+    export LITGPT_EXPECTED_WORLD_SIZE="$KV_BASELINE_EXPECTED_WORLD_SIZE"
     exec "$H2O_PYTHON" -m h2okv.niah "$@"
 fi
 

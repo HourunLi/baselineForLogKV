@@ -13,7 +13,7 @@ import json
 from functools import partial
 from pathlib import Path
 
-from .logkv_budget import WIDTHS
+from .logkv_budget import ULYSSES, WIDTHS
 from .options import GQA_SCORE_AGGS, GRANULARITIES, METHODS, H2OSettings
 
 DEFAULT_METHOD = "h2o"
@@ -39,6 +39,8 @@ def add_method_args(parser) -> None:
                        help="Set --max-capacity-prompt to the most entries per layer and KV head whose persistent "
                             "K/V (and score) bytes fit this total, e.g. the LogKV cache's allocated bytes")
     source = group.add_mutually_exclusive_group()
+    source.add_argument("--logkv-budget", choices=(ULYSSES,),
+                        help="Match the Qwen3-8B Ulysses persistent cache at the selected window")
     source.add_argument("--logkv-budget-k", type=int, choices=tuple(WIDTHS),
                         help="Match the Qwen3-8B LogKV v2 real-int8 cache at the selected window")
     source.add_argument("--logkv-budget-result", type=Path,
@@ -110,6 +112,7 @@ def method_config(args, num_hidden_layers: int | None = None, max_seq_length: in
     config = {**settings.config(), "kv_cache_granularity": args.kv_cache_granularity,
               "budget_from_result": None if args.budget_from_result is None else str(args.budget_from_result),
               "budget_bytes": args.budget_bytes,
+              "logkv_budget": args.logkv_budget,
               "logkv_budget_k": args.logkv_budget_k if args.logkv_budget_result is None else None,
               "logkv_budget_result": str(args.logkv_budget_result) if args.logkv_budget_result else None}
     if num_hidden_layers and max_seq_length:

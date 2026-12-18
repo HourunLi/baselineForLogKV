@@ -11,8 +11,14 @@
     "Report the same dense KV denominator for reference and full attention backends",
     "Resolve legacy LitGPT prompt style paths within the bundled package",
     "Dispatch to project-owned streaming H2O after QK norm and RoPE, before dense KV expansion",
-    "Record evaluated backend and provenance in the reference result"
+    "Record evaluated backend and provenance in the reference result and identify streaming H2O at startup"
   ],
+  "long_evaluation_reference": {
+    "branch": "Ulysses",
+    "commit": "4f39a5c16d5e81e4df080180648c3269fc59f2b2",
+    "config": "exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k48_p1024_hybrid.yaml",
+    "changes": "Align the 32K RoPE reset and InfiniteBench length filtering in long_eval_plan.py. Reproduce registered storage sizes locally in h2okv/logkv_budget.py."
+  },
   "generator_sources": {
     "ruler_patch.py": {
       "upstream": "07a13cfb66e15b50a6fbaad631972f2e336cd413d98559e7c8b712d6812e061e",

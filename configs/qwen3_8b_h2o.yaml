@@ -7,7 +7,8 @@ score_chunk_size: 256
 window_size: half
 kv_cache_granularity: kv_head
 gqa_score_agg: mean
-logkv_budget_k: 12
+# Single-context diagnostic. For the complete 32K–1M suite use configs/niah/qwen8b.yaml.
+logkv_budget: ulysses-k48-p1024-hybrid
 loglikelihood_mode: single_forward
 output: outputs/h2o-8b
 long_ppl_data: /home/ma-user/work/bucket-pangu-green/lihourun/data/hf_cache/long_ppl_data/emozilla--pg19-test

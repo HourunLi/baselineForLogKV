@@ -1372,6 +1372,8 @@ class LogKVLM(LM):
         mode_name = "全程 SWA" if swa_window_size is not None else (
             "dense 标准 KV 注意力" if self.log_kv_dense_mode else "logKV 压缩注意力"
         )
+        if getattr(self, "baseline_provenance", {}).get("model_backend") == "h2o":
+            mode_name = "Streaming H2O"
         if is_master: print(f"🔧 正在初始化 Transformer ({mode_name})...")
         self.model = GPT(self.config).to(device).bfloat16()
         if log_kv_alpha_exact_tokens:
@@ -2379,8 +2381,11 @@ def main(
 
     # 多节点时用全局 rank==0（每个节点都有一个 local_rank 0，用它会重复打印）
     if _is_main():
-        print(f"🚀 启动魔改版评估管线 | 任务: {benchmark}")
-        if swa_window_size is not None:
+        print(f"🚀 启动评测 | 任务: {benchmark}")
+        if getattr(LogKVLM, "baseline_provenance", {}).get("model_backend") == "h2o":
+            stage = LogKVLM.baseline_provenance["resolved_eval"]["stage"]
+            print(f"Streaming H2O | {stage['kv_budget_source']} | {stage['kv_budget_bytes']} bytes")
+        elif swa_window_size is not None:
             print(f"🧩 SWA during prefill and decode | window: {swa_window_size} (0 = match LogKV bytes)")
         elif log_kv_dense_mode:
             print(
