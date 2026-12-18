@@ -14,7 +14,7 @@ lengths:
 - 512k
 - 1m
 long_limit: 100
-logkv_budget_k: 12  # LogKV v2 real-int8 persistent bytes per evaluation window
+logkv_budget: ulysses-k48-p1024-hybrid  # LogKV@4f39a5c1, B'=182, direct_int8
 chunkkv:
   chunk_size: 10
   window_size: 64

@@ -10,7 +10,7 @@ import torch
 import yaml
 
 from chunkkv import evaluate as runner
-from chunkkv.core import ChunkKVSettings, streaming_keep
+from chunkkv.core import ChunkKVSettings, streaming_keep, window_scores
 from chunkkv.model import ChunkKVModel
 from chunkkv.semanticlogkv_eval import kv_bytes_per_token
 
@@ -76,6 +76,17 @@ def test_streaming_never_holds_more_than_the_budget(gpt_pair, reuse):
         assert positions[0] == positions[1] and positions[2] == positions[3]
     counts = model.kv_compression_snapshot(70)
     assert counts["retained_slots"] == sum(attn.length for attn in model.attentions) * 2
+
+
+@pytest.mark.parametrize("n", [1, 7])
+def test_streaming_scores_match_full_causal_mask(n):
+    torch.manual_seed(n)
+    queries = torch.randn(1, 4, n, 8)
+    keys = torch.randn(1, 2, 31, 8)
+    logits = queries @ keys.repeat_interleave(2, dim=1).transpose(-1, -2) * 0.4
+    future = torch.arange(31) > torch.arange(31 - n, 31)[:, None]
+    expected = logits.masked_fill(future, float("-inf")).softmax(-1).sum((1, 2))
+    torch.testing.assert_close(window_scores(queries, keys, 0.4), expected)
 
 
 def test_streaming_selection_keeps_whole_chunks_by_score_and_the_window():

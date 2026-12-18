@@ -18,7 +18,7 @@ The window is not entered into the chunk competition and is appended exactly
 once, which is Algorithm 1's "replace the last w selected tokens by the window"
 without duplicated entries; up to ``chunk_size - 1`` budget entries stay unused.
 
-Streaming (``settings.streaming``, the 64K / 128K stages): the model feeds the prompt in chunks and every
+Streaming (``settings.streaming``): the model feeds the prompt in chunks and every
 forward (a prompt chunk or a decode step) ends with a selection over the kept entries plus the forward's
 tokens. The forward's last ``window_size`` queries (all of them when fewer) score every entry; the newest
 ``window_size`` entries are the window; the older ones form chunks by absolute position (``position //
@@ -78,12 +78,16 @@ def window_scores(q: torch.Tensor, k: torch.Tensor, scale: float) -> torch.Tenso
     ``k``: (B, n_query_groups, L, hs) after RoPE. Returns float32 (B, L)."""
     batch, n_head, n, head_size = q.shape
     n_groups, length = k.size(1), k.size(2)
-    hidden = torch.ones(n, length, dtype=torch.bool, device=q.device).tril(diagonal=length - n).logical_not()
+    # Only the last n keys can be in the future for these queries.
+    hidden = torch.ones(n, n, dtype=torch.bool, device=q.device).triu(1) if n > 1 else None
     queries = q.float().view(batch, n_groups, n_head // n_groups, n, head_size)
     scores = torch.zeros(batch, length, device=q.device, dtype=torch.float32)
     for group in range(n_groups):
-        logits = queries[:, group] @ k[:, group, None].float().transpose(-1, -2) * scale
-        scores += logits.masked_fill(hidden, float("-inf")).softmax(dim=-1).sum(dim=(1, 2))
+        logits = queries[:, group] @ k[:, group, None].float().transpose(-1, -2)
+        logits.mul_(scale)
+        if hidden is not None:
+            logits[..., -n:].masked_fill_(hidden, float("-inf"))
+        scores += logits.softmax(dim=-1).sum(dim=(1, 2))
     return scores
 
 
@@ -101,9 +105,8 @@ def streaming_keep(scores: torch.Tensor, positions: torch.Tensor, settings: Chun
     chunk_scores.index_add_(0, member_of, scores[:older].float())
     # Stable sort: equal scores keep the earlier chunk, as in the one-shot selection.
     order = torch.sort(chunk_scores, descending=True, stable=True).indices
-    taken = order[torch.cumsum(sizes[order], dim=0) <= settings.budget - window]
-    chosen = torch.zeros(sizes.numel(), dtype=torch.bool, device=scores.device)
-    chosen[taken] = True
+    chosen = torch.empty_like(order, dtype=torch.bool)
+    chosen[order] = torch.cumsum(sizes[order], dim=0) <= settings.budget - window
     kept = torch.nonzero(chosen[member_of]).flatten()
     window_positions = torch.arange(older, length, device=scores.device)
     return torch.cat((kept, window_positions)), kept.numel()

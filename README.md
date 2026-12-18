@@ -1,29 +1,39 @@
 # ChunkKV baseline（`chunkKV` 分支）
 
-## 与 Qwen3-8B LogKV v2 对齐常驻缓存字节
+## Qwen3-8B-Base 与 Ulysses 等字节评测
 
-按同一评测窗口的实体 int8 LogKV v2 已注册缓存字节给 baseline 定预算。默认 K=12、B′=695。
-可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 将全套任务切换到另外两组预算。
+ChunkKV 直接加载原始 Qwen3-8B-Base，免训练。常驻缓存字节上限来自 [Ulysses K48 Hybrid，P1024，B′=182](https://github.com/HourunLi/LogKV/blob/4f39a5c16d5e81e4df080180648c3269fc59f2b2/exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k48_p1024_hybrid.yaml)。该参照使用 K12 CPT 权重，比较分数时需考虑权重差异。
+
+在 ModelArts 的项目根目录，每个节点执行对应命令一次。
 
 ```bash
+# 32K–1M 六档长评，每档依次运行 main 和 RULER，每任务最多 100 条
 bash majob.sh configs/chunkkv/jobs/chunkkv_8b.yaml
+
+# 原生 32K 主评测，49 个 main 入口和 20 个 NIAH 入口，默认不限样本
+bash majob.sh configs/chunkkv/jobs/chunkkv_8b.yaml --main --lengths none
 ```
 
-8B 配置分档运行 32K、64K、128K、256K、512K、1M。各档包括 RULER、BABILong、LongBench v2、多轮 NIAH、总 PPL 和 Books PPL。InfiniteBench 覆盖至 256K，RULER SQuAD 覆盖至 128K。8B 任务缺数据时会报错。
+六档包括 RULER、BABILong、LongBench v2、多轮 NIAH、总 PPL 和 Books PPL 全部曲线点。InfiniteBench 覆盖到 256K，RULER SQuAD 覆盖到 128K。总 PPL 默认读取 `$HF_HOME/long_ppl_data/emozilla--pg19-test`，Books 各档共用 `$HF_HOME/long_ppl_books_1m/emozilla--pg19`。缺少必需数据时报错。
 
-总 PPL 使用 `HF_HOME/long_ppl_data/emozilla--pg19-test`。512K 和 1M 的 Books PPL 使用 `HF_HOME/long_ppl_books_1m/emozilla--pg19`。这两档的两个 PPL 语料都需要至少 1,048,576 token 的完整文档。
+| 长度 | Ulysses 上限（B） | 每层容量 | ChunkKV 常驻字节（B） | 字节压缩比 |
+|---|---:|---:|---:|---:|
+| 32K | 3,244,618,368 | 21,961 | 3,244,605,984 | 1.54× |
+| 64K | 3,991,888,512 | 27,018 | 3,991,747,392 | 2.46× |
+| 128K | 4,739,158,656 | 32,076 | 4,739,036,544 | 4.11× |
+| 256K | 5,486,428,800 | 37,134 | 5,486,325,696 | 7.07× |
+| 512K | 6,233,698,944 | 42,192 | 6,233,614,848 | 12.43× |
+| 1M | 6,233,698,944 | 42,192 | 6,233,614,848 | 24.83× |
 
-如需对齐某一次运行，在单一窗口的命令中用 `--logkv-budget-result` 加该次 LogKV 结果 JSON 的路径。
-匹配读取 `cache_budget.persistent_cache_bytes` 并校验 Full KV 窗口和参考字节。Streaming ChunkKV 每条保留位置另计每层一份 int64 位置。容量向下取整到跨 36 层的完整位置。
+每层每个位置含 8 组 BF16 K/V 和一个共享 int64 绝对位置。每层容量为 `floor(上限字节 / (36 × (4096 + 8)))`。预填充每块 2,048 token，观察窗 64，按绝对位置每 10 个 token 分块，各层独立选块。整块保留会留少量空槽，解码沿用同一固定空间。
 
-在结果的 `cache_budget` 核对 baseline 的 `persistent_cache_bytes`、参考的
-`reference_logkv_bytes` 和整数容量取整余量 `unused_reference_bytes`。
-对照质量时固定同一权重、tokenizer、窗口和样本。整卡 CUDA 峰值另行记录。
+压缩比为同窗口 BF16 Full KV 字节除以实际分配的常驻字节。长评窗口含额外 1,024 个生成位置。原生 main 使用相同的 32K 字节上限，窗口为 32,768，压缩比为 1.49×。整卡峰值另计。
 
+结果写入 `outputs/niahlogkv/8b/baseline/chunkkv/ulysses-k48-p1024-hybrid/`。长评分别写到 `long<长度>/{main,niah}/`，主评测写到根下的 `main/` 和 `niah/`。追加 `--print-config` 可查看每阶段的 `kv_capacity_per_layer`。结果 JSON 的 `cache_budget` 记录 `reference_logkv_bytes`、`persistent_cache_bytes`、`unused_reference_bytes` 和 `kv_byte_compression_factor`。显式使用 `--logkv-budget-k 12`、`24` 或 `48` 仍可选择历史 v2 预算。单窗口也可用 `--logkv-budget-result` 指定 LogKV 结果 JSON。
 
 ## niahLogKV 同缓存预算评测
 
-当前完整评测采用 `HourunLi/LogKV` 的 `niahLogKV@a126a1b`。ChunkKV 默认加载原始 Qwen3-1.7B-Base。LogKV 和它的 dense 同权重对照加载该规模的 gamma CPT checkpoint。`--model-size 8b` 同样按后端选择 8B Base 或 8B CPT。正式对照使用流式 ChunkKV，逐层常驻 K/V 和位置索引一并计入预算。六档长度、YaRN、任务、生成与评分接口随仓库提供。
+评测器基于 `HourunLi/LogKV` 的 `niahLogKV@a126a1b`。ChunkKV 默认加载原始 Qwen3-1.7B-Base。LogKV 和它的 dense 同权重对照加载该规模的 gamma CPT checkpoint。`--model-size 8b` 同样按后端选择 8B Base 或 8B CPT。正式对照使用流式 ChunkKV，逐层常驻 K/V 和位置索引一并计入预算。六档长度、YaRN、任务、生成与评分接口随仓库提供。
 
 ```bash
 # 先查看完整计划，包括权重、每阶段任务和样本上限
@@ -35,7 +45,7 @@ bash scripts/chunkkv_evaluate_all.sh --lengths 1m --suites ruler --limit 2
 # 同一个参数组合可用 --backend logkv 或 --backend dense
 # 平台多机每节点执行一次
 bash majob.sh configs/chunkkv/jobs/chunkkv_1.7b.yaml
-# 8B 完整评测
+# 8B 六档长评
 bash majob.sh configs/chunkkv/jobs/chunkkv_8b.yaml
 ```
 

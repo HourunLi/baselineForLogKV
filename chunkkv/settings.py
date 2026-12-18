@@ -3,6 +3,8 @@
 from dataclasses import asdict, dataclass
 import math
 
+POSITION_BYTES = 8  # One int64 absolute position per layer, shared by all KV groups.
+
 
 @dataclass(frozen=True)
 class ChunkKVSettings:
@@ -14,7 +16,7 @@ class ChunkKVSettings:
     keep_ratio: float | None = None
     reuse_layers: int = 1
     # Streaming: forwards of at most prefill_chunk_size tokens, each followed by a selection back to the
-    # budget, so a layer never holds more than budget + one chunk (the 64K / 128K stages).
+    # budget, so a layer never holds more than budget + one chunk.
     streaming: bool = False
     prefill_chunk_size: int | None = None
 

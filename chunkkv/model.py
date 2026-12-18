@@ -12,7 +12,7 @@ token. Tokens up to that position are the compressed prompt; the remaining
 continuation is forwarded against the compressed cache. When the prompt fits
 the budget nothing is compressed and the whole call is one dense forward.
 
-With ``settings.streaming`` (64K / 128K) every request is fed ``prefill_chunk_size`` tokens at a time; each
+With ``settings.streaming`` every request is fed ``prefill_chunk_size`` tokens at a time; each
 layer attends over its kept entries plus the chunk and then selects back to the budget
 (``core.streaming_keep``), so it never holds more than budget + one chunk, decode steps included.
 """
@@ -149,9 +149,10 @@ class ChunkKVAttention(nn.Module):
                 scores = window_scores(observed, keys, scale)
                 request.indices, request.chunk_tokens = streaming_keep(scores[0], positions, settings)
             keep, n = request.indices, request.indices.numel()
-            self.keys[:, :, :n] = keys.index_select(2, keep)
-            self.values[:, :, :n] = values.index_select(2, keep)
-            self.positions[:n] = positions.index_select(0, keep)
+            # The candidates are separate tensors. Gather straight into the fixed cache.
+            torch.index_select(keys, 2, keep, out=self.keys[:, :, :n])
+            torch.index_select(values, 2, keep, out=self.values[:, :, :n])
+            torch.index_select(positions, 0, keep, out=self.positions[:n])
             self.length, self.chunk_tokens = n, request.chunk_tokens
         return y
 

@@ -12,18 +12,56 @@ from chunkkv.compare_results import CONTRACT_FIELDS, compare_results
 from .test_semanticlogkv_eval import LOGKV, checkpoint, options, requests, words
 
 
+def preview_8b(*args):
+    command = ["bash", "majob.sh", "configs/chunkkv/jobs/chunkkv_8b.yaml", *args, "--print-config"]
+    return json.loads(subprocess.check_output(command, env={**os.environ, "CHUNKKV_PYTHON": sys.executable}))
+
+
 def test_8b_long_context_stages():
-    result = subprocess.check_output(["bash", "majob.sh", "configs/chunkkv/jobs/chunkkv_8b.yaml", "--print-config"],
-                                     env={**os.environ, "CHUNKKV_PYTHON": sys.executable})
-    rows = {row["folder"]: row for row in json.loads(result)["stages"]}
-    lengths = {"32k": 32768, "64k": 65536, "128k": 131072, "256k": 262144, "512k": 524288, "1m": 1048576}
-    assert set(rows) == {f"long{label}/{phase}" for label in lengths for phase in ("main", "niah")}
-    for label, length in lengths.items():
-        main, niah = rows[f"long{label}/main"], rows[f"long{label}/niah"]
-        assert main["lengths"] == niah["lengths"] == [length]
-        assert not main["optional"]
-        assert {f"long_ppl_{label}", f"long_ppl_books_{label}", f"niah_turns_{label}"} <= set(main["benchmark"].split(","))
-        assert "niah_single_1" in niah["benchmark"].split(",")
+    plan = preview_8b()
+    assert plan["checkpoint"] == plan["tokenizer"] and plan["checkpoint"].endswith("/Qwen3-8B-Base")
+    assert plan["output"].endswith("/ulysses-k48-p1024-hybrid")
+    assert len(plan["stages"]) == 12
+    for power, label in enumerate(("32k", "64k", "128k", "256k", "512k", "1m")):
+        length = 32768 << power
+        main, niah = plan["stages"][2 * power:2 * power + 2]
+        assert [main["folder"], niah["folder"]] == [f"long{label}/main", f"long{label}/niah"]
+        suites = ["babilong", "long_ppl", "long_ppl_books", "niah_turns", "longbench2"]
+        if length <= 262144:
+            suites.append("infinitebench")
+        assert main["benchmark"].split(",") == [f"{suite}_{label}" for suite in suites]
+        ruler = niah["benchmark"].split(",")
+        assert len(ruler) == (13 if power <= 2 else 12)
+        assert ("ruler_qa_squad" in ruler) == (power <= 2)
+        for row in (main, niah):
+            assert row["lengths"] == [length] and row["limit"] == 100 and not row["optional"]
+            config = row["config_overrides"]
+            assert config["block_size"] == length + 1024
+            if power == 0:
+                assert config["rope_adjustments"] is None
+            else:
+                assert config["rope_adjustments"]["factor"] == 2**power
+            capacity = row["kv_capacity_per_layer"]
+            assert capacity == (21961, 27018, 32076, 37134, 42192, 42192)[power]
+            allocated = capacity * 36 * (4096 + 8)
+            assert 0 <= row["kv_budget_bytes"] - allocated < 36 * (4096 + 8)
+            ratio = config["block_size"] * 36 * 4096 / allocated
+            assert round(ratio, 2) == (1.54, 2.46, 4.11, 7.07, 12.43, 24.83)[power]
+
+
+def test_8b_native_main_and_legacy_budget_override():
+    args = ("--main", "--lengths", "none")
+    main, niah = preview_8b(*args)["stages"]
+    assert [main["folder"], niah["folder"]] == ["main", "niah"]
+    assert [len(row["benchmark"].split(",")) for row in (main, niah)] == [49, 20]
+    assert niah["lengths"] == [1024, 2048, 4096, 8192, 16384, 32768]
+    for row in (main, niah):
+        assert row["limit"] is None and not row["optional"]
+        assert row["config_overrides"] == {"block_size": 32768}
+        assert row["kv_budget_bytes"] == 3244618368 and row["kv_capacity_per_layer"] == 21961
+    legacy = preview_8b(*args, "--logkv-budget-k", "12")
+    assert legacy["output"].endswith("/logkv-v2-int8-k12")
+    assert legacy["stages"][0]["kv_budget_bytes"] == 3385589904
 
 
 def test_default_plan_and_length_specific_tasks():
@@ -56,12 +94,15 @@ def test_reference_harness_requests_and_fixed_storage(checkpoint, monkeypatch, e
     target = oracle.cache_budget["persistent_cache_bytes"]
     tuning = options(budget="bytes" if explicit_bytes else "logkv", streaming=True, prefill_chunk_size=12)
     if explicit_bytes:
-        tuning["budget_bytes"] = target
+        tuning.update(budget_bytes=target, expected_capacity=target // (4 * (2 * 2 * 8 * 2 + 8)))
     cls = make_chunkkv_lm(ref, tuning)
     lm = cls(str(checkpoint), **common)
     budget = lm.cache_budget
     assert 0 <= target - budget["persistent_cache_bytes"] < budget["bytes_per_entry"]
-    assert budget["reference_logkv_bytes"] == target
+    assert budget["target_cache_bytes"] == budget["reference_logkv_bytes"] == target
+    assert budget["dense_reference_window_tokens"] == 128
+    assert budget["kv_byte_compression_factor"] == 128 * 256 / budget["persistent_cache_bytes"]
+    assert budget["unused_reference_bytes"] == target - budget["persistent_cache_bytes"]
     assert budget["allocated_fraction_of_dense"] == budget["persistent_cache_bytes"] / budget["dense_cache_bytes"]
 
     def storage():

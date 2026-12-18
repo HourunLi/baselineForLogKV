@@ -12,7 +12,8 @@ import yaml
 
 from ._vendor.niahlogkv import long_eval_plan as reference
 from .full_eval_data import configure_ppl_sources
-from .logkv_budget import WIDTHS, logkv_budget_bytes
+from .logkv_budget import KV_BYTES_PER_LAYER_TOKEN, LAYERS, ULYSSES, WIDTHS, budget_label, logkv_budget_bytes
+from .settings import POSITION_BYTES, ChunkKVSettings
 from .config import BASELINE_ROOT
 from .evaluate import BACKENDS, check_environment, configure_environment, run_evaluation, runtime_environment
 
@@ -28,8 +29,7 @@ def stages(args):
     ultra_only = {name for name in selected.replace(",", " ").split()} <= {"512k", "1m"}
     include_main = args.main if args.main is not None else not ultra_only
     full_8b = args.model_size == "8b"
-    default_suites = ",".join(s for s in reference.SUITES if not (ultra_only and s == "infinitebench"))
-    suites = args.suites or (default_suites if full_8b or ultra_only else "")
+    suites = args.suites or (",".join(reference.SUITES) if full_8b or ultra_only else "")
     rows = []
 
     def add(folder, tasks, overrides, lengths, limit, optional=()):
@@ -45,7 +45,8 @@ def stages(args):
     if selected != "none":
         skip = reference.measured(",".join([] if args.niah_only else native_main),
                                   ",".join(native_niah), MAIN_LENGTHS) if include_main else []
-        for p in reference.plan(selected, suites, args.yarn_mode, args.niah_only, skip=skip):
+        base = {"rope_adjustments": None} if full_8b else {}
+        for p in reference.plan(selected, suites, args.yarn_mode, args.niah_only, base_overrides=base, skip=skip):
             for group in ("main", "niah"):
                 add(f"{p['output_dir']}/{group}", p[group], p["config_overrides"], p["ruler_lengths"],
                     args.limit or args.long_limit, p["optional"] if group == "main" else [])
@@ -59,6 +60,16 @@ def run_stage(args, row, config, model, tokenizer, output):
     if os.getenv("HF_HOME"):
         os.environ.setdefault("CHUNKKV_HF_CACHE", os.environ["HF_HOME"])
     configure_environment()
+    os.environ.setdefault("RULER_SSL_NO_VERIFY", "0")
+    tasks = row["benchmark"].split(",")
+    ruler = any(task.startswith(("niah_", "ruler_")) for task in tasks)
+    if ruler:
+        # lm-eval tries to download punkt_tab on import even in HF offline mode.
+        import nltk
+        try:
+            nltk.data.find("tokenizers/punkt_tab/english/")
+        except LookupError:
+            raise FileNotFoundError(f"Offline RULER needs {os.environ['NLTK_DATA']}/tokenizers/punkt_tab/english/") from None
     from ._vendor.niahlogkv import eval as evaluator
     from .semanticlogkv_eval import file_sha256
 
@@ -67,17 +78,19 @@ def run_stage(args, row, config, model, tokenizer, output):
     os.environ["EVAL_OPTIONAL_TASKS"] = ",".join(row["optional"])
     options = dict(args.chunkkv_options)
     if "kv_budget_bytes" in row:
-        options.update(budget="bytes", budget_bytes=row["kv_budget_bytes"])
+        options.update(budget="bytes", budget_bytes=row["kv_budget_bytes"],
+                       expected_capacity=row["kv_capacity_per_layer"])
     elif "kv_capacity_per_layer" in row:
         options["budget"] = row["kv_capacity_per_layer"]
-    needs_metadata = any(task.startswith(("niah_", "ruler_", "long_ppl", "infinitebench"))
-                         for task in row["benchmark"].split(","))
+    needs_metadata = ruler or any(task.startswith(("long_ppl", "infinitebench")) for task in tasks)
     kwargs = dict(checkpoint_dir=model, tokenizer_dir=tokenizer, arch_name=config["arch_name"],
                   output_path=str(output / row["folder"]), benchmark=row["benchmark"], limit=row["limit"],
                   config_overrides=row["config_overrides"],
                   metadata={"pretrained": tokenizer, "max_seq_lengths": row["lengths"]} if needs_metadata else None)
     if args.backend == "dense":
         kwargs["log_kv_dense_mode"] = True
+    elif "kv_budget_bytes" in row:
+        kwargs.update(log_kv_alpha_exact_tokens=0, log_kv_gamma_cue_tokens=0)
     else:
         kwargs.update({k: v for k, v in config.items() if k.startswith("log_kv_")})
     contract = resolved = None
@@ -152,7 +165,8 @@ def main():
         if not isinstance(job, dict) or job.get("protocol") != "niahLogKV":
             parser.error("expected protocol: niahLogKV in job YAML")
         cli_fields = ("backend", "model_size", "reference", "lengths", "suites", "limit", "long_limit", "output")
-        unknown = set(job) - set(cli_fields) - {"protocol", "base_checkpoint", "cpt_checkpoint", "chunkkv", "main", "budget_by_length", "logkv_budget_k"}
+        unknown = set(job) - set(cli_fields) - {"protocol", "base_checkpoint", "cpt_checkpoint", "chunkkv",
+                                               "main", "budget_by_length", "logkv_budget", "logkv_budget_k"}
         if unknown:
             parser.error(f"unknown job fields: {sorted(unknown)}")
         for field in cli_fields:
@@ -185,22 +199,29 @@ def main():
                                 prefill_chunk_size=config["log_kv_prefill_block"], budget="logkv")
     args.chunkkv_options.update(tuning)
     budgets = job.get("budget_by_length")
-    k = args.logkv_budget_k if args.logkv_budget_k is not None else (job.get("logkv_budget_k") if args.backend == "chunkkv" else None)
-    if args.backend == "chunkkv" and args.model_size == "8b" and k is None and budgets is None:
-        k = 12
-    if k is not None or args.logkv_budget_result is not None:
-        if args.backend != "chunkkv" or args.model_size != "8b":
-            parser.error("LogKV v2 byte matching requires the 8B chunkkv backend")
+    source = None
+    if args.backend == "chunkkv" and args.model_size == "8b" and budgets is None:
+        k = args.logkv_budget_k if args.logkv_budget_k is not None else job.get("logkv_budget_k")
         if k is not None and k not in WIDTHS:
             parser.error("logkv_budget_k must be 12, 24 or 48")
-        if budgets is not None:
-            parser.error("Use either a LogKV byte budget or budget_by_length")
+        if job.get("logkv_budget", ULYSSES) != ULYSSES:
+            parser.error(f"Unknown logkv_budget: {job['logkv_budget']}")
+        source = budget_label(k, args.logkv_budget_result)
+        args.chunkkv_options["budget"] = "bytes"
         try:
             for row in rows:
-                row["kv_budget_bytes"] = logkv_budget_bytes(row["config_overrides"]["block_size"], k or 12,
-                                                           args.logkv_budget_result)
+                window = row["config_overrides"]["block_size"]
+                target = logkv_budget_bytes(window, k, args.logkv_budget_result)
+                capacity = target // (LAYERS * (KV_BYTES_PER_LAYER_TOKEN + POSITION_BYTES))
+                if capacity > window:
+                    raise ValueError(f"ChunkKV capacity {capacity} exceeds the {window}-token window")
+                ChunkKVSettings(**{**args.chunkkv_options, "budget": capacity})
+                row.update(kv_budget_source=source, kv_budget_bytes=target, kv_capacity_per_layer=capacity)
         except (ValueError, OSError, KeyError, TypeError) as error:
             parser.error(f"Invalid LogKV budget: {error}")
+    elif (args.logkv_budget_k is not None or args.logkv_budget_result is not None
+          or (args.backend == "chunkkv" and ("logkv_budget_k" in job or "logkv_budget" in job))):
+        parser.error("LogKV byte matching requires 8B ChunkKV without budget_by_length")
     if budgets is not None and args.backend == "chunkkv":
         if not isinstance(budgets, dict):
             parser.error("budget_by_length must map nominal context lengths to KV capacities")
@@ -223,10 +244,8 @@ def main():
     model = str((args.model or Path(default_checkpoint)).resolve())
     tokenizer = str((args.tokenizer or Path(config["ckpt_dir"])).resolve())
     output = (args.output or BASELINE_ROOT/"outputs/niahlogkv"/args.model_size/args.reference/args.backend).resolve()
-    if args.logkv_budget_result is not None:
-        output = output / f"matched-{args.logkv_budget_result.stem}"
-    elif k is not None:
-        output = output / f"logkv-v2-int8-k{k}"
+    if source is not None:
+        output = output / source
     if args.print_config:
         print(json.dumps(dict(checkpoint=model, weight_role=args.weight_role, tokenizer=tokenizer, backend=args.backend,
                               reference_config=config, chunkkv=args.chunkkv_options, output=str(output), stages=rows), indent=2))

@@ -1346,8 +1346,9 @@ class LogKVLM(LM):
             if is_master: print("⚠️ 未发现训练期保存的 YAML 配置文件，使用显式架构名或已注册的目录名初始化...")
         self.config = _config_for_evaluation(checkpoint_dir, config_overrides, arch_name)
         # The length pass reserves an extra 1024 positions for generation.
+        chunkkv = getattr(self, "model_backend", None) == "chunkkv"
         self._dense_256k_eval = (
-            self.log_kv_dense_mode and self.config.block_size in (262144, 263168)
+            self.log_kv_dense_mode and not chunkkv and self.config.block_size in (262144, 263168)
             and not self.config.latent_attention and self.config.sliding_window_size is None
             and self.config.attention_logit_softcapping is None
         )
@@ -1372,6 +1373,8 @@ class LogKVLM(LM):
         mode_name = "全程 SWA" if swa_window_size is not None else (
             "dense 标准 KV 注意力" if self.log_kv_dense_mode else "logKV 压缩注意力"
         )
+        if chunkkv:
+            mode_name = "ChunkKV"
         if is_master: print(f"🔧 正在初始化 Transformer ({mode_name})...")
         self.model = GPT(self.config).to(device).bfloat16()
         if log_kv_alpha_exact_tokens:
@@ -2379,7 +2382,7 @@ def main(
 
     # 多节点时用全局 rank==0（每个节点都有一个 local_rank 0，用它会重复打印）
     if _is_main():
-        print(f"🚀 启动魔改版评估管线 | 任务: {benchmark}")
+        print(f"🚀 启动评测 | 任务: {benchmark}")
         if swa_window_size is not None:
             print(f"🧩 SWA during prefill and decode | window: {swa_window_size} (0 = match LogKV bytes)")
         elif log_kv_dense_mode:
