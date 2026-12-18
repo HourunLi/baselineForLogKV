@@ -13,7 +13,8 @@
     "Based on the private evaluator from baselineForLogKV@74432fa. Rebased package imports, added DeepSeek4 model/cache metrics. Task definitions and scoring retained.",
     "Memory-map the evaluation checkpoint so ranks on a node share file-backed pages; log CPU memory at phase boundaries.",
     "Fallback to the confirmed SocialIQA Arrow snapshot after cache lookup fails, adapted from niahLogKV@1942782e.",
-    "Check V4 storage against the selected Ulysses plan and isolate per-stage results caches."
+    "Check V4 storage against the selected Ulysses plan and isolate per-stage results caches.",
+    "Run lm-eval once on rank 0. Send document-free request shards over Gloo, gather responses and measurements only to rank 0, log host memory around generation and propagate JSON write errors."
   ],
   "long_evaluation_reference": {
     "branch": "Ulysses",

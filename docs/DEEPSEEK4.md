@@ -53,7 +53,13 @@ bash majob.sh eval --no-main --lengths 512k,1m --suites ruler,turns,ppl,books,ba
 
 可用 `HF_HOME`、`BABILONG_DIR`、`LONGBENCH2_DIR`、`LONG_PPL_DATA`、`LONG_PPL_BOOKS`、`LONG_PPL_DOCS`、`INFINITEBENCH_DIR` 指定与参照相同的离线数据。每阶段保留 `protocol.json` 及参考评测结果文件，包含实际任务、环境、权重、样本和推理指标。重新运行时用新的输出路径。Qwen 的原生上下文是 32K，六档评测使用同一训练产物。
 
-评测用 mmap 读取最终权重。各 rank 的 `[mem]` 行记录加载前、权重转入设备后和评测结束时的 RSS、峰值及 cgroup 用量与上限，写结果的 rank 另记写完时的用量。共享映射的页可能计入多个 rank 的 RSS，分析节点内存以作业 cgroup 的统计范围为准。目标节点峰值待实测。
+### 评测的 CPU 内存
+
+`--ulysses` 选择对照预算和评测计划。推理按请求做数据并行，每个请求的完整序列由一个 rank 运行原生 CSA/HCA。训练仍使用 FSDP。
+
+多卡评测由全局 rank 0 运行一次 lm-eval，保留任务、完整输入和逐样本评分。其他 rank 通过 Gloo 分批接收各自的请求，省去评分文档，处理后释放提示。仍按 `rank::world_size` 分配，答案按原序归并，KV 和速度记录只汇总到 rank 0。默认使用 lm-eval 的单进程 bootstrap，保留抽样次数和种子。JSON 写出失败会中止作业。
+
+评测用 mmap 读取最终权重。各 rank 的 `[mem]` 记录加载前后、`generate_until` 开始、汇总前后和评分后的 RSS、峰值及 cgroup 用量与上限。rank 0 另记生成进度和写出前后用量。共享映射的页可能计入多个 rank 的 RSS，分析节点内存以作业 cgroup 的统计范围为准。rank 0 仍需容纳当前阶段的全部任务和样本，目标节点峰值待实测。
 
 ## 缓存和验证
 

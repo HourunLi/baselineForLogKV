@@ -119,11 +119,13 @@ def _eval_print(*args, **kwargs) -> None:
 def _eval_progress(items, desc: str):
     """Rank 0's shard as one short line at the start, at every 10% and at the end (with the time left), and at
     most every 5 minutes in between when items are slow; never synchronizes model calls."""
-    if _eval_verbose():
-        yield from tqdm.tqdm(items, desc=f"{desc} {_rank_label()}", position=_global_rank())
-        return
-    if not _is_main():
-        yield from items
+    leader = _is_main()
+    if not leader or _eval_verbose():
+        stream = tqdm.tqdm(items, desc=f"{desc} {_rank_label()}", position=_global_rank()) if _eval_verbose() else items
+        for i, item in enumerate(stream):
+            if not leader:
+                items[i] = None  # Release consumed worker prompts. Rank 0 keeps originals for scoring.
+            yield item
         return
     total = len(items)
     label = f"{desc} [{_rank_label()} 分片]"
@@ -137,6 +139,8 @@ def _eval_progress(items, desc: str):
             left = (now - started) / completed * (total - completed)
             print(f"⏳ {label}: {completed}/{total} ({100 * completed // total}%)，已用 {now - started:.0f}s"
                   + (f"，约剩 {left:.0f}s" if completed < total else ""), flush=True)
+            if desc == "generate_until" and completed in (5 * step, 9 * step) and completed < total:
+                _log_memory(f"generate_until {completed}/{total}")
             last_report = now
 
 
@@ -1558,7 +1562,38 @@ class LogKVLM(LM):
             print(f"⚠️ [{_rank_label()}] {kind}: 触发截断，保留 context/prompt 长度 {kept}；"
                   "本轮截断总数将在汇总时报告", flush=True)
 
-    def all_gather_results(self, local_result_list: list, tag: str = ""):
+    def _request_shard(self, kind, requests):
+        """Only rank 0 owns lm-eval's tasks. Keep the original rank::world assignment."""
+        if not _dist_ready():
+            return requests
+        group = self.process_group
+        if not _is_main():
+            shard = []
+            packet = [None]
+            while True:
+                dist.recv_object_list(packet, src=0, group=group)
+                if packet[0] is None:
+                    return shard
+                shard.extend(packet[0])
+
+        _broadcast_obj(kind, group=group)
+        world = _world_size()
+        for rank in range(1, world):
+            batch, size = [], 0
+            for i in range(rank, len(requests), world):
+                req = requests[i]
+                # A document can contain a second copy of a 1M prompt. Only the scorer needs it.
+                batch.append(dataclasses.replace(req, doc=None))
+                size += sum(sys.getsizeof(arg) for arg in req.args)
+                if size >= 1 << 20 or len(batch) == 512:
+                    dist.send_object_list([batch], dst=rank, group=group)
+                    batch, size = [], 0
+            if batch:
+                dist.send_object_list([batch], dst=rank, group=group)
+            dist.send_object_list([None], dst=rank, group=group)
+        return requests[::world]
+
+    def _gather_results(self, local_result_list: list, tag: str = ""):
         for kind, count in self._truncation_counts.items():
             print(f"⚠️ [{_rank_label()}] {kind}: 本 rank 本轮共截断 {count} 次", flush=True)
         self._truncation_counts.clear()
@@ -1580,9 +1615,11 @@ class LogKVLM(LM):
         )
 
         dp_size = _world_size()
-        all_results_list = [None for _ in range(dp_size)]
+        all_results_list = [None] * dp_size if _is_main() else None
         t0 = time.perf_counter()
-        dist.all_gather_object(all_results_list, local_result_list, group=self.process_group)
+        dist.gather_object(local_result_list, all_results_list, dst=0, group=self.process_group)
+        if not _is_main():
+            return []
 
         final_results = []
         max_load = max(len(r) for r in all_results_list)
@@ -1759,10 +1796,7 @@ class LogKVLM(LM):
         return total_logprob, is_greedy, forward_time
 
     def loglikelihood(self, requests):
-        dp_rank = _global_rank()
-        dp_size = _world_size()
-
-        local_requests = requests[dp_rank::dp_size]
+        local_requests = self._request_shard("loglikelihood", requests)
         results = []
 
         for req in _eval_progress(local_requests, "loglikelihood"):
@@ -1775,9 +1809,8 @@ class LogKVLM(LM):
 
             results.append(self._score_tokens(ctx_enc, cont_enc))
 
-        # 清理 CUDA 缓存，避免 all_gather 时 OOM
         torch.cuda.empty_cache()
-        return self.all_gather_results(results, tag="loglikelihood")
+        return self._gather_results(results, tag="loglikelihood")
 
     # ==========================================
     # 🌟 核心 2：自回归生成任务 (LongBench)
@@ -1894,7 +1927,8 @@ class LogKVLM(LM):
         dp_rank = _global_rank()
         dp_size = _world_size()
 
-        local_requests = requests[dp_rank::dp_size]
+        local_requests = self._request_shard("generate_until", requests)
+        _log_memory(f"generate_until start ({len(local_requests)} local requests)")
         results = []
 
         for local_i, req in enumerate(_eval_progress(local_requests, "generate_until")):
@@ -1995,9 +2029,11 @@ class LogKVLM(LM):
             decoded = self.tokenizer.decode(generated_tokens)
             results.append(_before_stop(decoded, gen_args.get("until")))
 
-        # 清理 CUDA 缓存，避免 all_gather 时 OOM
         torch.cuda.empty_cache()
-        return self.all_gather_results(results, tag="generate_until")
+        _log_memory("generate_until before gather")
+        responses = self._gather_results(results, tag="generate_until")
+        _log_memory("generate_until after gather")
+        return responses
 
     def loglikelihood_rolling(self, requests):
         """Rolling log-likelihood over full documents (lm-eval PPL tasks, e.g.
@@ -2010,10 +2046,7 @@ class LogKVLM(LM):
         window starts from BOS). This matches lm-eval's standard rolling-window
         scoring; a ``pass`` stub would return None and break PPL tasks.
         """
-        dp_rank = _global_rank()
-        dp_size = _world_size()
-
-        local_requests = requests[dp_rank::dp_size]
+        local_requests = self._request_shard("loglikelihood_rolling", requests)
         results = []
 
         max_len = self.model.max_seq_length
@@ -2037,7 +2070,7 @@ class LogKVLM(LM):
             results.append(total_logprob)
 
         torch.cuda.empty_cache()
-        return self.all_gather_results(results, tag="loglikelihood_rolling")
+        return self._gather_results(results, tag="loglikelihood_rolling")
 
     @property
     def eot_token_id(self): return self.tokenizer.eos_id
@@ -2051,6 +2084,29 @@ class LogKVLM(LM):
     def device(self): return self._device
     def tok_encode(self, string): return self.tokenizer.encode(string).tolist()
     def tok_decode(self, tokens): return self.tokenizer.decode(torch.tensor(tokens))
+
+
+def _run_harness(lm, benchmark, metadata, limit):
+    """Construct, score and log every sample once. Workers only run their model calls."""
+    if _dist_ready() and not _is_main():
+        torch.manual_seed(evaluator.DEFAULT_OTHER_SEED)
+        while (kind := _broadcast_obj(None, group=lm.process_group)) is not None:
+            getattr(lm, kind)(None)
+        return None
+
+    results = evaluator.simple_evaluate(
+        model=lm,
+        tasks=["piqa"] if benchmark == "debug" else benchmark.split(","),
+        task_manager=_task_manager(metadata),
+        confirm_run_unsafe_code=True,
+        batch_size=1,
+        metadata=metadata,
+        limit=limit,
+        log_samples=True,
+    )
+    _broadcast_obj(None, group=lm.process_group)
+    return results
+
 
 def _resolve_checkpoint_dir(checkpoint_dir: str, group=None) -> str:
     """优先使用指定目录自身的 lit_model.pth；仅在它不存在时回退到最大的 step_* 保存点。
@@ -2469,22 +2525,13 @@ def main(
                 second_order_max_layer=log_kv_diag_second_order_max_layer,
             ) if diag_active else contextlib.nullcontext()
         ):
-            results = evaluator.simple_evaluate(
-                model=lm_model,
-                tasks=["piqa"] if benchmark == "debug" else benchmark.split(","),
-                task_manager=_task_manager(metadata),
-                confirm_run_unsafe_code=True,
-                batch_size=1,
-                metadata=metadata,
-                limit=limit,
-                log_samples=True,
-            )
+            results = _run_harness(lm_model, benchmark, metadata, limit)
         _log_memory("after simple_evaluate")
         _hb("simple_evaluate 已返回")
         if results:
             _drop_empty_lengths(results)
-        compression_samples = lm_model.all_gather_results(lm_model.compression_metrics, tag="KV compression")
-        speed_samples = lm_model.all_gather_results(
+        compression_samples = lm_model._gather_results(lm_model.compression_metrics, tag="KV compression")
+        speed_samples = lm_model._gather_results(
             [{"generation": lm_model.gen_metrics, "scoring": lm_model.ppl_metrics}], tag="inference speed",
         )
 
@@ -2492,6 +2539,7 @@ def main(
         # 不做，直接到下面的 barrier 等 rank 0 写完 —— 各 rank 同时往共享盘写同名文件
         # 会互相截断，而 mkdir/exists 各判各的又会引入分支不一致。
         if _is_main():
+            _log_memory("metrics gathered, before write")
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             gen_metrics = [row for rank in speed_samples for row in rank["generation"]]
             ppl_metrics = [row for rank in speed_samples for row in rank["scoring"]]
@@ -2559,22 +2607,10 @@ def main(
 
             # 🌟 第一步：立即保存原始 results 对象，便于后续恢复
             results_cache_file = Path(output_path if cache_plan is not None else ".") / "eval_results_cache.json"
-            try:
-                with open(results_cache_file, "w", encoding="utf-8") as f:
-                    json.dump(results, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
-                print(f"💾 原始 results 已缓存到: {results_cache_file}")
-            except Exception as e:
-                print(f"❌ 缓存 results 失败: {e}")
-                print(f"⚠️ 尝试使用备用方案...")
-                try:
-                    # 备用方案：先转换为字符串表示
-                    results_str = str(results)
-                    with open(results_cache_file, "w", encoding="utf-8") as f:
-                        json.dump({"results_str": results_str}, f, indent=2, ensure_ascii=False)
-                    print(f"💾 results 已以字符串形式缓存到: {results_cache_file}")
-                except Exception as e2:
-                    print(f"❌ 备用方案也失败了: {e2}")
-                    return
+            # Never materialize a second full string of every prompt on a write error.
+            with open(results_cache_file, "w", encoding="utf-8") as f:
+                json.dump(results, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
+            print(f"💾 原始 results 已缓存到: {results_cache_file}")
 
             # 🌟 第二步：打印表格
             from lm_eval.utils import make_table
@@ -2660,20 +2696,9 @@ def main(
                         writer.writerows(compression_samples)
                     print(f"📊 KV 槽位压缩明细已保存至 {compression_csv}")
 
-                try:
-                    with open(output_file, "w", encoding="utf-8") as f:
-                        json.dump(json_output, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
-                    print(f"✅ 完整结果已保存到: {output_file}")
-                except Exception as e:
-                    print(f"❌ 保存完整结果失败: {e}")
-                    print(f"⚠️ 尝试备用方案...")
-                    try:
-                        json_output["results"] = str(results)
-                        with open(output_file, "w", encoding="utf-8") as f:
-                            json.dump(json_output, f, indent=2, ensure_ascii=False)
-                        print(f"✅ 完整结果已以备用方案保存到: {output_file}")
-                    except Exception as e2:
-                        print(f"❌ 备用方案也失败了: {e2}")
+                with open(output_file, "w", encoding="utf-8") as f:
+                    json.dump(json_output, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
+                print(f"✅ 完整结果已保存到: {output_file}")
 
                 # 🌟 第四步：保存推理时延 xlsx
                 inference_xlsx = output_file.with_suffix(".inference_metrics.xlsx")

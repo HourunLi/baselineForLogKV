@@ -233,6 +233,8 @@ def main():
                 nltk.data.find("tokenizers/punkt_tab/english/")
             except LookupError:
                 raise FileNotFoundError("Offline RULER needs tokenizers/punkt_tab/english/ in NLTK_DATA") from None
+    # lm-eval 0.4.11 otherwise forks one bootstrap process per CPU after generation.
+    os.environ.setdefault("DISABLE_MULTIPROC", "1")
     from ._vendor.niahlogkv import eval as evaluator
 
     if args.ulysses:
