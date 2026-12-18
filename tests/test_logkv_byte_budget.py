@@ -6,11 +6,12 @@ from snapkv.logkv_budget import logkv_budget_bytes
 
 
 @pytest.mark.parametrize("k, expected", [
+    (None, (3244618368, 3991888512, 4739158656, 5486428800, 6233698944, 6233698944)),
     (12, (3385589904, 4098967056, 4812344208, 5525721360, 6239098512, 6239098512)),
     (24, (3384877968, 4097235600, 4809593232, 5521950864, 6234308496, 6234308496)),
     (48, (3384449424, 4094768016, 4805086608, 5515405200, 6225723792, 6225723792)),
 ])
-def test_logkv_v2_reference_bytes(k, expected):
+def test_logkv_reference_bytes(k, expected):
     # Independently checked against registered cache buffers in the 8B LogKV evaluator.
     windows = [(32768 << power) + 1024 for power in range(6)]
     assert tuple(logkv_budget_bytes(window, k) for window in windows) == expected

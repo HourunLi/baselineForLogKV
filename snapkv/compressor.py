@@ -72,11 +72,11 @@ def keep_topk(key_states: torch.Tensor, value_states: torch.Tensor, scores: torc
               capacity: int, window_size: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather the top-``capacity`` older entries per head (position order) plus the window."""
     indices = scores.topk(capacity, dim=-1).indices.sort(dim=-1).values
-    indices = indices.unsqueeze(-1).expand(-1, -1, -1, key_states.size(-1))
-    past_k = key_states[:, :, :-window_size].gather(dim=2, index=indices)
-    past_v = value_states[:, :, :-window_size].gather(dim=2, index=indices)
-    return (torch.cat((past_k, key_states[:, :, -window_size:]), dim=2),
-            torch.cat((past_v, value_states[:, :, -window_size:]), dim=2))
+    # Append the window to the indices to avoid copying both selected K/V tensors twice.
+    length = key_states.size(2)
+    recent = torch.arange(length - window_size, length, device=indices.device).expand(*indices.shape[:-1], -1)
+    keep = torch.cat((indices, recent), dim=-1).unsqueeze(-1).expand(-1, -1, -1, key_states.size(-1))
+    return key_states.gather(2, keep), value_states.gather(2, keep)
 
 
 class SnapKVCompressor(SnapKVSettings):

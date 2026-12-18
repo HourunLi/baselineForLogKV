@@ -1,24 +1,31 @@
 # SnapKV baseline
 
-## 与 Qwen3-8B LogKV v2 对齐常驻缓存字节
+## Qwen3-8B-Base 与 Ulysses 等字节评测
 
-按同一评测窗口的实体 int8 LogKV v2 已注册缓存字节给 baseline 定预算。默认 K=12、B′=695。
-可用 `--logkv-budget-k 24` 或 `--logkv-budget-k 48` 将全套任务切换到另外两组预算。
+在 ModelArts 每节点执行一次。SnapKV 使用原始 Base 权重，免训练。预算来自 [Ulysses K48 Hybrid，P1024，B′=182](https://github.com/HourunLi/LogKV/blob/4f39a5c16d5e81e4df080180648c3269fc59f2b2/exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k48_p1024_hybrid.yaml)，该参照使用 K12 CPT 权重。
 
 ```bash
+# 32K–1M 长评，六档各跑 main 和 RULER，每任务最多 100 条
 bash majob.sh configs/niah/qwen8b.yaml
+
+# 原生 32K 主评测，49 个 main 入口和 20 个 NIAH 入口，默认不限样本
+bash majob.sh configs/niah/qwen8b.yaml --main --lengths none
 ```
 
-8B 配置分档运行 32K、64K、128K、256K、512K、1M。各档包括 RULER、BABILong、LongBench v2、多轮 NIAH、总 PPL 和 Books PPL。InfiniteBench 覆盖至 256K，RULER SQuAD 覆盖至 128K。8B 任务缺数据时会报错。
+长评各档包括 RULER、BABILong、LongBench v2、多轮 NIAH、总 PPL 和 Books PPL 全部曲线点。InfiniteBench 到 256K，RULER SQuAD 到 128K。总 PPL 默认读取 `$HF_HOME/long_ppl_data/emozilla--pg19-test`，Books 六档共用 `$HF_HOME/long_ppl_books_1m/emozilla--pg19`。缺数据报错。
 
-总 PPL 使用 `HF_HOME/long_ppl_data/emozilla--pg19-test`。512K 和 1M 的 Books PPL 使用 `HF_HOME/long_ppl_books_1m/emozilla--pg19`。这两档的两个 PPL 语料都需要至少 1,048,576 token 的完整文档。
+| 长度 | 含生成预留的窗口 | Ulysses 上限（B） | SnapKV 每层每组容量 | SnapKV 常驻字节（B） | 字节压缩比 |
+|---|---:|---:|---:|---:|---:|
+| 32K | 33,792 | 3,244,618,368 | 22,003 | 3,244,474,368 | 1.54× |
+| 64K | 66,560 | 3,991,888,512 | 27,071 | 3,991,781,376 | 2.46× |
+| 128K | 132,096 | 4,739,158,656 | 32,139 | 4,739,088,384 | 4.11× |
+| 256K | 263,168 | 5,486,428,800 | 37,207 | 5,486,395,392 | 7.07× |
+| 512K | 525,312 | 6,233,698,944 | 42,274 | 6,233,554,944 | 12.43× |
+| 1M | 1,049,600 | 6,233,698,944 | 42,274 | 6,233,554,944 | 24.83× |
 
-如需对齐某一次运行，在单一窗口的命令中用 `--logkv-budget-result` 加该次 LogKV 结果 JSON 的路径。
-匹配读取 `cache_budget.persistent_cache_bytes` 并校验 Full KV 窗口和参考字节。Streaming SnapKV 各层使用相同容量。容量向下取整到跨 36 层的完整位置。
+压缩比为同窗口 BF16 Full KV 字节除以实分配字节。每个位置跨 36 层、8 个 KV 组占 147,456 B，容量向下取整，含最近 8 个位置。打分与溢出块只在当前层临时使用，CUDA 峰值单独记录。原生 Main 与 32K 长评使用相同字节上限，Main 窗口为 32,768，对应 1.49×。
 
-在结果的 `cache_budget` 核对 baseline 的 `persistent_cache_bytes`、参考的
-`reference_logkv_bytes` 和整数容量取整余量 `unused_reference_bytes`。
-对照质量时固定同一权重、tokenizer、窗口和样本。整卡 CUDA 峰值另行记录。
+结果写入 `outputs/niahlogkv/8b/baseline/snapkv/ulysses-k48-p1024-hybrid/`。长评按 `long<长度>/{main,niah}/` 分目录，主评测使用根下的 `main/`、`niah/`。JSON 的 `cache_budget` 记录 `reference_logkv_bytes`、`persistent_cache_bytes`、`unused_reference_bytes` 和 `kv_byte_compression_factor`。加 `--print-config` 预览。显式传 `--logkv-budget-k 12`、`24` 或 `48` 仍选择旧版 v2 预算，单窗口可用 `--logkv-budget-result` 指定 LogKV 结果 JSON。
 
 
 ## 用原始 Qwen3 Base 运行 niahLogKV 评测
@@ -32,7 +39,7 @@ bash majob.sh configs/niah/qwen8b.yaml
 
 两份 YAML 的 `model_size`、`arch_name` 和 `ckpt_dir` 分别对应 Qwen3-1.7B-Base 或 Qwen3-8B-Base。`ckpt_dir` 指向原始权重的 LitGPT 版本（`lit_model.pth`）及 tokenizer。在其他机器上运行时修改此路径。`snapkv` 段控制观察窗口、池化核与模式、GQA 分数聚合和 prefill 块大小。`eval_lengths` 和 `long_limit` 控制长文本评测范围与样本上限。用 `bash majob.sh configs/niah/qwen1.7b.yaml --print-config` 可在启动 GPU 前核对最终配置。
 
-`log_kv_*` 参数给出缓存预算的参照。SnapKV 使用原始 Base 权重；`--backend logkv` 和 `--backend dense` 默认使用 `save_path` 中的 gamma CPT 对照权重。如需测量 SnapKV 相对同权重 dense 的质量变化，在同一份 YAML 后加 `--backend dense --model /path/to/Qwen3-X-Base`。各次结果记录实际 checkpoint 的 SHA-256。单卡试跑可加 `--no-main --lengths 32k --suites ruler --limit 1`。结果写到 `outputs/niahlogkv/<规模>/<参考配置>/<后端>/`。共享数据路径沿用 `HF_HOME`、`LONG_PPL_DATA`、`LONG_PPL_BOOKS`、`BABILONG_DIR`、`LONGBENCH2_DIR` 和 `INFINITEBENCH_DIR`。
+1.7B 的 `log_kv_*` 参数给出缓存预算的参照。SnapKV 使用原始 Base 权重。`--backend logkv` 和 `--backend dense` 默认使用 `save_path` 中的 gamma CPT 对照权重。如需测量 SnapKV 相对同权重 dense 的质量变化，在同一份 YAML 后加 `--backend dense --model /path/to/Qwen3-X-Base`。各次结果记录实际 checkpoint 的 SHA-256。单卡试跑可加 `--no-main --lengths 32k --suites ruler --limit 1`。结果写到 `outputs/niahlogkv/<规模>/<参考配置>/<后端>/`。共享数据路径沿用 `HF_HOME`、`LONG_PPL_DATA`、`LONG_PPL_BOOKS`、`BABILONG_DIR`、`LONGBENCH2_DIR` 和 `INFINITEBENCH_DIR`。
 
 1.7B 默认还运行原生主线的 49 个 main 入口及 20 个 NIAH 入口，长文本阶段按参考计划去重。长文本评测每任务默认最多 100 条，窗口为目标长度加 1024。各档包含 RULER、BABILong、多轮 NIAH、LongBench v2、长文 PPL 和书籍 PPL 曲线。InfiniteBench 到 256K，RULER SQuAD 到 128K。1.7B 的默认评测沿用参考评测器的可选任务规则。仅选 512K/1M 时默认跑 RULER、BABILong、单点 PPL、书籍 PPL、多轮 NIAH 和 LongBench v2。源码与许可证见 `snapkv/_vendor/niahlogkv/SOURCE.json`。[参考配置](https://github.com/HourunLi/LogKV/blob/a126a1b3a11262a5dea85c0416b57753a44e9c6f/exp/qwen1.7b-32k/eval_full_baseline.yaml)
 
@@ -40,7 +47,9 @@ bash majob.sh configs/niah/qwen8b.yaml
 
 旧入口固定 2048 个 prompt 槽，每层初次分配另留 256 个槽，解码时还会扩容。与 niahLogKV 对照时，新入口先读取参考缓存的已分配字节（含元数据，排除共享 RoPE），再向下取整到全部层都能保留的最大等容量。每次请求复用固定 K/V 缓冲区，超出的新块只占当前层的临时空间。生成使用参考评测器的停止字符串处理。旧入口沿用其原评测协议。
 
-| 长任务 | 1.7B LogKV 字节 | 1.7B SnapKV 字节 | 8B LogKV 字节 | 8B SnapKV 字节 | SnapKV / dense KV |
+### 历史 niahLogKV 预算（8B 当前默认值见首表）
+
+| 长任务 | 1.7B LogKV 字节 | 1.7B SnapKV 字节 | 旧 8B LogKV 字节 | 旧 8B SnapKV 字节 | SnapKV / dense KV |
 |---|---:|---:|---:|---:|---:|
 | 32K | 2031878912 | 2031812608 | 2612415744 | 2612330496 | 52.4266% |
 | 64K | 2216205824 | 2216116224 | 2849407488 | 2849292288 | 29.0309% |

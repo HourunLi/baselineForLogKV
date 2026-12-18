@@ -40,7 +40,7 @@ def install_backend(evaluator, backend, provenance, settings=None, capacity_per_
     selection = dict(settings or {})
     chunk_size = selection.pop("prefill_chunk_size", None)
 
-    class PyramidLM(RecordedLM):
+    class SnapKVLM(RecordedLM):
         def _prefill_chunk(self):
             return self.log_kv_prefill_block if chunk_size is None else chunk_size
 
@@ -64,8 +64,12 @@ def install_backend(evaluator, backend, provenance, settings=None, capacity_per_
                 reference_bytes = target_cache_bytes
             # One total capacity for every layer, as in SnapKV.
             all_layer_slot_bytes = slot_bytes * self.config.n_layer
-            target = reference_bytes if capacity_per_layer is None else capacity_per_layer * all_layer_slot_bytes
+            target = reference_bytes
+            if target_cache_bytes is None and capacity_per_layer is not None:
+                target = capacity_per_layer * all_layer_slot_bytes
             capacity = min(self.model.max_seq_length, target // all_layer_slot_bytes)
+            if capacity_per_layer is not None and capacity != capacity_per_layer:
+                raise ValueError(f"SnapKV capacity {capacity} differs from planned {capacity_per_layer}")
             method = StreamingSnapKV(self.config.n_layer, capacity, **selection)
             allocated = 0
             for layer, block in enumerate(self.model.transformer.h):
@@ -77,17 +81,24 @@ def install_backend(evaluator, backend, provenance, settings=None, capacity_per_
                 allocated += sum(t.untyped_storage().nbytes() for t in (cache._k, cache._v))
             if not 0 <= target - allocated < all_layer_slot_bytes:
                 raise RuntimeError(f"SnapKV allocated {allocated} bytes for a {target}-byte target")
-            self._eval_cache_ready = True
-            self.cache_budget = dict(method="SnapKV", entries_per_layer=[capacity] * self.config.n_layer,
+            self.cache_budget = dict(method="SnapKV", allocation="fixed", entries_per_layer=[capacity] * self.config.n_layer,
                                      selection=method.config(), prefill_chunk=self._prefill_chunk(),
                                      persistent_cache_bytes=allocated, target_cache_bytes=target, reference_logkv_bytes=reference_bytes,
+                                     dense_persistent_cache_bytes=dense,
+                                     dense_reference_window_tokens=self.model.max_seq_length,
+                                     kv_byte_compression_factor=dense / allocated,
+                                     kv_byte_retention_ratio=allocated / dense, kv_byte_saving_ratio=1 - allocated / dense,
                                      dense_cache_bytes=dense, allocated_fraction_of_dense=allocated / dense,
                                      reference_fraction_of_dense=reference_bytes / dense,
                                      unused_reference_bytes=reference_bytes - allocated)
+            if evaluator._is_main():
+                print(f"SnapKV: {capacity} slots per layer/group, {allocated}/{target} bytes, "
+                      f"{dense / allocated:.2f}x vs BF16 Full KV", flush=True)
+            self._eval_cache_ready = True
 
         def _reset_eval_cache(self):
             for block in self.model.transformer.h:
                 block.attn.snap_cache.rewind()
 
-    evaluator.LogKVLM = PyramidLM
+    evaluator.LogKVLM = SnapKVLM
     evaluator.cache_compression_snapshot = snapshot

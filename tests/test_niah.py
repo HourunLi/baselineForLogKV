@@ -13,10 +13,15 @@ import yaml
 from snapkv.logkv_budget import logkv_budget_bytes
 
 
+def preview(size, *options):
+    return json.loads(subprocess.check_output(
+        ["bash", "majob.sh", f"configs/niah/qwen{size}.yaml", "--print-config", *options],
+        env={**os.environ, "SNAPKV_PYTHON": sys.executable}))
+
+
 @pytest.mark.parametrize("size", ["1.7b", "8b"])
 def test_reference_plan(size):
-    cfg = json.loads(subprocess.check_output(["bash", "majob.sh", f"configs/niah/qwen{size}.yaml", "--print-config"],
-                                             env={**os.environ, "SNAPKV_PYTHON": sys.executable}))
+    cfg = preview(size)
     rows = {r["folder"]: r for r in cfg["stages"]}
     assert cfg["weight_role"] == "base"
     assert cfg["checkpoint"] == str(Path(cfg["reference_config"]["ckpt_dir"]).resolve()) == cfg["tokenizer"]
@@ -32,9 +37,34 @@ def test_reference_plan(size):
         assert ("infinitebench" in row["benchmark"]) == (power <= 3)
         assert ("ruler_qa_squad" in rows[f"long{label}/niah"]["benchmark"]) == (power <= 2)
         if size == "8b":
-            assert not row["optional"]
-            assert {f"long_ppl_{label}", f"long_ppl_books_{label}", f"niah_turns_{label}"} <= set(row["benchmark"].split(","))
-            assert row["kv_budget_bytes"] == logkv_budget_bytes(row["config_overrides"]["block_size"])
+            assert cfg["output"].endswith("/ulysses-k48-p1024-hybrid")
+            ruler = rows[f"long{label}/niah"]
+            assert len(ruler["benchmark"].split(",")) == (13 if power <= 2 else 12)
+            names = ["babilong", "long_ppl", "long_ppl_books", "niah_turns", "longbench2"]
+            if power <= 3:
+                names.append("infinitebench")
+            assert row["benchmark"].split(",") == [f"{name}_{label}" for name in names]
+            for stage in (row, ruler):
+                assert stage["limit"] == 100 and not stage["optional"]
+                window = stage["config_overrides"]["block_size"]
+                rope = stage["config_overrides"]["rope_adjustments"]
+                assert (rope or {}).get("factor", 1) == 2**power
+                assert stage["kv_budget_bytes"] == logkv_budget_bytes(window)
+                slots = stage["kv_capacity_per_layer"]
+                assert slots == stage["kv_budget_bytes"] // (36 * 8 * 512)
+                assert round(window / slots, 2) == [1.54, 2.46, 4.11, 7.07, 12.43, 24.83][power]
+
+
+def test_8b_main_and_legacy_override():
+    main = preview("8b", "--main", "--lengths", "none")["stages"]
+    assert [(s["folder"], len(s["benchmark"].split(","))) for s in main] == [("main", 49), ("niah", 20)]
+    for stage in main:
+        assert stage["limit"] is None and stage["config_overrides"]["block_size"] == 32768
+        assert stage["kv_capacity_per_layer"] == 22003
+    legacy = preview("8b", "--lengths", "1m", "--suites", "books,infinitebench", "--logkv-budget-k", "12")
+    assert legacy["output"].endswith("/logkv-v2-int8-k12")
+    assert [s["benchmark"] for s in legacy["stages"]] == ["long_ppl_books_1m"]
+    assert legacy["stages"][0]["kv_budget_bytes"] == 6239098512
 
 
 @pytest.mark.parametrize("explicit_bytes", [False, True])
@@ -65,13 +95,18 @@ def test_matched_cache_on_reference_requests(tmp_path, monkeypatch, explicit_byt
     # Restore the evaluator module after exercising its public request methods.
     monkeypatch.setattr(ref, "LogKVLM", ref.LogKVLM)
     monkeypatch.setattr(ref, "cache_compression_snapshot", ref.cache_compression_snapshot)
+    target = oracle.cache_budget["persistent_cache_bytes"]
     install_backend(ref, "snapkv", {}, dict(window_size=11, kernel_size=3,
                                                prefill_chunk_size=16, pooling="avgpool", gqa_score_agg="max"),
-                    target_cache_bytes=oracle.cache_budget["persistent_cache_bytes"] if explicit_bytes else None)
+                    capacity_per_layer=target // (64 * config.n_layer) if explicit_bytes else None,
+                    target_cache_bytes=target if explicit_bytes else None)
     lm = ref.LogKVLM(str(tmp_path), **kwargs)
     lm._set_eval_cache()
     budget = lm.cache_budget
-    assert 0 <= oracle.cache_budget["persistent_cache_bytes"] - budget["persistent_cache_bytes"] < 64 * config.n_layer
+    assert budget["reference_logkv_bytes"] == budget["target_cache_bytes"] == target
+    assert 0 <= target - budget["persistent_cache_bytes"] < 64 * config.n_layer
+    assert budget["dense_reference_window_tokens"] == 1024
+    assert budget["kv_byte_compression_factor"] == 1024 * 64 * config.n_layer / budget["persistent_cache_bytes"]
     assert budget["selection"]["window_size"] == 11 and budget["selection"]["pooling"] == "avgpool"
     assert budget["prefill_chunk"] == 16
     assert len(set(budget["entries_per_layer"])) == 1
