@@ -12,8 +12,18 @@
     "Resolve legacy LitGPT prompt style paths within the bundled package",
     "Based on the private evaluator from baselineForLogKV@74432fa. Rebased package imports, added DeepSeek4 model/cache metrics. Task definitions and scoring retained.",
     "Memory-map the evaluation checkpoint so ranks on a node share file-backed pages; log CPU memory at phase boundaries.",
-    "Fallback to the confirmed SocialIQA Arrow snapshot after cache lookup fails, adapted from niahLogKV@1942782e."
+    "Fallback to the confirmed SocialIQA Arrow snapshot after cache lookup fails, adapted from niahLogKV@1942782e.",
+    "Check V4 storage against the selected Ulysses plan and isolate per-stage results caches."
   ],
+  "long_evaluation_reference": {
+    "branch": "Ulysses",
+    "commit": "4f39a5c16d5e81e4df080180648c3269fc59f2b2",
+    "config": "exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k48_p1024_hybrid.yaml",
+    "changes": "Use registered storage as a ceiling for native V4 attention. Separate main and long passes, reset 32K RoPE and match Books sources.",
+    "baseline_source": "https://github.com/HourunLi/baselineForLogKV/tree/5392d47e965e0650aefc2157cd6eea250d8bf0b8",
+    "baseline_license": "Apache-2.0, with MIT attribution in LICENSE.baseline",
+    "adapted_files": ["full_eval_data.py", "evaluate.py"]
+  },
   "generator_sources": {
     "ruler_patch.py": {
       "upstream": "07a13cfb66e15b50a6fbaad631972f2e336cd413d98559e7c8b712d6812e061e",

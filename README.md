@@ -4,6 +4,24 @@
 
 训练、权重、任务、预算统计和验证范围见[实现与运行说明](docs/DEEPSEEK4.md)。原 Hybrid-CSA4 项目的平台入口已移至 `scripts/hybrid_csa_majob.sh`，其运行说明见 [Hybrid CSA4](docs/HYBRID_CSA.md)。
 
+## 复用 DeepSeek4 CPT 权重评测
+
+在 ModelArts 的项目根目录，每节点执行所选命令一次。两条命令都只评测，沿用 `DEEPSEEK4_OUTPUT_DIR` 或 [8B 配置](configs/deepseek4/qwen8b.yaml) 的 `output_dir`。该目录需有完整导出的 `training.json`、`lit_model.pth`、`model_config.yaml`。加载时校验权重、架构与 Base tokenizer。
+
+```bash
+# 32K、64K、128K、256K、512K、1M，每档 main 和 RULER，每任务最多 100 条
+bash majob.sh eval --ulysses long
+
+# 原生 32K 主评测，49 个 main 入口和 20 个 NIAH 入口，默认不限样本
+bash majob.sh eval --ulysses main
+```
+
+保留 CPT 的 128-token 局部窗口、CSA4、HCA128 和共享 K=V，以 [Ulysses K48 Hybrid，P1024，B′=182](https://github.com/HourunLi/LogKV/blob/4f39a5c16d5e81e4df080180648c3269fc59f2b2/exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k48_p1024_hybrid.yaml) 实际常驻字节为上限。V4 原生缓存用量更低。[预算表](docs/DEEPSEEK4.md#缓存和验证)分别列出两种字节压缩率。命令末尾加 `--print-config` 可查看计划。
+
+结果写到 CPT 目录的 `evaluation/ulysses-k48-p1024-hybrid/`。长评写入 `long<长度>/{main,niah}/`，主评测写入 `main/` 和 `niah/`。已有阶段目录受保护，复跑可用 `--output` 指定新的输出根目录。
+
+## 训练与原始评测流程
+
 在已有的 8B `niahLogKV` 平台作业环境中，切到 `deepseek4` 分支，每节点运行一次：
 
 ```bash

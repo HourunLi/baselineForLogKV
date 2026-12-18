@@ -32,6 +32,17 @@ bash majob.sh all
 
 ## 评测
 
+### Ulysses 预算对照
+
+[两条评测命令](../README.md#复用-deepseek4-cpt-权重评测)从现有 DeepSeek4 CPT 导出读取权重。默认目录为 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/deepseek4/cpt-32k-b128-2k`，可通过 `DEEPSEEK4_OUTPUT_DIR` 或 `--checkpoint` 覆盖。缺少最终导出或指纹不符时停止。训练分片不能替代最终权重。
+
+- `--ulysses long` 独立跑六档共 12 个阶段，每档包括 RULER、BABILong QA1–5、LongBench v2、多轮 NIAH、单点 PPL、Books PPL 的各个曲线点。InfiniteBench 到 256K，RULER SQuAD 到 128K。每任务上限按配置为 100 条。32K 关闭 RoPE 缩放，后续各档的 YaRN 因子依次为 2、4、8、16、32。
+- `--ulysses main` 单独跑原生 32K 的 49 个 main 入口及 20 个 NIAH 入口，NIAH 使用 1K、2K、4K、8K、16K 和 32K，默认不限制样本。两组评测互不去重，所有选中任务都必跑。
+- 两组命令的总 PPL 默认读取 `$HF_HOME/long_ppl_data/emozilla--pg19-test`，Books 各档共用 `$HF_HOME/long_ppl_books_1m/emozilla--pg19`。可用 `LONG_PPL_DATA` 和 `LONG_PPL_BOOKS` 覆盖。512K/1M 优先采用对应的 `_1M` 环境变量。离线环境需准备 `$HF_HOME/nltk_data/tokenizers/punkt_tab/english/`。
+- 每阶段的 `protocol.json` 记录任务、数据、训练来源和预计缓存。评测前按底层 storage 去重统计实际分配，若与计划不符或超出 Ulysses 上限则停止。结果 JSON 的 `cache_budget` 包含 `target_cache_bytes`、`persistent_cache_bytes`、`unused_reference_bytes`，以及参考和实际的 `reference_kv_byte_compression_factor`、`kv_byte_compression_factor`。
+
+### 原始 niahLogKV 流程
+
 `bash majob.sh eval` 加载训练清单指定的模型，按顺序运行 49 个 main 入口、20 个 NIAH 入口及六个长度的去重任务。源协议为 [niahLogKV@a126a1b](https://github.com/HourunLi/LogKV/tree/a126a1b3a11262a5dea85c0416b57753a44e9c6f)。支持 RULER、BABILong、LongBench v2、多轮 NIAH、单点 PPL、书籍 PPL 曲线以及至 256K 的 InfiniteBench。RULER SQuAD 至 128K。多轮 NIAH 在同一次会话共享缓存。各长档窗口为目标长度 + 1024，默认逐档 YaRN 和每任务最多 100 条。完整运行和单选超长档的默认套件与参考入口一致。单独使用 `eval` 时保留参考入口的可选任务规则。一体化入口调用 `eval --full`，此时所有受支持的套件均必跑。
 
 ```bash
@@ -50,18 +61,21 @@ ModelArts 无法通过缓存别名读取 SocialIQA 时，预检和正式评测�
 
 按一个共享 KV 头的逻辑存储位置计数。每层有最近的最多 128 个位置，每个 CSA 层再存 floor(T/4) 项、每个 HCA 层再存 floor(T/128) 项。逐次统计检查实际缓存游标与已回填 token 数一致，汇总使用总 dense 槽位除以总有效槽位。常驻字节另计 index key、局部 KV、压缩池和用于跨块压缩的尾部 hidden 状态。与 Qwen BF16 dense 字节比较时使用其原生 8 个 KV 头与独立 K/V。GPU 峰值包含权重、激活和临时工作区，由正式运行单列。
 
-下表用实际缓冲区形状在 meta device 上统计，batch 为 1，有效输入为档位长度，分配容量含 1024 个额外位置。
+[Ulysses K48 Hybrid 配置](https://github.com/HourunLi/LogKV/blob/4f39a5c16d5e81e4df080180648c3269fc59f2b2/exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k48_p1024_hybrid.yaml)使用 K12 CPT checkpoint、P1024、B′=182。字节上限取该版本实际注册缓存的去重分配字节，排除共享 RoPE。V4 仍使用自己的 CPT 权重，保持原有压缩池和滑窗大小。CSA 的 top-k 控制读取数量，完整压缩池和索引都计入常驻存储。
 
-| 长度 | 主 KV 槽位倍数 | 常驻缓存字节 | Qwen dense 字节 / 常驻字节 |
-|---|---:|---:|---:|
-| 32K | 7.959× | 212,082,688 | 23.495× |
-| 64K | 8.084× | 394,797,056 | 24.860× |
-| 128K | 8.149× | 760,225,792 | 25.622× |
-| 256K | 8.181× | 1,491,083,264 | 26.025× |
-| 512K | 8.197× | 2,952,798,208 | 26.233× |
-| 1M | 8.206× | 5,876,228,096 | 26.338× |
+下表按 batch 1 统计，已用 36 层的 CPU BF16 缓冲区核对。两个字节压缩比的分子均为同窗口 Qwen3-8B BF16 Full KV 的字节数，即 `窗口 × 36 × 4096`。长评窗口多留 1024 个生成位置。原生主评测使用 32768 个位置。
 
-`python -m deepseek4.budget` 可复算。默认 prefill 每次 256 tokens，可用 `DEEPSEEK4_PREFILL_CHUNK` 调整。Indexer 按 query 和历史块分块计算，保持全历史检索。长上下文仍需大量计算，本实现使用 PyTorch 参考算子，尚无目标 GPU 吞吐结果。
+| 长度 | Ulysses 上限（B） | V4 常驻（B） | Ulysses 字节压缩比 | V4 字节压缩比 |
+|---|---:|---:|---:|---:|
+| 原生 main | 3,244,618,368 | 206,372,864 | 1.49× | 23.413× |
+| 32K | 3,244,618,368 | 212,082,688 | 1.54× | 23.495× |
+| 64K | 3,991,888,512 | 394,797,056 | 2.46× | 24.860× |
+| 128K | 4,739,158,656 | 760,225,792 | 4.11× | 25.622× |
+| 256K | 5,486,428,800 | 1,491,083,264 | 7.07× | 26.025× |
+| 512K | 6,233,698,944 | 2,952,798,208 | 12.43× | 26.233× |
+| 1M | 6,233,698,944 | 5,876,228,096 | 24.83× | 26.338× |
+
+`python -m deepseek4.budget` 可复算长评的逻辑槽位倍数、实际字节和上限。默认 prefill 每次 256 tokens，可用 `DEEPSEEK4_PREFILL_CHUNK` 调整。推理时 CSA 每组最多 64 个 query，按 8192 项分块计算全历史索引分数，保留稳定排序的 top-k，随后释放完整索引分数和排序结果。HCA 每组最多 16 个 query。临时工作区和整卡峰值另计，目标 GPU 吞吐尚未测量。
 
 本地验证覆盖 36 层 meta 模型精确参数量、小模型因果性、整段/分块/单 token 等价、重置、indexer 和压缩器梯度、真实 LitGPT 加载与无教师全模型 CPT、训练权重回读和参考评测器请求路径，以及六档任务计划。另在 torch 2.11.0 的 CPU/Gloo 双进程小模型上完成FSDP 梯度累积、断点恢复后与连续训练逐参数一致、逐层 BF16 权重导出及严格回读。开发机运行 Python 3.11；平台记录为 Python 3.10.20、torch 2.11.0+cu128，两侧的 pyarrow 与 jsonargparse 小环境版本也不同。开发机测试环境缺少 LongBench v1 的 fuzzywuzzy 与 rouge，目标环境将使用自己的包在训练前检查。未在目标 CUDA 平台训练 8B 主体或执行 32K–1M 真实任务。
 

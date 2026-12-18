@@ -79,6 +79,23 @@ def test_training_signal():
     assert model.transformer.h[2].attn.compressor.gate.weight.grad.norm() > 0
 
 
+def test_eval_csa_preserves_global_order_across_index_tiles():
+    torch.manual_seed(1)
+    attn = tiny().transformer.h[1].attn
+    keys = torch.randn(1, 8200, attn.g.index_dim)
+    x = torch.randn(1, 4, attn.g.width)
+    qr = torch.randn(1, 4, attn.g.q_rank)
+    qr[:, 0].zero_()  # Exact ties must select the earliest visible blocks.
+    pos = torch.arange(32797, 32801)
+    visible = (pos, (pos + 1) // 4)
+    with torch.no_grad():
+        _, expected, _ = attn.train().index(qr, x, keys, visible)
+        _, actual, _ = attn.eval().index(qr, x, keys, visible)
+    assert torch.equal(actual, expected)
+    assert actual[0, 0].tolist() == [0, 1]
+    assert actual.untyped_storage().nbytes() == actual.numel() * actual.element_size()
+
+
 def test_protocol():
     rows = stages("32k,64k,128k,256k,512k,1m", "", True, None, 100, "per_length")
     assert [len(row["benchmark"].split(",")) for row in rows[:2]] == [49, 20]
@@ -165,6 +182,50 @@ def test_strict_full_plan():
         rows[-2]["benchmark"].split(",")
     )
     assert "infinitebench_256k" in rows[8]["benchmark"].split(",")
+
+
+def test_ulysses_plans_preserve_native_v4_and_match_reference_limits(monkeypatch):
+    import pytest
+    from deepseek4.budget import ULYSSES_BYTES, cache_plan
+    from deepseek4.evaluate import full_stages
+
+    cfg = {"long_limit": 100}
+    main, niah = full_stages(cfg, "main")
+    assert [main["folder"], niah["folder"]] == ["main", "niah"]
+    assert [len(row["benchmark"].split(",")) for row in (main, niah)] == [49, 20]
+    assert niah["lengths"] == [1024, 2048, 4096, 8192, 16384, 32768]
+    for row in (main, niah):
+        assert not row["optional"] and row["limit"] is None
+        assert row["overrides"] == {"block_size": 32768}
+        assert row["cache_budget"]["persistent_cache_bytes"] == 206372864
+        assert row["cache_budget"]["target_cache_bytes"] == 3244618368
+
+    rows = full_stages(cfg, "long")
+    assert len(rows) == 12
+    for i, label in enumerate(("32k", "64k", "128k", "256k", "512k", "1m")):
+        length = 32768 << i
+        tasks, ruler = rows[2*i:2*i+2]
+        assert [tasks["folder"], ruler["folder"]] == [f"long{label}/main", f"long{label}/niah"]
+        suites = ["babilong", "long_ppl", "long_ppl_books", "niah_turns", "longbench2"]
+        if length <= 262144:
+            suites.append("infinitebench")
+        assert tasks["benchmark"].split(",") == [f"{s}_{label}" for s in suites]
+        assert len(ruler["benchmark"].split(",")) == (13 if i < 3 else 12)
+        assert ("ruler_qa_squad" in ruler["benchmark"]) == (i < 3)
+        for row in (tasks, ruler):
+            assert row["lengths"] == [length] and row["limit"] == 100 and not row["optional"]
+            assert row["overrides"]["block_size"] == length + 1024
+            rope = row["overrides"]["rope_adjustments"]
+            assert (rope["factor"] if rope else 1) == 2**i
+            b = row["cache_budget"]
+            assert b["persistent_cache_bytes"] == (212082688, 394797056, 760225792, 1491083264,
+                                                    2952798208, 5876228096)[i]
+            assert b["unused_reference_bytes"] == b["target_cache_bytes"] - b["persistent_cache_bytes"] > 0
+            assert round(b["reference_kv_byte_compression_factor"], 2) == (1.54, 2.46, 4.11, 7.07, 12.43, 24.83)[i]
+            assert b["kv_byte_compression_factor"] == (length + 1024) * 36 * 4096 / b["persistent_cache_bytes"]
+    monkeypatch.setitem(ULYSSES_BYTES, 33792, 212082687)
+    with pytest.raises(ValueError, match="above the Ulysses limit"):
+        cache_plan(33792)
 
 
 def test_platform_rendezvous(monkeypatch):

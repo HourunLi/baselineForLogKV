@@ -163,16 +163,25 @@ class Attention(nn.Module):
         iq = self.rope(self.iq(qr).unflatten(-1, (g.index_heads, g.index_dim)), pos)
         weights = self.iw(x) * (g.index_dim * g.index_heads) ** -0.5
         # Score every completed block, bounding the temporary heads x history tensor.
-        scores = []
-        for tile in keys.split(2048, 1):
+        def score_tile(tile):
             raw = torch.einsum("bqhd,bkd->bqhk", iq, tile)
-            scores.append(torch.einsum("bqhk,bqh->bqk", raw.relu(), weights).float())
-        score = torch.cat(scores, -1)
+            return torch.einsum("bqhk,bqh->bqk", raw.relu() if self.training else raw.relu_(), weights)
+
+        if self.training:
+            score = torch.cat([score_tile(t).float() for t in keys.split(2048, 1)], -1)
+        else:
+            # A 64-query tile bounds the BF16 index logits to 64 MiB at batch one.
+            score = torch.empty((*x.shape[:2], keys.size(1)), device=x.device, dtype=torch.float32)
+            for dst, src in zip(score.split(8192, -1), keys.split(8192, 1)):
+                dst.copy_(score_tile(src))
         valid = torch.arange(keys.size(1), device=x.device) < limits[:, None]
-        score = score.masked_fill(~valid, -torch.inf)
+        score = score.masked_fill(~valid, -torch.inf) if self.training else score.masked_fill_(~valid, -torch.inf)
         # ReLU gives exact ties (often zero). Prefer the earlier block so
         # chunked prefill and decode select the same history.
         ids = score.argsort(dim=-1, descending=True, stable=True)[..., : g.topk]
+        if not self.training:
+            # Drop the full score and sort storage before gathering K/V.
+            return None, ids.clone(), None
         return score, ids, valid
 
     def attend(self, x, qr, pos, local, local_start, pool, keys):
@@ -226,11 +235,10 @@ class Attention(nn.Module):
             cache.local[:, :n].copy_(local[:, -n:])
         pool, keys = self.compress(x, start, cache) if self.ratio else (None, None)
         parts, losses = [], []
-        tile = TRAIN_QUERY_TILE if self.training else 16
-        # Project the shared low-rank queries once per sequence during CPT.
+        # HCA reads the entire compressed history per query. CSA reads at most topk.
+        tile = TRAIN_QUERY_TILE if self.training else (16 if self.ratio == 128 else 64)
         chunks = x.split(tile, dim=1)
-        queries = (self.q_norm(self.qa(x)).split(tile, dim=1) if self.training
-                   else (self.q_norm(self.qa(part)) for part in chunks))
+        queries = self.q_norm(self.qa(x)).split(tile, dim=1)
         for i, (part, qr) in enumerate(zip(chunks, queries)):
             off = i * tile
             end = start + off + part.size(1)

@@ -2211,6 +2211,7 @@ def main(
     config: str | None = None,
     # Base architecture for legacy checkpoints without model_config.yaml; never inferred from experiment tags.
     arch_name: str | None = None,
+    cache_plan: dict | None = None,
 ):
     # ── 🧩 logKV：加载 YAML config（非 null 值覆盖 CLI，同 demo.py 约定）──
     # NOTE: `locals()[k] = v` does NOT write back to a function's real locals in
@@ -2437,6 +2438,18 @@ def main(
             tokenizer_dir=tokenizer_dir,
             process_group=eval_group,
         )
+        if cache_plan is not None:
+            lm_model._set_eval_cache()
+            actual = lm_model.cache_budget
+            if (actual["persistent_cache_bytes"] != cache_plan["persistent_cache_bytes"]
+                    or actual["dense_cache_bytes"] != cache_plan["dense_persistent_cache_bytes"]
+                    or actual["persistent_cache_bytes"] > cache_plan["target_cache_bytes"]):
+                raise RuntimeError(f"V4 KV allocation differs from the Ulysses plan: {actual} vs {cache_plan}")
+            actual.update(cache_plan)
+            if _is_main():
+                print(f"V4 cache {actual['persistent_cache_bytes']} B / {actual['target_cache_bytes']} B | "
+                      f"actual {actual['kv_byte_compression_factor']:.2f}x | "
+                      f"Ulysses {actual['reference_kv_byte_compression_factor']:.2f}x", flush=True)
         if world_size > 1:
             _hb("checkpoint + tokenizer + 模型加载完成，即将进入 simple_evaluate")
         if benchmark != "debug":
@@ -2545,7 +2558,7 @@ def main(
                 print(f"🔬 诊断汇总已保存到: {diag_file}")
 
             # 🌟 第一步：立即保存原始 results 对象，便于后续恢复
-            results_cache_file = Path("eval_results_cache.json")
+            results_cache_file = Path(output_path if cache_plan is not None else ".") / "eval_results_cache.json"
             try:
                 with open(results_cache_file, "w", encoding="utf-8") as f:
                     json.dump(results, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)

@@ -13,7 +13,9 @@ import yaml
 from ._vendor.niahlogkv import long_eval_plan as reference
 from .train import DEFAULT, ROOT, config
 from .attention import LAYOUT
+from .budget import ULYSSES, cache_plan
 from .data import sha256
+from .full_eval_data import configure_ppl_sources
 
 MAIN_LENGTHS = [1024, 2048, 4096, 8192, 16384, 32768]
 
@@ -61,12 +63,18 @@ def stages(lengths, suites, main, limit, long_limit, yarn, niah_only=False):
     return rows
 
 
-def full_stages(cfg):
+def full_stages(cfg, ulysses=None):
     rows = stages(
-        ",".join(reference.LENGTHS), ",".join(reference.SUITES), True, None, cfg["long_limit"], "per_length"
+        "none" if ulysses == "main" else ",".join(reference.LENGTHS),
+        ",".join(reference.SUITES), ulysses != "long", None, cfg["long_limit"], "per_length"
     )
     for row in rows:
         row["optional"] = []
+        if ulysses:
+            overrides = row["overrides"]
+            if ulysses == "long":
+                overrides.setdefault("rope_adjustments", None)
+            row["cache_budget"] = cache_plan(overrides["block_size"])
     return rows
 
 
@@ -133,7 +141,10 @@ def launch_args(nproc, port_offset=0):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", default=DEFAULT)
-    p.add_argument(
+    plans = p.add_mutually_exclusive_group()
+    plans.add_argument("--ulysses", choices=("long", "main"),
+                       help="Run the six full length passes or the native main + NIAH with Ulysses byte limits")
+    plans.add_argument(
         "--full",
         action="store_true",
         help="Require the native main line and every supported suite across all six lengths",
@@ -161,19 +172,20 @@ def main():
     if long_limit < 1:
         p.error("--long-limit must be positive")
     rows = (
-        full_stages(cfg)
-        if args.full
+        full_stages(cfg, args.ulysses)
+        if args.full or args.ulysses
         else stages(lengths, suites, main_stage, args.limit, long_limit, args.yarn_mode, args.niah_only)
     )
     model = (args.checkpoint or Path(cfg["output_dir"])).resolve()
     tokenizer = Path(cfg["base_checkpoint_dir"])
     output = (args.output or model / "evaluation").resolve()
+    if args.ulysses:
+        output = output / ULYSSES
     if args.print_config:
-        print(
-            json.dumps(
-                dict(checkpoint=str(model), tokenizer=str(tokenizer), layout=LAYOUT, stages=rows), indent=2
-            )
-        )
+        preview = dict(checkpoint=str(model), tokenizer=str(tokenizer), layout=LAYOUT, stages=rows)
+        if args.ulysses:
+            preview["output"] = str(output)
+        print(json.dumps(preview, indent=2))
         return
     if args.stage is None:
         # Verify the artifact once per job on each node before starting any stage.
@@ -188,6 +200,7 @@ def main():
         if sha256(model / "model_config.yaml") != record["base"]["model_config.yaml"]:
             raise ValueError("Checkpoint architecture file changed")
         nproc = gpu_count()
+        launch_args(nproc, port_offset=2 + len(rows))  # Check the last rendezvous port before stage 0.
         worker_env = dict(os.environ, LITGPT_EXPECTED_WORLD_SIZE=str(nproc * node_count()))
         for i in range(len(rows)):
             subprocess.run(
@@ -210,8 +223,23 @@ def main():
     row = rows[args.stage]
     folder = output / row["folder"]
     os.environ["EVAL_OPTIONAL_TASKS"] = ",".join(row["optional"])
+    if args.ulysses:
+        os.environ.setdefault("RULER_SSL_NO_VERIFY", "0")
+        # lm-eval can attempt a punkt_tab download despite HF offline mode.
+        if any(t.startswith(("niah_", "ruler_")) for t in row["benchmark"].split(",")):
+            import nltk
+
+            try:
+                nltk.data.find("tokenizers/punkt_tab/english/")
+            except LookupError:
+                raise FileNotFoundError("Offline RULER needs tokenizers/punkt_tab/english/ in NLTK_DATA") from None
     from ._vendor.niahlogkv import eval as evaluator
 
+    if args.ulysses:
+        import datasets
+
+        configure_ppl_sources(max(row["lengths"]))
+        datasets.disable_caching()
     if int(os.getenv("RANK", 0)) == 0:
         folder.mkdir(parents=True, exist_ok=False)
         record = json.loads((model / "training.json").read_text())
@@ -271,6 +299,7 @@ def main():
         output_path=str(folder),
         metadata={"pretrained": str(tokenizer), "max_seq_lengths": row["lengths"]},
         limit=row["limit"],
+        cache_plan=row.get("cache_budget"),
     )
 
 
