@@ -2,6 +2,24 @@
 set -e
 cd "$(dirname "$0")" || exit 1
 case ${1:-} in
+    eval)
+        if [[ ${2:-} != --ulysses || ( ${3:-} != long && ${3:-} != main ) || $# -gt 4 ||
+              ( $# == 4 && $4 != --print-config && $4 != --preflight ) ]]; then
+            echo "Usage: bash majob.sh eval --ulysses {long|main} [--print-config|--preflight]" >&2
+            exit 2
+        fi
+        export LLA_ULYSSES=$3
+        shift 3
+        root=${LLA_STUDENT_ROOT:-/home/ma-user/work/bucket-pangu-green/lihourun/baselineForLogKV/checkpoints/qwen8b-hattention}
+        export LLA_CHECKPOINT_DIR=${LLA_CHECKPOINT_DIR:-$root/cpt}
+        # Fixed comparison presets must not inherit a partial run or paired-tokenizer experiment.
+        unset LIMIT LONG_EVAL_LIMIT EVAL_LENGTHS LLA_NIAH_DATA_TOKENIZER_DIR LONG_PPL_DOCS RULER_LONG_SAMPLES
+        export NIAH_ONLY=0 RULER_SSL_NO_VERIFY=0 EVAL_MAIN=0
+        export EVAL_SUITES=ruler,babilong,ppl,books,turns,longbench2,infinitebench
+        if [[ $LLA_ULYSSES == main ]]; then
+            export EVAL_MAIN=1 EVAL_LENGTHS=none
+        fi
+        exec bash eval.sh "$@" configs/qwen8b_hattention_eval.yaml ;;
     --eval-student)
         [[ $# == 1 ]] || exit 2
         export LLA_PIPELINE_EVAL_ONLY=1

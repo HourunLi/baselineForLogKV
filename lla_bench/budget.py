@@ -8,6 +8,25 @@ import torch
 from .litgpt import Config
 from .litgpt.model import CausalSelfAttention
 from .long_eval_plan import LENGTHS
+from .model import HConfig
+
+
+ULYSSES = "ulysses-k48-p1024-hybrid"
+# Unique registered storage excluding shared RoPE, LogKV@4f39a5c1, B'=182.
+# Long windows include 1024 generation positions. The main window does not.
+ULYSSES_BYTES = {
+    32768: 3_244_618_368,
+    33792: 3_244_618_368,
+    66560: 3_991_888_512,
+    132096: 4_739_158_656,
+    263168: 5_486_428_800,
+    525312: 6_233_698_944,
+    1049600: 6_233_698_944,
+}
+QWEN8B = HConfig(hidden_size=4096, num_heads=32, num_hidden_layers=36, vocab_size=151936,
+                 n_groups=8, state_size=128, head_dim=128, expand=1, conv_kernel=4,
+                 layer_norm_epsilon=1e-6, use_bias=False, use_conv_bias=True,
+                 trained_levels=16, student=True, mlp_width=12288)
 
 
 def word_first_bytes(cfg, window, B=128, recent=2048):
@@ -33,9 +52,42 @@ def native_bytes(cfg, window):
     return cfg.num_hidden_layers * (conv + matrix)
 
 
-def main():
-    from .model import HConfig
+def ulysses_budget(window, measured=None):
+    """Compare one native student cache to dense BF16 Qwen at the full window."""
+    if window not in ULYSSES_BYTES:
+        raise ValueError(f"no Ulysses reference for window {window}")
+    target = ULYSSES_BYTES[window]
+    allocated = native_bytes(QWEN8B, window)
+    if measured is not None and measured != allocated:
+        raise ValueError(f"HAttention cache allocation mismatch: measured {measured} B, expected {allocated} B")
+    if allocated > target:
+        raise ValueError(f"HAttention needs {allocated} B at window {window}, above the Ulysses limit {target} B")
+    layers, groups, width = QWEN8B.dense_geometry
+    dense = window * layers * groups * width * 2 * 2
+    return dict(
+        budget_source=ULYSSES, reference_logkv_bytes=target, target_cache_bytes=target,
+        dense_reference_window_tokens=window, dense_persistent_cache_bytes=dense,
+        persistent_cache_bytes=allocated, unused_reference_bytes=target - allocated,
+        reference_kv_byte_compression_factor=dense / target, kv_byte_compression_factor=dense / allocated,
+        kv_byte_retention_ratio=allocated / dense, kv_byte_saving_ratio=1 - allocated / dense,
+    )
 
+
+def verify_ulysses_checkpoint(folder):
+    from .model import HAttentionLM
+    from .student import checkpoint_report
+
+    cfg = HConfig.read(folder / "config.json", None)
+    if cfg != QWEN8B:
+        raise ValueError(f"expected the 32K Qwen3-8B HAttention student in {folder}")
+    report = checkpoint_report(folder, verify_all=True)
+    if report.get("stage") != "cpt" or report.get("actual_steps", 0) < 1:
+        raise ValueError(f"expected a completed CPT export in {folder}")
+    HAttentionLM.load(folder, cfg, "cpu", dtype=None)  # strict name/shape check via mmap
+    print(f"Verified Qwen3-8B HAttention CPT: {folder} ({report['actual_steps']} steps)")
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-config", type=Path, required=True)
     parser.add_argument("--reference-json", type=Path, help="actual LogKV JSON at the supplied --window")

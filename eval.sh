@@ -3,6 +3,10 @@
 set -e
 cd "$(dirname "$0")"
 source scripts/hattention_env.sh
+if [[ -n ${LLA_ULYSSES:-} ]]; then
+    export LONG_PPL_DATA=${LONG_PPL_DATA:-$HF_HOME/long_ppl_data/emozilla--pg19-test}
+    export LONG_PPL_BOOKS=${LONG_PPL_BOOKS:-$HF_HOME/long_ppl_books_1m/emozilla--pg19}
+fi
 preflight=0
 if [[ ${1:-} == --preflight ]]; then
     preflight=1
@@ -28,6 +32,13 @@ for package, expected in (("lm-eval", "0.4.11"), ("datasets", "4.8.4")):
         raise SystemExit(f"{package} {actual}, expected {expected} for the pinned evaluation protocol")
 def emit(name, value):
     print(name+'='+shlex.quote(str(value)))
+mode = os.getenv("LLA_ULYSSES")
+if mode:
+    from lla_bench.budget import ULYSSES, ulysses_budget
+    from lla_bench.long_eval_plan import LENGTHS, MARGIN
+    cfg["output_path"] = os.path.join(cfg["output_path"], ULYSSES)
+    windows = [LENGTHS[name] + MARGIN for name in cfg["eval_lengths"]] if mode == "long" else [32768]
+    emit("BUDGET_PREVIEW", "\n".join(json.dumps(ulysses_budget(w)) for w in windows))
 emit("SAVE_DIR", cfg["checkpoint_dir"])
 emit("EVAL_OUTPUT_DIR", cfg["output_path"])
 emit("CONFIG_EVAL_LENGTHS", ",".join(cfg["eval_lengths"]))
@@ -46,6 +57,9 @@ emit("CONFIG_NIAH_BENCHMARKS", task_list(cfg.get("niah_benchmark")))
 PYCONFIG
 )
 eval "${eval_settings}"
+if [[ -n ${LLA_ULYSSES:-} ]]; then
+    printf '%s\n' "$BUDGET_PREVIEW"
+fi
 # Each selected length gets its own window and output_path/long<L> directory.
 # The full evaluation (eval_main: true in the YAML, or EVAL_MAIN=1) runs the 32K main line first (the default task
 # lists, main and NIAH stage, the YAML's limit, into <output_path>), then the passes (long_limit samples per task),
@@ -53,12 +67,13 @@ eval "${eval_settings}"
 # An explicit 512K/1M-only selection uses those passes and their standard suites by default.
 DEFAULT_EVAL_MAIN=${CONFIG_EVAL_MAIN}
 DEFAULT_EVAL_SUITES=${CONFIG_EVAL_SUITES}
-if [[ ${EVAL_LENGTHS,,} =~ ^[[:space:],]*(512k|1m)([[:space:],]+(512k|1m))*[[:space:],]*$ ]]; then
+EVAL_LENGTHS=$(printf '%s' "${EVAL_LENGTHS:-}" | tr '[:upper:]' '[:lower:]')
+if [[ ${EVAL_LENGTHS} =~ ^[[:space:],]*(512k|1m)([[:space:],]+(512k|1m))*[[:space:],]*$ ]]; then
     DEFAULT_EVAL_MAIN=0
     DEFAULT_EVAL_SUITES=${CONFIG_EVAL_SUITES:-ruler,babilong,books,longbench2}
 fi
 EVAL_LENGTHS=${EVAL_LENGTHS:-${CONFIG_EVAL_LENGTHS}}
-EVAL_SUITES=${EVAL_SUITES:-${DEFAULT_EVAL_SUITES}}
+EVAL_SUITES=$(printf '%s' "${EVAL_SUITES:-${DEFAULT_EVAL_SUITES}}" | tr '[:upper:]' '[:lower:]')
 case "$(printf '%s' "${EVAL_LENGTHS}" | tr '[:upper:]' '[:lower:]')" in
     none|off|false|0) EVAL_LENGTHS="" ;;
 esac
@@ -102,10 +117,13 @@ if [ -z "${BENCHMARKS}" ]; then
     export EVAL_OPTIONAL_TASKS=${DEFAULT_OPTIONAL_BENCHMARKS}
     # When the main line supplies the 32K books result to an explicit long
     # suite, missing data must fail here before the planner deduplicates it.
-    if [[ "${EVAL_MAIN}" == 1 && ",${EVAL_LENGTHS,,}," =~ [,[:space:]]32k[,[:space:]] &&
-          ",${EVAL_SUITES,,}," =~ [,[:space:]]books[,[:space:]] ]]; then
+    if [[ "${EVAL_MAIN}" == 1 && ",${EVAL_LENGTHS}," =~ [,[:space:]]32k[,[:space:]] &&
+          ",${EVAL_SUITES}," =~ [,[:space:]]books[,[:space:]] ]]; then
         export EVAL_OPTIONAL_TASKS=niah_turns_32k
     fi
+fi
+if [[ -n ${LLA_ULYSSES:-} ]]; then
+    export EVAL_OPTIONAL_TASKS=
 fi
 
 # Every needle-in-a-haystack eval: RULER single needles, lm-eval's multi-needle tasks and the
@@ -150,7 +168,7 @@ if [ -n "${EVAL_LENGTHS}" ]; then
     fi
     LONG_EVAL_PLAN=$("${PYTHON_BIN}" -m lla_bench.long_eval_plan "${EVAL_LENGTHS}" "${EVAL_SUITES:-}" "${YARN_MODE:-per_length}" \
         "${NIAH_ONLY:-0}" "${CONFIG_OVERRIDES}" "${EVAL_OUTPUT_DIR}" "${LONG_EVAL_SKIP}") || exit 1
-    mapfile -t LONG_EVAL_PASSES <<< "${LONG_EVAL_PLAN}"
+    while IFS= read -r pass; do LONG_EVAL_PASSES+=("$pass"); done <<< "${LONG_EVAL_PLAN}"
     echo "Long-context passes (YARN_MODE=${YARN_MODE:-per_length}, EVAL_SUITES=${EVAL_SUITES:-all}, main line first: ${EVAL_MAIN:-0}):"
     printf '  %s\n' "${LONG_EVAL_PASSES[@]}"
 fi
@@ -175,7 +193,19 @@ for file in config.json tokenizer.json tokenizer_config.json; do
         exit 1
     fi
 done
-if [[ -f "${SAVE_DIR}/model.safetensors.index.json" ]]; then
+if [[ -n ${LLA_ULYSSES:-} ]]; then
+    "${PYTHON_BIN}" - "${SAVE_DIR}" <<'PY_STUDENT'
+import sys
+from pathlib import Path
+import nltk
+from lla_bench.budget import verify_ulysses_checkpoint
+try:
+    nltk.data.find("tokenizers/punkt_tab/english/")
+except LookupError:
+    raise SystemExit("Offline RULER needs tokenizers/punkt_tab/english/ in NLTK_DATA") from None
+verify_ulysses_checkpoint(Path(sys.argv[1]))
+PY_STUDENT
+elif [[ -f "${SAVE_DIR}/model.safetensors.index.json" ]]; then
     "${PYTHON_BIN}" - "${SAVE_DIR}" <<'PY_SHARDS'
 import json, sys
 from pathlib import Path
@@ -231,6 +261,9 @@ fi
 MASTER_PORT=${MASTER_PORT:-6000}
 NODE_RANK=${VC_TASK_INDEX:-${NODE_RANK:-${GROUP_RANK:-0}}}
 MAIN_EVAL_MASTER_PORT=${MAIN_EVAL_MASTER_PORT:-${EVAL_MASTER_PORT:-${MASTER_PORT}}}
+if [[ -n ${LLA_ULYSSES:-} ]]; then
+    NIAH_EVAL_MASTER_PORT=$((MAIN_EVAL_MASTER_PORT + 1))
+fi
 NIAH_EVAL_MASTER_PORT=${NIAH_EVAL_MASTER_PORT:-${NIAH_MASTER_PORT:-$((MASTER_PORT + 1))}}
 
 for name in GPUS_PER_NODE NUM_NODES NODE_RANK MASTER_PORT MAIN_EVAL_MASTER_PORT NIAH_EVAL_MASTER_PORT; do
@@ -240,6 +273,15 @@ for name in GPUS_PER_NODE NUM_NODES NODE_RANK MASTER_PORT MAIN_EVAL_MASTER_PORT 
         exit 1
     fi
 done
+
+if [[ -n ${LLA_ULYSSES:-} ]]; then
+    pairs=${#LONG_EVAL_PASSES[@]}
+    if (( NODE_RANK >= NUM_NODES || MAIN_EVAL_MASTER_PORT < 1 ||
+          NIAH_EVAL_MASTER_PORT + 2 * (pairs > 0 ? pairs - 1 : 0) > 65535 )); then
+        echo "Invalid node rank/count or rendezvous port range" >&2
+        exit 1
+    fi
+fi
 
 if [ "${NUM_NODES}" -gt 1 ] && [ "${MASTER_ADDR}" = "localhost" ]; then
     echo "ERROR: NUM_NODES=${NUM_NODES} but MASTER_ADDR=localhost."
@@ -263,6 +305,15 @@ task_metadata() {
 
 # The main stage, then the NIAH stage, with the current task lists, lengths, output dir and PASS_ARGS.
 run_stages() {
+    local main_dir=$EVAL_OUTPUT_DIR niah_dir=$EVAL_OUTPUT_DIR
+    if [[ -n ${LLA_ULYSSES:-} ]]; then
+        main_dir=$EVAL_OUTPUT_DIR/main
+        niah_dir=$EVAL_OUTPUT_DIR/niah
+        if [[ $EVAL_MAX_SEQ_LENGTHS == '[524288]' || $EVAL_MAX_SEQ_LENGTHS == '[1048576]' ]]; then
+            local -x LONG_PPL_DATA=${LONG_PPL_DATA_1M:-$LONG_PPL_DATA}
+            local -x LONG_PPL_BOOKS=${LONG_PPL_BOOKS_1M:-$LONG_PPL_BOOKS}
+        fi
+    fi
     echo "Main benchmarks: ${BENCHMARKS}"
     echo "NIAH benchmarks: ${NIAH_BENCHMARKS}"
     # RULER / NIAH context lengths: the YAML's eval_max_seq_lengths (default 1K-32K).
@@ -285,7 +336,7 @@ run_stages() {
             --module lla_bench.eval \
             --checkpoint_dir "${SAVE_DIR}" \
             --benchmark "${BENCHMARKS}" \
-            --output_path "${EVAL_OUTPUT_DIR}" \
+            --output_path "${main_dir}" \
             "${MAIN_METADATA_ARGS[@]}" \
             "${PASS_ARGS[@]}" \
             --tokenizer_dir "${SAVE_DIR}"
@@ -316,7 +367,7 @@ run_stages() {
             --checkpoint_dir "${SAVE_DIR}" \
             --benchmark "${NIAH_BENCHMARKS}" \
             --metadata "${NIAH_META}" \
-            --output_path "${EVAL_OUTPUT_DIR}" \
+            --output_path "${niah_dir}" \
             "${PASS_ARGS[@]}" \
             --tokenizer_dir "${SAVE_DIR}"
 
@@ -347,6 +398,10 @@ for PASS in "${LONG_EVAL_PASSES[@]}"; do
     fi
     echo "===== Long-context pass: ${EVAL_OUTPUT_DIR} | ${PASS_OVERRIDES} ====="
     run_stages
+    if [[ -n ${LLA_ULYSSES:-} ]]; then
+        MAIN_EVAL_MASTER_PORT=$((MAIN_EVAL_MASTER_PORT + 2))
+        NIAH_EVAL_MASTER_PORT=$((NIAH_EVAL_MASTER_PORT + 2))
+    fi
 done
 
 

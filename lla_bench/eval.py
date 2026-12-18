@@ -1015,12 +1015,22 @@ class NativeLM(LM):
             return
         self.model.set_cache()
         caches = [layer.mixer.cache for layer in self.model.backbone.layers]
-        self.cache_budget = dict(persistent_cache_bytes=sum(buf.numel() * buf.element_size()
-                                 for cache in caches for buf in cache.buffers()),
+        storage = {buf.untyped_storage().data_ptr(): buf.untyped_storage().nbytes()
+                   for cache in caches for buf in cache.buffers()}
+        allocated = sum(storage.values())
+        self.cache_budget = dict(persistent_cache_bytes=allocated,
                                  allocated_matrix_levels=caches[0].states.size(0),
                                  trained_read_levels=self.config.trained_levels,
                                  state_dtype="float32", conv_dtype=str(caches[0].conv.dtype),
                                  window=self.model.max_seq_length)
+        if os.getenv("LLA_ULYSSES"):
+            from .budget import ulysses_budget
+
+            self.cache_budget.update(ulysses_budget(self.model.max_seq_length, allocated))
+            self.cache_budget["matrix_state_bytes"] = sum(c.states.nbytes for c in caches)
+            self.cache_budget["conv_state_bytes"] = sum(c.conv.nbytes for c in caches)
+            if _is_main():
+                print("HAttention cache allocation", json.dumps(self.cache_budget), flush=True)
         self._eval_cache_ready = True
 
     def _reset_eval_cache(self):
@@ -1590,6 +1600,11 @@ def main(
             _hb("评测 Gloo 通信组就绪（CPU 对象通信，超时 12 小时）")
         lm_model = NativeLM(checkpoint_dir, device=device, config_overrides=config_overrides,
                             tokenizer_dir=tokenizer_dir, process_group=eval_group)
+        if os.getenv("LLA_ULYSSES"):
+            import datasets
+
+            datasets.disable_caching()
+            lm_model._set_eval_cache()  # Verify storage on every rank before accepting requests.
         if world_size > 1:
             _hb("checkpoint + tokenizer + 模型加载完成，即将进入 simple_evaluate")
         requested_tasks = benchmark.split(",") if benchmark != "debug" else ["piqa"]
@@ -1667,6 +1682,8 @@ def main(
                     json.dump(results, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
                 print(f"💾 原始 results 已缓存到: {results_cache_file}")
             except Exception as e:
+                if os.getenv("LLA_ULYSSES"):
+                    raise
                 print(f"❌ 缓存 results 失败: {e}")
                 print(f"⚠️ 尝试使用备用方案...")
                 try:
@@ -1736,6 +1753,8 @@ def main(
                         json.dump(json_output, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
                     print(f"✅ 完整结果已保存到: {output_file}")
                 except Exception as e:
+                    if os.getenv("LLA_ULYSSES"):
+                        raise
                     print(f"❌ 保存完整结果失败: {e}")
                     print(f"⚠️ 尝试备用方案...")
                     try:

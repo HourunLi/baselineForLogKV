@@ -2,6 +2,38 @@
 
 默认配置使用作者发布的 **HAttention Mamba-2** 权重（825,465,312 个参数）和原配 tokenizer，接入 `niahLogKV` 的 lm-eval 流程。模型保留因果深度卷积、逐头选择性衰减、base-2 weak 层级矩阵状态、按输入计算的层级读出、门控 RMSNorm 和 SwiGLU。作者发布的 Gated DeltaNet 是另一套模型，本分支选用 Mamba-2 版本。权重、架构和 tokenizer 均与 Qwen3-1.7B-Base 不同。[来源及提交](lla_bench/SOURCES.md)
 
+## Qwen3-8B 学生模型按 Ulysses 预算评测
+
+在 ModelArts 仓库根目录分别提交以下两个作业，每个节点各执行一次。两条命令只评测已有的 32K CPT 学生，启动时检查训练阶段、文件 SHA-256、模型结构和离线 NLTK 数据。默认读取 `/home/ma-user/work/bucket-pangu-green/lihourun/baselineForLogKV/checkpoints/qwen8b-hattention/cpt`。可用 `LLA_STUDENT_ROOT` 指定其父目录，或用 `LLA_CHECKPOINT_DIR` 直接指定 CPT 目录，后者优先。
+
+```bash
+# 六档独立长评，每任务最多 100 条，12 个阶段共 109 个入口
+bash majob.sh eval --ulysses long
+
+# 32K 主评测，49 个 main 入口和 20 个 NIAH 入口，无额外样本上限
+bash majob.sh eval --ulysses main
+```
+
+长评覆盖 BABILong、文档 PPL、Books PPL 曲线、多轮 NIAH、LongBench v2、InfiniteBench（至 256K）和 RULER（SQuAD 至 128K）。主评测的 NIAH 使用 1K、2K、4K、8K、16K、32K。同一长度先运行 main 再运行 NIAH，缺失必需数据或任一阶段失败即停止。两条命令均可追加 `--print-config` 预览，无需权重。使用 `--preflight` 检查权重和启动环境，评测数据在实际任务加载时检查。
+
+文档 PPL 和 Books 分别默认读取 `$HF_HOME/long_ppl_data/emozilla--pg19-test` 和 `$HF_HOME/long_ppl_books_1m/emozilla--pg19`，可用 `LONG_PPL_DATA` 和 `LONG_PPL_BOOKS` 覆盖。512K、1M 优先读取对应的 `_1M` 覆盖值。输出位于 `${LLA_OUTPUT_DIR:-results/qwen8b-hattention}/ulysses-k48-p1024-hybrid/`，长评写入 `long<长度>/{main,niah}`，主评测写入 `main` 和 `niah`。长评使用从 `MAIN_EVAL_MASTER_PORT`（默认取 `MASTER_PORT` 或 6000）起的连续 12 个端口，主评测使用两个。
+
+### 常驻状态预算
+
+Ulysses K48/P1024 Hybrid 的实际分配字节为上限。两种压缩率均用同窗口的 Qwen3-8B BF16 K/V 字节数（每位置 147,456 字节）除以各自的常驻字节数。长评窗口含 1,024 个生成位置。原生 HAttention 使用 36 层 FP32 层级矩阵和 BF16 卷积状态，保留 16 个训练读出级别，超长时沿用最深层读出，无 RoPE 或 YaRN。以下每序列分配量按模型形状计算，评测时在每个 rank 上核对缓存底层存储。未用空间留空。
+
+| 评测 | 窗口 | Ulysses 上限 B | HAttention 分配 B | 参照压缩率 | HAttention 压缩率 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| main | 32768 | 3244618368 | 1209729024 | 1.49× | 3.99× |
+| 32K | 33792 | 3244618368 | 1209729024 | 1.54× | 4.12× |
+| 64K | 66560 | 3991888512 | 1285226496 | 2.46× | 7.64× |
+| 128K | 132096 | 4739158656 | 1360723968 | 4.11× | 14.31× |
+| 256K | 263168 | 5486428800 | 1436221440 | 7.07× | 27.02× |
+| 512K | 525312 | 6233698944 | 1511718912 | 12.43× | 51.24× |
+| 1M | 1049600 | 6233698944 | 1587216384 | 24.83× | 97.51× |
+
+每份结果 JSON 的 `cache_budget` 记录上限、常驻字节、剩余字节和两种窗口压缩率。按样本实际长度计算的活跃状态、常驻占比和 CUDA 峰值分别见 `kv_compression.summary`、`kv_compression.common_byte_budget` 和 `inference_metrics`。
+
 ## Qwen3-8B 转换、蒸馏与 32K CPT
 
 这一入口复用 Qwen3-8B-Base 的 tokenizer、embedding、36 层 RMSNorm 和 SwiGLU、最终 RMSNorm 与 LM head。每层替换一个原生 Mamba-2 HAttention mixer，宽度 4096、32 头、8 组、状态及值维度均为 128。转换后模型有 8,876,197,248 个参数，其中 mixer 有 2,195,420,544 个。新 mixer 独立初始化，输出投影从零开始。32K 有 16 个可训练读出级别，超长时复用当前 token 对最深已训练级别的读出权重。

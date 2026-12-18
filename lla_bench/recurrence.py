@@ -51,6 +51,7 @@ def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128):
         raise ValueError("recurrent cache window exceeded")
     live = {j: cache.states[j] for j in range(start.bit_length()) if start & (1 << j)}
     outputs = []
+    tile_indices = {}
     pos = start
     while pos < end:
         limit = min(tile, end - pos, (pos & -pos) if pos else end)
@@ -65,12 +66,15 @@ def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128):
 
         # For a local causal pair (t,s), the most significant differing bit
         # selects the left sibling of t's path. Diagonal pairs read level 0.
-        ids = torch.arange(width, device=q.device)
-        xor = ids[:, None] ^ ids
-        levels = torch.bucketize(xor.contiguous(), 2 ** torch.arange(j + 1, device=q.device), right=True)
+        if width not in tile_indices:
+            ids = torch.arange(width, device=q.device)
+            xor = ids[:, None] ^ ids
+            levels = torch.bucketize(xor.contiguous(), 2 ** torch.arange(j + 1, device=q.device), right=True)
+            tile_indices[width] = levels, ids[:, None] < ids
+        levels, future = tile_indices[width]
         factor = lam.gather(-1, levels.expand(*lam.shape[:-2], width, width))
         delta = decay.unsqueeze(-1) - decay.unsqueeze(-2)
-        gate = delta.masked_fill(ids[:, None] < ids, -torch.inf).exp()
+        gate = delta.masked_fill(future, -torch.inf).exp()
         if query_heads == k.size(1):
             # Mamba-2 shares B and C within a projection group. QK is identical
             # for its heads, while decays, values and level weights remain head-specific.
@@ -81,10 +85,13 @@ def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128):
         y = (scores * factor * gate.unsqueeze(2)) @ value.unsqueeze(2)
 
         last = decay[..., -1:]
-        for level, state in live.items():
-            read = query @ state.unsqueeze(2)
-            y = y + read * (decay.exp().unsqueeze(2) * lam[..., level + 1]).unsqueeze(-1)
-            live[level] = state * last.exp().unsqueeze(-1)
+        if live:
+            read_decay = decay.exp().unsqueeze(2)
+            carry_decay = last.exp().unsqueeze(-1)
+            for level, state in live.items():
+                read = query @ state.unsqueeze(2)
+                y = y + read * (read_decay * lam[..., level + 1]).unsqueeze(-1)
+                live[level] = state * carry_decay
         outputs.append(y.reshape(batch, heads, width, value_dim).to(v.dtype))
 
         # Advance all old states to the end of the tile and insert its summary.
@@ -101,4 +108,4 @@ def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128):
         for level, state in live.items():
             cache.states[level].copy_(state)
         cache.count = end
-    return torch.cat(outputs, dim=2)
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=2)
