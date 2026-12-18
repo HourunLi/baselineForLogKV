@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import shutil
@@ -6,6 +7,38 @@ import subprocess
 import sys
 
 import pytest
+
+
+@pytest.mark.parametrize("mode", ["long", "main"])
+def test_ulysses_preview(tmp_path, mode):
+    repo = Path(__file__).resolve().parents[1]
+    for name in ("majob.sh", "eval.sh", "configs/infini_eval.yaml"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        shutil.copy(repo / name, tmp_path / name)
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/hattention_env.sh").write_text('PYTHON_BIN="$TEST_PYTHON"\n')
+    env = dict(os.environ, PYTHONPATH=str(repo), TEST_PYTHON=sys.executable,
+               EVAL_LENGTHS="512k", EVAL_SUITES="books", LIMIT="1", NIAH_ONLY="1",
+               YARN_MODE="fixed", LONG_PPL_DOCS="1", INFINI_OUTPUT_DIR=str(tmp_path))
+    lines = subprocess.check_output(["bash", "majob.sh", "eval", "--ulysses", mode, "--print-config"],
+                                    cwd=tmp_path, env=env, text=True).splitlines()
+    budgets = [json.loads(row) for row in lines if row.startswith('{"budget_source"')]
+    assert "Main limit: all | long limit: 100 | PPL documents: 100" in lines
+    passes = [row.split("|") for row in lines if row.startswith("  ") and "|{" in row]
+    if mode == "long":
+        assert len(passes) == len(budgets) == 6
+        assert not any(row.startswith("Main: ") for row in lines)
+        assert sum(len(row[3].split(",")) + len(row[4].split(",")) for row in passes) == 109
+        for row, budget in zip(passes, budgets):
+            assert json.loads(row[1])["block_size"] == budget["dense_reference_window_tokens"]
+            assert row[5] == ""
+    else:
+        assert not passes and len(budgets) == 1
+        assert budgets[0]["dense_reference_window_tokens"] == 32768
+        assert len(next(row for row in lines if row.startswith("Main: ")).split(",")) == 49
+        niah = next(row for row in lines if row.startswith("NIAH: "))
+        assert len(niah.split(" at ")[0].split(",")) == 20
+        assert json.loads(niah.split(" at ")[1]) == [1024, 2048, 4096, 8192, 16384, 32768]
 
 
 @pytest.mark.parametrize("mode,fail", [("--pipeline", ""), ("--check", ""), ("--pipeline", "cpt:1")])

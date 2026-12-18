@@ -3,6 +3,8 @@
 set -e
 cd "$(dirname "$0")"
 source scripts/hattention_env.sh
+preflight=0
+if [[ ${1:-} == --preflight ]]; then preflight=1; shift; fi
 check_runtime=0
 if [[ ${1:-} == --check-runtime ]]; then check_runtime=1; shift; fi
 check_data=0
@@ -13,8 +15,14 @@ if [[ ${1:-} == --print-config ]]; then
     shift
 fi
 CONFIG_FILE=${1:-configs/infini_eval.yaml}
-export INFINI_CHECKPOINT_DIR=${INFINI_CHECKPOINT_DIR:-${INFINI_OUTPUT_ROOT:-checkpoints/Infini-Attention}/cpt}
-eval_settings=$("${PYTHON_BIN}" - "${CONFIG_FILE}" <<'PYCONFIG'
+if [[ -n ${INFINI_ULYSSES:-} ]]; then
+    export LONG_PPL_BOOKS=${LONG_PPL_BOOKS:-$HF_HOME/long_ppl_books_1m/emozilla--pg19}
+    export INFINI_LONG_PPL_BOOKS_1M=${INFINI_LONG_PPL_BOOKS_1M:-${LONG_PPL_BOOKS_1M:-$LONG_PPL_BOOKS}}
+    export INFINI_LONG_PPL_DATA_1M=${INFINI_LONG_PPL_DATA_1M:-${LONG_PPL_DATA_1M:-}}
+else
+    export INFINI_CHECKPOINT_DIR=${INFINI_CHECKPOINT_DIR:-${INFINI_OUTPUT_ROOT:-checkpoints/Infini-Attention}/cpt}
+fi
+eval_settings=$("${PYTHON_BIN}" - "${CONFIG_FILE}" "${print_only}" <<'PYCONFIG'
 import json, os, shlex, sys
 import yaml
 from pathlib import Path
@@ -27,6 +35,25 @@ for package, expected in (("lm-eval", "0.4.11"), ("datasets", "4.8.4")):
         raise SystemExit(f"{package} {actual}, expected {expected} for the pinned evaluation protocol")
 def emit(name, value):
     print(name+'='+shlex.quote(str(value)))
+mode = os.getenv("INFINI_ULYSSES")
+if mode:
+    from infini_attention.budget import ULYSSES, ulysses_budget
+    from infini_attention.evaluation import MODELARTS_ROOT, resolve_checkpoint
+    from infini_attention.long_eval_plan import LENGTHS, MARGIN
+    if sys.argv[2] == "1":
+        root = Path(os.getenv("INFINI_OUTPUT_ROOT") or MODELARTS_ROOT / "*")
+        folder = Path(os.getenv("INFINI_CHECKPOINT_DIR") or root / "cpt")
+    else:
+        import nltk
+        folder = resolve_checkpoint()
+        try:
+            nltk.data.find("tokenizers/punkt_tab/english/")
+        except LookupError:
+            raise SystemExit("Offline RULER needs tokenizers/punkt_tab/english/ in NLTK_DATA") from None
+    cfg["checkpoint_dir"] = folder
+    cfg["output_path"] = Path(os.getenv("INFINI_OUTPUT_DIR") or folder.parent / "evaluate") / ULYSSES
+    windows = [LENGTHS[name] + MARGIN for name in cfg["eval_lengths"]] if mode == "long" else [32768]
+    emit("BUDGET_PREVIEW", "\n".join(json.dumps(ulysses_budget(w)) for w in windows))
 emit("METHOD", cfg.get("method", "hattention"))
 emit("SAVE_DIR", cfg["checkpoint_dir"])
 emit("EVAL_OUTPUT_DIR", cfg["output_path"])
@@ -41,6 +68,14 @@ emit("CONFIG_NIAH_BENCHMARKS", cfg.get("niah_benchmark") or "")
 PYCONFIG
 )
 eval "${eval_settings}"
+if [[ -n ${INFINI_ULYSSES:-} ]]; then
+    export INFINI_CHECKPOINT_DIR=$SAVE_DIR
+    printf '%s\n' "$BUDGET_PREVIEW"
+    if [[ $print_only == 0 ]]; then
+        echo "Infini CPT: $SAVE_DIR"
+        echo "Results: $EVAL_OUTPUT_DIR"
+    fi
+fi
 # Several lengths in one job (eval_lengths in the YAML, or EVAL_LENGTHS=32k,128k): one pass per length with its
 # own window and YaRN factor (YARN_MODE=per_length, the default, or fixed), tasks chosen by EVAL_SUITES and
 # NIAH_ONLY=1; see long_eval_plan.py. Each pass writes to <output_path>/long<L> (fixed: yarn<F>/long<L>).
@@ -190,6 +225,9 @@ PY_RUNTIME
     print_only=1
 fi
 if [[ "${print_only}" == 1 ]]; then
+    if [[ -n ${INFINI_ULYSSES:-} ]]; then
+        echo "Main limit: ${EVAL_LIMIT:-all} | long limit: ${LONG_EVAL_LIMIT} | PPL documents: ${LONG_PPL_DOCS}"
+    fi
     if [[ -z "${EVAL_LENGTHS}" || "${EVAL_MAIN}" == 1 ]]; then
         echo "Main: ${BENCHMARKS}"
         echo "NIAH: ${NIAH_BENCHMARKS} at ${EVAL_MAX_SEQ_LENGTHS}"
@@ -208,7 +246,7 @@ for file in config.json tokenizer.json tokenizer_config.json; do
         exit 1
     fi
 done
-if [[ ${METHOD} == Infini-Attention ]]; then
+if [[ ${METHOD} == Infini-Attention && -z ${INFINI_ULYSSES:-} ]]; then
     "${PYTHON_BIN}" -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); sys.exit(0 if "infini_segment_length" in json.loads((p/"config.json").read_text()) and (p/"training.json").is_file() else "Expected an exported Infini checkpoint: "+str(p))' "${SAVE_DIR}"
 fi
 mkdir -p "${EVAL_OUTPUT_DIR}"
@@ -223,6 +261,8 @@ import torch
 visible = torch.cuda.device_count()
 if visible < 1:
     raise SystemExit("ERROR: no CUDA GPUs are visible; check CUDA_VISIBLE_DEVICES and the CUDA runtime.")
+if os.getenv("INFINI_ULYSSES") and not (torch.cuda.is_bf16_supported() and torch.distributed.is_gloo_available()):
+    raise SystemExit("Infini evaluation requires BF16 and Gloo")
 try:
     allocated = int(os.environ.get("MA_NUM_GPUS") or visible)
     available = min(visible, allocated)
@@ -247,6 +287,9 @@ MASTER_PORT=${MASTER_PORT:-6000}
 NODE_RANK=${VC_TASK_INDEX:-${NODE_RANK:-${GROUP_RANK:-0}}}
 MAIN_EVAL_MASTER_PORT=${MAIN_EVAL_MASTER_PORT:-${EVAL_MASTER_PORT:-${MASTER_PORT}}}
 NIAH_EVAL_MASTER_PORT=${NIAH_EVAL_MASTER_PORT:-${NIAH_MASTER_PORT:-$((MASTER_PORT + 1))}}
+if [[ -n ${INFINI_ULYSSES:-} ]]; then
+    NIAH_EVAL_MASTER_PORT=$((MAIN_EVAL_MASTER_PORT + 1))
+fi
 
 for name in GPUS_PER_NODE NUM_NODES NODE_RANK MASTER_PORT MAIN_EVAL_MASTER_PORT NIAH_EVAL_MASTER_PORT; do
     value=${!name}
@@ -255,6 +298,15 @@ for name in GPUS_PER_NODE NUM_NODES NODE_RANK MASTER_PORT MAIN_EVAL_MASTER_PORT 
         exit 1
     fi
 done
+
+if [[ -n ${INFINI_ULYSSES:-} ]]; then
+    pairs=${#LONG_EVAL_PASSES[@]}
+    if (( NODE_RANK >= NUM_NODES || MAIN_EVAL_MASTER_PORT < 1 ||
+          NIAH_EVAL_MASTER_PORT + 2 * (pairs > 0 ? pairs - 1 : 0) > 65535 )); then
+        echo "Invalid node rank/count or rendezvous port range" >&2
+        exit 1
+    fi
+fi
 
 if [ "${NUM_NODES}" -gt 1 ] && [ "${MASTER_ADDR}" = "localhost" ]; then
     echo "ERROR: NUM_NODES=${NUM_NODES} but MASTER_ADDR=localhost."
@@ -268,10 +320,15 @@ echo "Starting eval-only job: Node ${NODE_RANK} / ${NUM_NODES}"
 echo "Expected world size: ${LITGPT_EXPECTED_WORLD_SIZE} (= ${NUM_NODES} nodes x ${GPUS_PER_NODE} gpus)"
 echo "Main eval rendezvous: ${MASTER_ADDR}:${MAIN_EVAL_MASTER_PORT}"
 echo "NIAH eval rendezvous: ${MASTER_ADDR}:${NIAH_EVAL_MASTER_PORT}"
-
+if [[ $preflight == 1 ]]; then exit 0; fi
 
 # The main stage, then the NIAH stage, with the current task lists, lengths, output dir and PASS_ARGS.
 run_stages() {
+    local main_dir=$EVAL_OUTPUT_DIR niah_dir=$EVAL_OUTPUT_DIR
+    if [[ -n ${INFINI_ULYSSES:-} ]]; then
+        main_dir=$EVAL_OUTPUT_DIR/main
+        niah_dir=$EVAL_OUTPUT_DIR/niah
+    fi
     if [[ ${METHOD} == Infini-Attention && ${BENCHMARKS} == *long_ppl* ]]; then
         echo "PPL data=${LONG_PPL_DATA} books=${LONG_PPL_BOOKS} docs=${LONG_PPL_DOCS}"
     fi
@@ -297,7 +354,7 @@ run_stages() {
             --module lla_bench.eval \
             --checkpoint_dir "${SAVE_DIR}" \
             --benchmark "${BENCHMARKS}" \
-            --output_path "${EVAL_OUTPUT_DIR}" \
+            --output_path "${main_dir}" \
             "${MAIN_METADATA_ARGS[@]}" \
             "${PASS_ARGS[@]}" \
             --tokenizer_dir "${SAVE_DIR}"
@@ -322,7 +379,7 @@ run_stages() {
             --checkpoint_dir "${SAVE_DIR}" \
             --benchmark "${NIAH_BENCHMARKS}" \
             --metadata "${META}" \
-            --output_path "${EVAL_OUTPUT_DIR}" \
+            --output_path "${niah_dir}" \
             "${PASS_ARGS[@]}" \
             --tokenizer_dir "${SAVE_DIR}"
 
@@ -358,6 +415,10 @@ for PASS in "${LONG_EVAL_PASSES[@]}"; do
         fi
         run_stages
     )
+    if [[ -n ${INFINI_ULYSSES:-} ]]; then
+        MAIN_EVAL_MASTER_PORT=$((MAIN_EVAL_MASTER_PORT + 2))
+        NIAH_EVAL_MASTER_PORT=$((NIAH_EVAL_MASTER_PORT + 2))
+    fi
 done
 
 

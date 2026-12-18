@@ -1,9 +1,50 @@
+import json
+import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from lla_bench.metrics import with_ratios
 from lla_bench.student import checkpoint_report
-from .model import InfiniLM
+from .budget import TRAINED_SEGMENT, ulysses_budget
+from .model import InfiniLM, check_base_config
+
+
+MODELARTS_ROOT = Path("/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/Infini-Attention")
+
+
+def verify_ulysses_checkpoint(folder):
+    cfg = json.loads((folder / "config.json").read_text())
+    check_base_config(cfg, folder)
+    report = checkpoint_report(folder, verify_all=True)
+    recipe = report["identity"]["recipe"]
+    if (report["method"] != "Infini-Attention" or cfg["infini_segment_length"] != TRAINED_SEGMENT
+            or recipe["segment_length"] != TRAINED_SEGMENT or recipe["context_length"] != 32768
+            or recipe["global_batch_size"] != 128 or report["step"] != recipe["steps"] or report["step"] != 2000
+            or report["input_tokens"] != 2000 * 128 * 32768):
+        raise ValueError("expected the completed 32K Infini-Attention CPT (2000 steps, segment 2048)")
+
+
+def resolve_checkpoint():
+    """A new evaluation job has a different MA_VJ_NAME from its training job."""
+    if path := os.getenv("INFINI_CHECKPOINT_DIR"):
+        candidates = [Path(path)]
+    elif root := os.getenv("INFINI_OUTPUT_ROOT"):
+        candidates = [Path(root) / "cpt"]
+    else:
+        candidates = sorted(MODELARTS_ROOT.glob("*/cpt"))
+    valid = []
+    for folder in candidates:
+        try:
+            verify_ulysses_checkpoint(folder)
+        except (OSError, KeyError, ValueError, TypeError) as error:
+            print(f"Invalid Infini CPT {folder}: {error}", file=sys.stderr)
+        else:
+            valid.append(folder)
+    if len(valid) != 1:
+        raise ValueError(f"Expected one complete Infini CPT, found {len(valid)}. "
+                         f"Set INFINI_CHECKPOINT_DIR. Candidates: {valid or candidates or MODELARTS_ROOT}")
+    return valid[0]
 
 
 @dataclass
@@ -15,26 +56,41 @@ class EvalConfig:
     inference_mlp_chunk_size: int = 2048
 
 
-def load_model(folder, device, options):
+def load_model(folder, device, options, *, ulysses=False):
     if set(options) - {"block_size", "inference_mlp_chunk_size", "rope_adjustments"}:
         raise ValueError(f"unsupported Infini model options: {options}")
     manifest = checkpoint_report(Path(folder))
     window = int(options.get("block_size", 32768))
     yarn = options.get("rope_adjustments")
-    model = InfiniLM.load_local(folder, window=window, yarn=yarn).to(device).eval()
+    segment = ulysses_budget(window)["segment_length"] if ulysses else None
+    model = InfiniLM.load_local(folder, segment=segment, window=window, yarn=yarn).to(device).eval()
     c = model.config
     geometry = (c.num_hidden_layers, c.num_key_value_heads, c.head_dim)
     return model, EvalConfig(window, c.infini_segment_length, geometry, yarn), manifest
 
 
-def cache_budget(model):
+def cache_budget(model, *, ulysses=False):
     caches = [layer.cache for layer in model.model.layers]
+    seen = set()
     def size(names):
-        return sum(getattr(c, name).nbytes for c in caches for name in names)
+        total = 0
+        for c in caches:
+            for name in names:
+                storage = getattr(c, name).untyped_storage()
+                if storage.data_ptr() not in seen:
+                    total += storage.nbytes()
+                    seen.add(storage.data_ptr())
+        return total
     local, memory = size(("k", "v")), size(("m", "z"))
-    return dict(persistent_cache_bytes=local + memory, local_kv_bytes=local,
-                memory_bytes=memory, state_dtype="float32", local_dtype=str(caches[0].k.dtype),
-                window=model.max_seq_length)
+    measured = dict(persistent_cache_bytes=local + memory, local_kv_bytes=local, memory_bytes=memory,
+                    state_dtype="float32", local_dtype=str(caches[0].k.dtype), window=model.max_seq_length)
+    if not ulysses:
+        return measured
+    plan = ulysses_budget(model.max_seq_length)
+    if (local != plan["local_kv_bytes"] or memory != plan["memory_bytes"]
+            or model.config.infini_segment_length != plan["segment_length"]):
+        raise ValueError(f"Infini cache allocation mismatch: {measured}, expected {plan}")
+    return {**plan, **measured}
 
 
 def snapshot(model, processed):

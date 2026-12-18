@@ -5,11 +5,20 @@ from pathlib import Path
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.nn.attention.bias import causal_lower_right
 from torch.utils.checkpoint import checkpoint
 from transformers import Qwen3Config, Qwen3ForCausalLM
 from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
 
 from lla_bench.litgpt.chunked_loss import chunked_linear_cross_entropy
+
+
+def check_base_config(config, base):
+    expected = dict(model_type="qwen3", num_hidden_layers=36, hidden_size=4096, intermediate_size=12288,
+                    num_attention_heads=32, num_key_value_heads=8, head_dim=128, vocab_size=151936,
+                    tie_word_embeddings=False, max_position_embeddings=32768)
+    if any(config.get(key) != value for key, value in expected.items()):
+        raise ValueError(f"Expected original HF Qwen3-8B-Base geometry at {base}")
 
 
 class SegmentCache:
@@ -58,10 +67,8 @@ class SegmentLayer(nn.Module):
             self.cache.k[:, :, offset:end].copy_(k)
             self.cache.v[:, :, offset:end].copy_(v)
             k, v = self.cache.k[:, :, :end], self.cache.v[:, :, :end]
-        mask = None
-        if offset and length > 1:
-            pos = torch.arange(end, device=x.device)
-            mask = pos[None, :] <= pos[offset:, None]
+        # Align the queries with the cached suffix without a dense mask on Flash SDPA.
+        mask = causal_lower_right(length, end) if offset and length > 1 else None
         local = F.scaled_dot_product_attention(
             q, k, v, attn_mask=mask, is_causal=offset == 0 and length > 1,
             enable_gqa=self.heads != self.groups)
@@ -119,13 +126,13 @@ class InfiniLM(Qwen3ForCausalLM):
         self.mlp_chunk = 2048
 
     @classmethod
-    def load_local(cls, folder, *, base=False, segment=2048, window=None, yarn=None, dtype=torch.bfloat16):
+    def load_local(cls, folder, *, base=False, segment=None, window=None, yarn=None, dtype=torch.bfloat16):
         cfg = Qwen3Config.from_pretrained(folder, local_files_only=True)
         raw = json.loads((Path(folder) / "config.json").read_text())
         if base == hasattr(cfg, "infini_segment_length") or raw.get("model_type") != "qwen3":
             raise ValueError(f"unexpected checkpoint type for {'base' if base else 'Infini'}: {folder}")
-        if base:
-            cfg.infini_segment_length = segment
+        if base or segment is not None:
+            cfg.infini_segment_length = 2048 if segment is None else segment
         if yarn:
             if yarn["original_max_seq_len"] != cfg.max_position_embeddings:
                 raise ValueError("YaRN original context must match the Qwen base")

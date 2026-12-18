@@ -17,6 +17,7 @@ from importlib.metadata import version
 from datetime import datetime, timedelta
 from pathlib import Path
 
+INFINI_ULYSSES = bool(os.getenv("INFINI_ULYSSES"))
 BASE = os.environ.get("HF_HOME", "/home/ma-user/work/bucket-pangu-green/lihourun/data/hf_cache")
 os.environ['HF_HOME'] = BASE
 os.environ['HF_DATASETS_CACHE'] = f'{BASE}/hf_cache'
@@ -33,9 +34,7 @@ os.environ['HF_DATASETS_TRUST_REMOTE_CODE'] = '1'
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
 os.environ["HF_ALLOW_CODE_EVAL"] = "1"
 
-# 每个 rank 各自独立加载一遍数据集，HF datasets 的 "Found the latest cached
-# dataset configuration ..." 日志和内部 tqdm 进度条会被重复打印 rank 份，
-# 跟评测本身的计算进度混在一起。这里关掉，计算进度由 _eval_progress 报告。
+# 计算进度由 _eval_progress 报告。
 os.environ.setdefault("HF_DATASETS_DISABLE_PROGRESS_BARS", "1")
 
 import yaml
@@ -122,14 +121,44 @@ def _eval_print(*args, **kwargs) -> None:
         print(*args, **kwargs)
 
 
+def _log_memory(tag: str) -> None:
+    if not INFINI_ULYSSES:
+        return
+    import resource
+
+    def cgroup_value(v2, v1):
+        for path in (Path("/sys/fs/cgroup") / v2, Path("/sys/fs/cgroup/memory") / v1):
+            try:
+                raw = path.read_text().strip()
+            except OSError:
+                continue
+            return f"{int(raw) / 2**30:.1f}" if raw.isdecimal() else raw
+        return "n/a"
+
+    rss = "n/a"
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                rss = f"{int(line.split()[1]) / 2**20:.1f}"
+                break
+    except OSError:
+        pass
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**30 if sys.platform == "darwin" else 2**20)
+    used = cgroup_value("memory.current", "memory.usage_in_bytes")
+    limit = cgroup_value("memory.max", "memory.limit_in_bytes")
+    print(f"[mem][{_rank_label()}] {tag}: rss={rss} peak={peak:.1f} cgroup={used}/{limit} GiB", flush=True)
+
+
 def _eval_progress(items, desc: str):
     """Rank 0's shard as one short line at the start, at every 10% and at the end (with the time left), and at
     most every 5 minutes in between when items are slow; never synchronizes model calls."""
-    if _eval_verbose():
-        yield from tqdm.tqdm(items, desc=f"{desc} {_rank_label()}", position=_global_rank())
-        return
-    if not _is_main():
-        yield from items
+    leader = _is_main()
+    if not leader or _eval_verbose():
+        stream = tqdm.tqdm(items, desc=f"{desc} {_rank_label()}", position=_global_rank()) if _eval_verbose() else items
+        for i, item in enumerate(stream):
+            if INFINI_ULYSSES and not leader:
+                items[i] = None  # Release consumed worker prompts. Rank 0 keeps originals for scoring.
+            yield item
         return
     total = len(items)
     label = f"{desc} [{_rank_label()} 分片]"
@@ -143,6 +172,8 @@ def _eval_progress(items, desc: str):
             left = (now - started) / completed * (total - completed)
             print(f"⏳ {label}: {completed}/{total} ({100 * completed // total}%)，已用 {now - started:.0f}s"
                   + (f"，约剩 {left:.0f}s" if completed < total else ""), flush=True)
+            if INFINI_ULYSSES and desc == "generate_until" and completed in (5 * step, 9 * step) and completed < total:
+                _log_memory(f"generate_until {completed}/{total}")
             last_report = now
 
 
@@ -420,6 +451,10 @@ def extract_results_to_csv(results: dict, benchmark: str, output_path: Path) -> 
 
 import datasets.config as _hf_datasets_config
 import huggingface_hub.constants as _hf_hub_constants
+
+if INFINI_ULYSSES:
+    import datasets
+    datasets.disable_caching()  # Keep transformed Arrow files out of the shared offline assets.
 
 if _eval_verbose():
     print(f"[{_rank_label()}] 环境变量 datasets: {os.environ.get('HF_DATASETS_CACHE')}", flush=True)
@@ -1055,7 +1090,8 @@ class NativeLM(LM):
         self.infini = "infini_segment_length" in json.loads((Path(checkpoint_dir) / "config.json").read_text())
         if self.infini:
             from infini_attention.evaluation import load_model
-            self.model, self.config, self.checkpoint_source = load_model(checkpoint_dir, device, options)
+            self.model, self.config, self.checkpoint_source = load_model(
+                checkpoint_dir, device, options, ulysses=INFINI_ULYSSES)
             _configure_inference_memory(self.config, options)
             self.model.mlp_chunk = self.config.inference_mlp_chunk_size
         else:
@@ -1093,7 +1129,7 @@ class NativeLM(LM):
         self.model.set_cache()
         if self.infini:
             from infini_attention.evaluation import cache_budget
-            self.cache_budget = cache_budget(self.model)
+            self.cache_budget = cache_budget(self.model, ulysses=INFINI_ULYSSES)
             self._eval_cache_ready = True
             return
         caches = [layer.mixer.cache for layer in self.model.backbone.layers]
@@ -1117,6 +1153,39 @@ class NativeLM(LM):
         if count == 1 or _eval_verbose():
             print(f"⚠️ [{_rank_label()}] {kind}: 触发截断，保留 context/prompt 长度 {kept}；"
                   "本轮截断总数将在汇总时报告", flush=True)
+
+    def _request_shard(self, kind, requests):
+        """Only rank 0 owns lm-eval's tasks. Keep the original rank::world assignment."""
+        if not INFINI_ULYSSES:
+            return requests[_global_rank()::_world_size()]
+        if not _dist_ready():
+            return requests
+        group = self.process_group
+        if not _is_main():
+            shard = []
+            packet = [None]
+            while True:
+                dist.recv_object_list(packet, src=0, group=group)
+                if packet[0] is None:
+                    return shard
+                shard.extend(packet[0])
+
+        _broadcast_obj(kind, group=group)
+        world = _world_size()
+        for rank in range(1, world):
+            batch, size = [], 0
+            for i in range(rank, len(requests), world):
+                req = requests[i]
+                # A document can contain a second copy of a 1M prompt. Only the scorer needs it.
+                batch.append(dataclasses.replace(req, doc=None))
+                size += sum(sys.getsizeof(arg) for arg in req.args)
+                if size >= 1 << 20 or len(batch) == 512:
+                    dist.send_object_list([batch], dst=rank, group=group)
+                    batch, size = [], 0
+            if batch:
+                dist.send_object_list([batch], dst=rank, group=group)
+            dist.send_object_list([None], dst=rank, group=group)
+        return requests[::world]
 
     def all_gather_results(self, local_result_list: list, tag: str = ""):
         for kind, count in self._truncation_counts.items():
@@ -1142,7 +1211,12 @@ class NativeLM(LM):
         dp_size = _world_size()
         all_results_list = [None for _ in range(dp_size)]
         t0 = time.perf_counter()
-        dist.all_gather_object(all_results_list, local_result_list, group=self.process_group)
+        if INFINI_ULYSSES:
+            dist.gather_object(local_result_list, all_results_list if _is_main() else None, dst=0, group=self.process_group)
+            if not _is_main():
+                return []
+        else:
+            dist.all_gather_object(all_results_list, local_result_list, group=self.process_group)
 
         final_results = []
         max_load = max(len(r) for r in all_results_list)
@@ -1325,7 +1399,7 @@ class NativeLM(LM):
         dp_rank = _global_rank()
         dp_size = _world_size()
 
-        local_requests = requests[dp_rank::dp_size]
+        local_requests = self._request_shard("loglikelihood", requests)
         results = []
 
         for i, req in enumerate(_eval_progress(local_requests, "loglikelihood")):
@@ -1422,7 +1496,8 @@ class NativeLM(LM):
         dp_rank = _global_rank()
         dp_size = _world_size()
 
-        local_requests = requests[dp_rank::dp_size]
+        local_requests = self._request_shard("generate_until", requests)
+        _log_memory(f"generate_until start ({len(local_requests)} local requests)")
         results = []
 
         for local_i, req in enumerate(_eval_progress(local_requests, "generate_until")):
@@ -1525,7 +1600,10 @@ class NativeLM(LM):
 
         # 清理 CUDA 缓存，避免 all_gather 时 OOM
         torch.cuda.empty_cache()
-        return self.all_gather_results(results, tag="generate_until")
+        _log_memory("generate_until before gather")
+        responses = self.all_gather_results(results, tag="generate_until")
+        _log_memory("generate_until after gather")
+        return responses
 
     def loglikelihood_rolling(self, requests):
         """Rolling log-likelihood over full documents (lm-eval PPL tasks, e.g.
@@ -1541,7 +1619,7 @@ class NativeLM(LM):
         dp_rank = _global_rank()
         dp_size = _world_size()
 
-        local_requests = requests[dp_rank::dp_size]
+        local_requests = self._request_shard("loglikelihood_rolling", requests)
         results = []
 
         max_len = self.model.max_seq_length
@@ -1580,6 +1658,30 @@ class NativeLM(LM):
     def device(self): return self._device
     def tok_encode(self, string): return self.tokenizer.encode(string).tolist()
     def tok_decode(self, tokens): return self.tokenizer.decode(torch.tensor(tokens))
+
+
+def _run_harness(lm, benchmark, metadata, limit):
+    """Construct, score and log every sample once. Workers only run their model calls."""
+    if INFINI_ULYSSES and _dist_ready() and not _is_main():
+        torch.manual_seed(evaluator.DEFAULT_OTHER_SEED)
+        while (kind := _broadcast_obj(None, group=lm.process_group)) is not None:
+            getattr(lm, kind)(None)
+        return None
+
+    results = evaluator.simple_evaluate(
+        model=lm,
+        tasks=["piqa"] if benchmark == "debug" else benchmark.split(","),
+        task_manager=_task_manager(metadata),
+        confirm_run_unsafe_code=True,
+        batch_size=1,
+        metadata=metadata,
+        limit=limit,
+        log_samples=True,
+    )
+    if INFINI_ULYSSES:
+        _broadcast_obj(None, group=lm.process_group)
+    return results
+
 
 @auto_expand_env_vars
 def main(
@@ -1673,6 +1775,12 @@ def main(
             _hb("评测 Gloo 通信组就绪（CPU 对象通信，超时 12 小时）")
         lm_model = NativeLM(checkpoint_dir, device=device, config_overrides=config_overrides,
                             tokenizer_dir=tokenizer_dir, process_group=eval_group)
+        if INFINI_ULYSSES:
+            identity = (str(checkpoint_dir), lm_model.checkpoint_source["files_sha256"])
+            if _broadcast_obj(identity, group=eval_group) != identity:
+                raise ValueError("Infini CPT selection differs across evaluation ranks")
+            lm_model._set_eval_cache()
+            _eval_print(f"Infini cache allocation: {lm_model.cache_budget}", flush=True)
         if world_size > 1:
             _hb("checkpoint + tokenizer + 模型加载完成，即将进入 simple_evaluate")
         if benchmark != "debug":
@@ -1685,16 +1793,8 @@ def main(
             _trace_hf_cache_resolution(),
             evaluation_sample_limit(limit),
         ):
-            results = evaluator.simple_evaluate(
-                model=lm_model,
-                tasks=["piqa"] if benchmark == "debug" else benchmark.split(","),
-                task_manager=_task_manager(metadata),
-                confirm_run_unsafe_code=True,
-                batch_size=1,
-                metadata=metadata,
-                limit=limit,
-                log_samples=True,
-            )
+            results = _run_harness(lm_model, benchmark, metadata, limit)
+        _log_memory("after simple_evaluate")
         _hb("simple_evaluate 已返回")
         if results:
             _drop_empty_lengths(results)

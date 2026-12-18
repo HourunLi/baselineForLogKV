@@ -2,6 +2,38 @@
 
 本分支实现基于原始 Qwen3-8B-Base 的 GQA Infini-Attention。训练与 LogKV 8B 使用相同起点、32K ProLong 语言建模目标和 **8,388,608,000 个输入 token**。评测对齐固定版本的 niahLogKV，包括 32K 主线和 32K、64K、128K、256K、512K、1M 长测。[8B 对照配置](https://github.com/HourunLi/LogKV/tree/a126a1b3a11262a5dea85c0416b57753a44e9c6f/exp/qwen8b-32k)
 
+## ModelArts 使用现有 CPT 对齐 Ulysses 预算
+
+在本分支根目录提交两个独立的纯评测作业，每个节点各执行一次相应命令。两条命令都只读已有的 Qwen3-8B Infini-Attention 权重。
+
+```bash
+# 六档长测，12 个阶段、109 个任务入口，每任务最多 100 条
+bash majob.sh eval --ulysses long
+
+# 32K 主评测，49 个 main 和 20 个 NIAH 入口，沿用完整样本集
+bash majob.sh eval --ulysses main
+```
+
+启动器在 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/Infini-Attention/*/cpt` 查找正式导出，核对 8B 结构、训练配方、2,000 步、输入 token 总数和文件 SHA-256。只自动选择唯一通过校验的目录。没有或有多份时停止，日志列出候选。可显式设置 `INFINI_CHECKPOINT_DIR` 或 `INFINI_OUTPUT_ROOT` 下的 `cpt`，前者优先。所有 rank 核对同一目录和文件指纹。
+
+两条命令固定任务范围和样本上限。六档普通 PPL 默认读 `$HF_HOME/long_ppl_data/emozilla--pg19-test`，书籍 PPL 默认读 `$HF_HOME/long_ppl_books_1m/emozilla--pg19`，每种最多选取 100 篇或本。可用 `LONG_PPL_DATA`、`LONG_PPL_BOOKS` 指定共享语料，或用同名变量加 `_1M` 单独指定 512K 和 1M 的语料。缺少合格文档时任务报错。SQuAD 最长 128K，InfiniteBench 最长 256K。长测和主评测各自包含协议规定的 32K 任务。
+
+| 窗口 | Ulysses 预算（字节） | 评测段长 | Infini 分配（字节） | 满窗口压缩率 |
+| --- | ---: | ---: | ---: | ---: |
+| main 32K | 3,244,618,368 | 21,874 | 3,244,474,368 | 1.49× |
+| 32K + 1,024 | 3,244,618,368 | 21,874 | 3,244,474,368 | 1.54× |
+| 64K + 1,024 | 3,991,888,512 | 26,942 | 3,991,781,376 | 2.46× |
+| 128K + 1,024 | 4,739,158,656 | 32,010 | 4,739,088,384 | 4.11× |
+| 256K + 1,024 | 5,486,428,800 | 37,078 | 5,486,395,392 | 7.07× |
+| 512K + 1,024 | 6,233,698,944 | 42,145 | 6,233,554,944 | 12.43× |
+| 1M + 1,024 | 6,233,698,944 | 42,145 | 6,233,554,944 | 24.83× |
+
+预算来自 [Ulysses 的 K48、P1024 hybrid 配置](https://github.com/HourunLi/LogKV/blob/4f39a5c16d5e81e4df080180648c3269fc59f2b2/exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k48_p1024_hybrid.yaml)，按单序列全部层的常驻缓存存储去重，排除共享 RoPE。先扣除 FP32 的 M 和 z 共 19,021,824 字节，再按每 token 的 BF16 K/V 占 147,456 字节向下取整。每个 rank 在首个请求前检查实际分配。满窗口压缩率使用同窗口的 dense BF16 KV 作分子。结果 JSON 的 `cache_budget` 记录目标与实配字节、两种压缩率、训练与评测段长。`kv_compression` 记录逐请求有效状态，显存峰值另计。
+
+CPT 段长保持 2,048。仅评测时扩大局部注意力范围，记忆写入间隔随之增加，可能影响质量和速度。预填充仍默认每次 2,048 token。Ulysses 在这里提供预算参照，评测按样本并行。rank 0 构造任务并评分，其他进程只接收各自的请求。日志中的 `[mem]` 可用于查看生成和汇总阶段的主机内存。
+
+默认输出在训练作业的 `evaluate/ulysses-k48-p1024-hybrid/` 下，主线分为 `main/`、`niah/`，长测分为 `long32k/main/`、`long32k/niah/` 等。可用 `INFINI_OUTPUT_DIR` 替换 `evaluate` 目录。主线默认端口 6000–6001，长测为 6000–6011。追加 `--print-config` 可预览任务和预算，追加 `--preflight` 可检查导出、离线 NLTK、GPU 和启动参数，评测数据在执行各任务时加载。
+
 ## ModelArts 一次提交训练和评测
 
 选用上次 LogKV 的 CUDA / torch218 镜像与共享桶挂载，按当前作业分配 GPU，启动器读取 `MA_NUM_HOSTS` 和每节点卡数；2×8 时累积 8 次，4×8 时累积 4 次。使用本分支仓库根目录作为工作目录，每节点由 ModelArts 执行一次同一条启动命令：
@@ -54,9 +86,9 @@ bash majob.sh --train cpt --resume checkpoints/Infini-Attention/step-800
 
 ## 分段与预算
 
-每段 2,048 token。在 Qwen 原有 Q/K 归一化和 RoPE 后，段内做因果 SDPA，所有查询只读取此前完整段的记忆。令 φ(x) = ELU(x) + 1。段末按 KV 组执行 M ← M + φ(K)ᵀ V，z ← z + Σφ(K)。同组 4 个查询头共享一份 M、z，各头独立计算 φ(Q)M / φ(Q)z，再与本段输出作门控混合。每头的记忆系数初始化为 sigmoid(−2)；可训练偏移量从零开始。CPT 梯度跨段传播，每个新训练样本或独立评测请求重新初始化记忆。
+训练和原有评测入口每段 2,048 token。在 Qwen 原有 Q/K 归一化和 RoPE 后，段内做因果 SDPA，所有查询只读取此前完整段的记忆。令 φ(x) = ELU(x) + 1。段末按 KV 组执行 M ← M + φ(K)ᵀ V，z ← z + Σφ(K)。同组 4 个查询头共享一份 M、z，各头独立计算 φ(Q)M / φ(Q)z，再与本段输出作门控混合。每头的记忆系数初始化为 sigmoid(−2)，可训练偏移量从零开始。CPT 梯度跨段传播，每个新训练样本或独立评测请求重新初始化记忆。
 
-推理只持有当前段的精确 K/V 和每层 8 组 FP32 矩阵、归一化向量。batch 1 时满额局部缓存 **288 MiB**，记忆 **18.140625 MiB**，总持久分配 **306.140625 MiB**，六档相同。报告分别给出实际有效的局部 KV 槽位、状态字节、持久分配字节、CUDA allocated/reserved 峰值。Dense 分母按同一批实际进入模型的 token 和 8B 的 36 层、8 个 KV 头、128 维计算。
+推理只持有当前段的精确 K/V 和每层 8 组 FP32 矩阵、归一化向量。原有入口在 batch 1、段长 2,048 时满额局部缓存 **288 MiB**，记忆 **18.140625 MiB**，总持久分配 **306.140625 MiB**，六档相同。报告分别给出实际有效的局部 KV 槽位、状态字节、持久分配字节、CUDA allocated/reserved 峰值。Dense 分母按同一批实际进入模型的 token 和 8B 的 36 层、8 个 KV 头、128 维计算。
 
 ## 离线评测
 

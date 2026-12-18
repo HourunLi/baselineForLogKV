@@ -27,7 +27,7 @@ from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 
 from lla_bench import prolong
 from lla_bench.student import base_identity, file_hash
-from .model import InfiniLM, SegmentLayer
+from .model import InfiniLM, SegmentLayer, check_base_config
 
 
 def code_identity():
@@ -116,14 +116,6 @@ def export(folder, model, state, base, report):
     report["files_sha256"] = {p.name: file_hash(p) for p in files}
     report["file_stats"] = {p.name: [p.stat().st_size, p.stat().st_mtime_ns] for p in files}
     (folder / "training.json").write_text(json.dumps(report, indent=2))
-
-
-def check_base_config(config, base):
-    expected = dict(model_type="qwen3", num_hidden_layers=36, hidden_size=4096, intermediate_size=12288,
-                    num_attention_heads=32, num_key_value_heads=8, head_dim=128, vocab_size=151936,
-                    tie_word_embeddings=False, max_position_embeddings=32768)
-    if any(config.get(key) != value for key, value in expected.items()):
-        raise ValueError(f"Expected original HF Qwen3-8B-Base geometry at {base}")
 
 
 def train(cfg, base, cache, root, device, *, resume=None, stop_after=None, require_8b=True):

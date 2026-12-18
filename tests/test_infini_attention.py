@@ -71,6 +71,26 @@ def test_transfer_causality_and_memory(base):
     torch.testing.assert_close(model(ids[:, :3], torch.arange(3)), full[:, :3])
 
 
+@torch.no_grad()
+def test_eval_segment_override_preserves_checkpoint(base, tmp_path):
+    folder = tmp_path / "cpt"
+    model = InfiniLM.load_local(base, base=True, segment=4, dtype=torch.float32).eval()
+    model.save_pretrained(folder)
+    enlarged = InfiniLM.load_local(folder, segment=11, dtype=torch.float32).eval()
+    assert json.loads((folder / "config.json").read_text())["infini_segment_length"] == 4
+    assert InfiniLM.load_local(folder).config.infini_segment_length == 4
+    for a, b in zip(model.parameters(), enlarged.parameters(), strict=True):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+    tokens = torch.randint(32, (1, 25))
+    expected = enlarged(tokens)
+    enlarged.set_cache()
+    parts = []
+    for a, b in [(0, 4), (4, 9), (9, 14), (14, 22), (22, 23), (23, 25)]:
+        parts.append(enlarged(tokens[:, a:b], torch.arange(a, b)))
+        assert snapshot(enlarged, b)["local_kv_slots"] == 2 * (b % 11)
+    torch.testing.assert_close(torch.cat(parts, dim=1), expected)
+
+
 def test_cpt_resume_export_and_harness(base, tmp_path):
     from lla_bench.eval import NativeLM
     from lm_eval.api.instance import Instance
