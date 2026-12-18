@@ -16,6 +16,26 @@ GRANULARITIES = ("kv_head", "query_head")
 LOGLIKELIHOOD_MODES = ("compress_context", "single_forward")
 
 
+def matched_capacities(layers: int, window: int, slots: int, window_size: int, beta: int) -> list[int]:
+    """Distribute whole-layer KV slots, including each layer's protected recent window."""
+    if not layers * window_size <= slots <= layers * window:
+        raise ValueError(f"Cannot distribute {slots} slots over {layers} layers of [{window_size}, {window}]")
+    mean, remainder = divmod(slots, layers)
+    older = mean - window_size
+    spread = min(older - older // beta, window - mean)
+    # Round toward zero so opposite layers cancel, then use spare slots from the bottom up.
+    capacities = []
+    for layer in range(layers):
+        numerator = spread * (layers - 1 - 2 * layer)
+        offset = abs(numerator) // max(1, layers - 1)
+        capacity = mean + (offset if numerator >= 0 else -offset)
+        if remainder and capacity < window:
+            capacity += 1
+            remainder -= 1
+        capacities.append(capacity)
+    return capacities
+
+
 class PyramidKVSettings:
     name = "pyramidkv"
 

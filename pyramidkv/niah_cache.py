@@ -5,29 +5,15 @@ from torch.nn.attention.bias import causal_lower_right
 
 from .compressor import PyramidKVCompressor
 from .kv_cache import CompressedKVCache
+from .options import matched_capacities
 from ._vendor.niahlogkv.litgpt.kv_compression import _with_ratios
 
 
 class MatchedPyramid(PyramidKVCompressor):
     def __init__(self, layers, window, slots, window_size=64, **selection):
-        # One integer slot holds all KV heads in one layer. Keep the pyramid
-        # symmetric when its widest layer would exceed the physical window.
-        if not layers * window_size <= slots <= layers * window:
-            raise ValueError(f"Cannot distribute {slots} slots over {layers} layers of [{window_size}, {window}]")
-        mean, remainder = divmod(slots, layers)
-        super().__init__(layers, max(mean, window_size + 1), window_size=window_size, streaming=True, **selection)
-        older = mean - window_size
-        spread = min(older - older // self.beta, window - mean)
-        # Round each slope toward zero, so opposite layers cancel exactly.
-        self.capacities = []
-        for layer in range(layers):
-            numerator = spread * (layers - 1 - 2 * layer)
-            offset = abs(numerator) // max(1, layers - 1)
-            self.capacities.append(mean + (offset if numerator >= 0 else -offset))
-        for layer, capacity in enumerate(self.capacities):
-            if remainder and capacity < window:
-                self.capacities[layer] += 1
-                remainder -= 1
+        super().__init__(layers, max(slots // layers, window_size + 1), window_size=window_size,
+                         streaming=True, **selection)
+        self.capacities = matched_capacities(layers, window, slots, window_size, self.beta)
 
     def stream_capacity(self, layer_idx):
         return self.capacities[layer_idx] - self.window_size
@@ -54,7 +40,8 @@ def snapshot(model, processed_tokens):
     return _with_ratios(dict(counts, processed_tokens=processed_tokens))
 
 
-def install_backend(evaluator, backend, provenance, settings=None, capacity_per_layer=None, target_cache_bytes=None):
+def install_backend(evaluator, backend, provenance, settings=None, capacity_per_layer=None, target_cache_bytes=None,
+                    expected_schedule=None):
     class RecordedLM(evaluator.LogKVLM):
         baseline_provenance = dict(provenance, model_backend=backend)
 
@@ -89,6 +76,8 @@ def install_backend(evaluator, backend, provenance, settings=None, capacity_per_
                 reference_bytes = target_cache_bytes
             target = reference_bytes if capacity_per_layer is None else capacity_per_layer * slot_bytes * self.config.n_layer
             method = MatchedPyramid(self.config.n_layer, self.model.max_seq_length, target // slot_bytes, **selection)
+            if expected_schedule is not None and method.capacities != expected_schedule:
+                raise ValueError("PyramidKV layer capacities differ from the planned Qwen3-8B BF16 allocation")
             allocated = 0
             for layer, block in enumerate(self.model.transformer.h):
                 cache = ReferenceCache(layer, method)
@@ -99,13 +88,20 @@ def install_backend(evaluator, backend, provenance, settings=None, capacity_per_
                 allocated += sum(t.untyped_storage().nbytes() for t in (cache._k, cache._v))
             if not 0 <= target - allocated < slot_bytes:
                 raise RuntimeError(f"PyramidKV allocated {allocated} bytes for a {target}-byte target")
-            self._eval_cache_ready = True
-            self.cache_budget = dict(method="PyramidKV", entries_per_layer=method.capacities,
+            self.cache_budget = dict(method="PyramidKV", allocation="fixed", entries_per_layer=method.capacities,
                                      selection=method.config(), prefill_chunk=self._prefill_chunk(),
                                      persistent_cache_bytes=allocated, target_cache_bytes=target, reference_logkv_bytes=reference_bytes,
+                                     dense_persistent_cache_bytes=dense,
+                                     dense_reference_window_tokens=self.model.max_seq_length,
+                                     kv_byte_compression_factor=dense / allocated,
+                                     kv_byte_retention_ratio=allocated / dense, kv_byte_saving_ratio=1 - allocated / dense,
                                      dense_cache_bytes=dense, allocated_fraction_of_dense=allocated / dense,
                                      reference_fraction_of_dense=reference_bytes / dense,
                                      unused_reference_bytes=reference_bytes - allocated)
+            if evaluator._is_main():
+                print(f"PyramidKV: {method.capacities[0]} to {method.capacities[-1]} slots from first to last layer, "
+                      f"{allocated}/{target} bytes, {dense / allocated:.2f}x vs BF16 Full KV", flush=True)
+            self._eval_cache_ready = True
 
         def _reset_eval_cache(self):
             for block in self.model.transformer.h:
