@@ -41,6 +41,16 @@ bash majob.sh all
 - 两组命令的总 PPL 默认读取 `$HF_HOME/long_ppl_data/emozilla--pg19-test`，Books 各档共用 `$HF_HOME/long_ppl_books_1m/emozilla--pg19`。可用 `LONG_PPL_DATA` 和 `LONG_PPL_BOOKS` 覆盖。512K/1M 优先采用对应的 `_1M` 环境变量。离线环境需准备 `$HF_HOME/nltk_data/tokenizers/punkt_tab/english/`。
 - 每阶段的 `protocol.json` 记录任务、数据、训练来源和预计缓存。评测前按底层 storage 去重统计实际分配，若与计划不符或超出 Ulysses 上限则停止。结果 JSON 的 `cache_budget` 包含 `target_cache_bytes`、`persistent_cache_bytes`、`unused_reference_bytes`，以及参考和实际的 `reference_kv_byte_compression_factor`、`kv_byte_compression_factor`。
 
+### Hopper 推理加速
+
+两条命令都默认每次预填充 2048 个 token，保留 `DEEPSEEK4_PREFILL_CHUNK` 覆盖方式。每层的 Q 和分组 O 投影按整块运行。相同 theta 和 YaRN 参数的层共享按需计算的 RoPE 表，重置后按位置复用。只计算生成或评分所需的词表输出。
+
+- 在 SM90 上自动检测环境中的 [DeepSeek 官方 FlashMLA 的 Hopper 兼容版](https://github.com/deepseek-ai/FlashMLA/tree/ba89a3466e9470ad08ab39738d4e7bb66989e1e7)。按[该版稀疏预填充接口](https://github.com/deepseek-ai/FlashMLA/blob/ba89a3466e9470ad08ab39738d4e7bb66989e1e7/flash_mla/flash_mla_interface.py#L171-L204)用 BF16 小样例验证 attention sink 与无效索引。通过后，单请求多 token 预填充使用 `flash_mla_sparse_fwd`。滑窗、已闭合的压缩块和 sink 共享归一化，索引用 −1 补齐到 128 的倍数。单 token 解码继续用原生 BF16 注意力，不量化 KV。
+- CSA 在预填充和解码时都检查全部可见候选。Hopper 上通过自检的 Triton 内核融合点积、ReLU 和带符号的逐头加权归约，保留两次 BF16 舍入。分块选出全局前 512 项，同分优先较早块。HCA 仍读取全部已闭合的块。
+- 两项加速独立启用。缺包或兼容性自检未通过时明确告警，受影响的运算走 BF16 PyTorch。PyTorch 按 8192 个历史项分块打分，注意力按 CSA 64、HCA 16 个查询分块。正常前向中的错误及显存不足直接报错。作业不会下载或安装软件。
+
+启动日志 `V4 inference` 和结果 JSON 的 `inference_metrics.backends`、`prefill_chunk_size` 记录实际路径和块大小，`protocol.json` 记录可用的包版本。临时拼接的共享 KV、索引和投影计入峰值显存，常驻缓存统计仍排除共享 RoPE 和临时工作区。融合内核的归约顺序可能造成舍入差异，临界分数的排序及生成结果可能随之变化。目标卡吞吐和完整任务指标需在 ModelArts 实测。
+
 ### 原始 niahLogKV 流程
 
 `bash majob.sh eval` 加载训练清单指定的模型，按顺序运行 49 个 main 入口、20 个 NIAH 入口及六个长度的去重任务。源协议为 [niahLogKV@a126a1b](https://github.com/HourunLi/LogKV/tree/a126a1b3a11262a5dea85c0416b57753a44e9c6f)。支持 RULER、BABILong、LongBench v2、多轮 NIAH、单点 PPL、书籍 PPL 曲线以及至 256K 的 InfiniteBench。RULER SQuAD 至 128K。多轮 NIAH 在同一次会话共享缓存。各长档窗口为目标长度 + 1024，默认逐档 YaRN 和每任务最多 100 条。完整运行和单选超长档的默认套件与参考入口一致。单独使用 `eval` 时保留参考入口的可选任务规则。一体化入口调用 `eval --full`，此时所有受支持的套件均必跑。
@@ -81,7 +91,7 @@ ModelArts 无法通过缓存别名读取 SocialIQA 时，预检和正式评测�
 | 512K | 6,233,698,944 | 2,952,798,208 | 12.43× | 26.233× |
 | 1M | 6,233,698,944 | 5,876,228,096 | 24.83× | 26.338× |
 
-`python -m deepseek4.budget` 可复算长评的逻辑槽位倍数、实际字节和上限。默认 prefill 每次 256 tokens，可用 `DEEPSEEK4_PREFILL_CHUNK` 调整。推理时 CSA 每组最多 64 个 query，按 8192 项分块计算全历史索引分数，保留稳定排序的 top-k，随后释放完整索引分数和排序结果。HCA 每组最多 16 个 query。临时工作区和整卡峰值另计，目标 GPU 吞吐尚未测量。
+`python -m deepseek4.budget` 可复算长评的逻辑槽位倍数、实际字节和上限。
 
 本地验证覆盖 36 层 meta 模型精确参数量、小模型因果性、整段/分块/单 token 等价、重置、indexer 和压缩器梯度、真实 LitGPT 加载与无教师全模型 CPT、训练权重回读和参考评测器请求路径，以及六档任务计划。另在 torch 2.11.0 的 CPU/Gloo 双进程小模型上完成FSDP 梯度累积、断点恢复后与连续训练逐参数一致、逐层 BF16 权重导出及严格回读。开发机运行 Python 3.11；平台记录为 Python 3.10.20、torch 2.11.0+cu128，两侧的 pyarrow 与 jsonargparse 小环境版本也不同。开发机测试环境缺少 LongBench v1 的 fuzzywuzzy 与 rouge，目标环境将使用自己的包在训练前检查。未在目标 CUDA 平台训练 8B 主体或执行 32K–1M 真实任务。
 

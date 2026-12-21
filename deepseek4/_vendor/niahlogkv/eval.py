@@ -1510,6 +1510,8 @@ class LogKVLM(LM):
             self.model.reset_kv_cache()
             return
         self.model.set_kv_cache(1, self.model.max_seq_length, self._device, torch.bfloat16)
+        if _is_main():
+            print(f"V4 inference {self.model.eval_backends} | prefill chunk={self._prefill_chunk()}", flush=True)
         self._eval_cache_ready = True
         self._report_cache_budget()
         self.cache_budget["method"] = "Qwen3-8B-Base + V4-Flash attention"
@@ -1638,7 +1640,7 @@ class LogKVLM(LM):
     # 🌟 核心 1：PPL 与 选择题评测
     # ==========================================
     def _prefill_chunk(self) -> int:
-        chunk = int(os.environ.get("DEEPSEEK4_PREFILL_CHUNK", 256))
+        chunk = int(os.environ.get("DEEPSEEK4_PREFILL_CHUNK", 2048))
         if chunk < 1:
             raise ValueError("DEEPSEEK4_PREFILL_CHUNK must be positive")
         return chunk
@@ -1653,12 +1655,14 @@ class LogKVLM(LM):
         kept = []
         for a in range(0, T, chunk):
             b = min(a + chunk, T)
-            first = min(max(lm_head_start - a, 0), b - a - 1)  # a chunk before the scored span keeps one row
+            first = min(max(lm_head_start - a, 0), b - a)
             out = self.model(tokens[None, a:b], input_pos=torch.arange(start + a, start + b, device=self._device),
                              input_pos_maxp1=start + b, lm_head_start=first)
             if b > lm_head_start:
-                kept.append(out[:, max(lm_head_start - a, 0) - first:])
-        return torch.cat(kept, dim=1)
+                kept.append(out)
+        if not kept:
+            return out
+        return kept[0] if len(kept) == 1 else torch.cat(kept, dim=1)
 
     def _generate_chunked(self, prompt, max_returned_tokens, temperature, top_k, top_p, *, timing=None):
         """litgpt's generate for a prompt prefilled in chunks (_forward): the same tokens, the prompt included and
@@ -2547,6 +2551,8 @@ def main(
             inference_report = {
                 **inference_summary,
                 "world_size": world_size,
+                "prefill_chunk_size": lm_model._prefill_chunk(),
+                "backends": lm_model.model.eval_backends,
                 "inference_mlp_chunk_size": lm_model.config.inference_mlp_chunk_size,
                 "generate_until": gen_metrics,
                 "loglikelihood": ppl_metrics,

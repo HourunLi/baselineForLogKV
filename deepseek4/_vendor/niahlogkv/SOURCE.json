@@ -14,7 +14,8 @@
     "Memory-map the evaluation checkpoint so ranks on a node share file-backed pages; log CPU memory at phase boundaries.",
     "Fallback to the confirmed SocialIQA Arrow snapshot after cache lookup fails, adapted from niahLogKV@1942782e.",
     "Check V4 storage against the selected Ulysses plan and isolate per-stage results caches.",
-    "Run lm-eval once on rank 0. Send document-free request shards over Gloo, gather responses and measurements only to rank 0, log host memory around generation and propagate JSON write errors."
+    "Run lm-eval once on rank 0. Send document-free request shards over Gloo, gather responses and measurements only to rank 0, log host memory around generation and propagate JSON write errors.",
+    "Use 2048-token V4 prefill chunks, skip unused prefix logits and record the selected inference kernels and chunk size."
   ],
   "long_evaluation_reference": {
     "branch": "Ulysses",

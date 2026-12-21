@@ -83,6 +83,11 @@ def eval_versions():
         name: importlib.metadata.version(name)
         for name in ("torch", "lm-eval", "datasets", "transformers", "tokenizers", "pyarrow")
     }
+    for name in ("flash-mla", "triton"):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
     if (versions["lm-eval"], versions["datasets"]) != ("0.4.11", "4.8.4"):
         raise RuntimeError(f"Use the reference torch218 evaluation environment: {versions}")
     return versions

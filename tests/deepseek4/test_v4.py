@@ -67,6 +67,82 @@ def test_causal_cache_and_reset():
             assert all(b.attn.kv_cache.pos == 145 for b in model.transformer.h)
 
 
+@torch.inference_mode()
+def test_sparse_prefill_indices_and_decode(monkeypatch):
+    from deepseek4 import flashmla
+
+    torch.manual_seed(11)
+    model = tiny().eval()
+    state_keys = set(model.state_dict())
+    for b in model.transformer.h:
+        b.attn.sink.normal_()
+    ids = torch.randint(79, (1, 257))
+    expected = model(ids)
+    calls = []
+
+    def sparse(q, bank, indices, sink):
+        assert indices.dtype == torch.int32 and indices.min() >= -1 and indices.max() < bank.size(1)
+        calls.append(q.size(1))
+        v = bank[:, indices[0].long().clamp_min(0)]
+        logits = (q @ v.transpose(-1, -2)) * q.size(-1)**-0.5
+        logits.masked_fill_(indices[:, :, None] < 0, -torch.inf)
+        logits = torch.cat((logits, sink.expand(*q.shape[:-2], -1)[..., None]), -1)
+        return logits.softmax(-1)[..., :-1] @ v
+
+    monkeypatch.setattr(flashmla, "get_flashmla", lambda *args: sparse)
+    model.set_kv_cache(1, 257, "cpu", torch.float32)
+    assert set(model.state_dict()) == state_keys
+    assert model.transformer.h[1].attn.rotary is model.transformer.h[2].attn.rotary
+    chunks = [3, 5, 121, 2, 125, 1]
+    actual = [model(x, p) for x, p in zip(ids.split(chunks, 1), torch.arange(257).split(chunks))]
+    assert calls == [n for n in chunks if n > 1 for _ in model.layout]
+    torch.testing.assert_close(torch.cat(actual, 1), expected, rtol=1e-5, atol=1e-5)
+
+
+@torch.inference_mode()
+def test_prefill_projections_and_scored_rows(monkeypatch):
+    from deepseek4._vendor.niahlogkv.eval import LogKVLM
+
+    torch.manual_seed(2)
+    lm = object.__new__(LogKVLM)
+    lm._device = torch.device("cpu")
+    lm.model = tiny().eval()
+    tokens = torch.randint(79, (225,))
+    expected = lm.model(tokens[None])
+    lm.model.set_kv_cache(1, 256, "cpu", torch.float32)
+    monkeypatch.delenv("DEEPSEEK4_PREFILL_CHUNK", raising=False)
+    assert lm._prefill_chunk() == 2048
+    monkeypatch.setenv("DEEPSEEK4_PREFILL_CHUNK", "96")
+    calls = []
+    for layer in lm.model.transformer.h:
+        for module in (layer.attn.qb, layer.attn.ob):
+            module.register_forward_hook(lambda _, args, out: calls.append(args[0].size(1)))
+    projected = []
+    lm.model.lm_head.register_forward_hook(lambda _, args, out: projected.append(args[0].size(1)))
+    for start, rows in [(224, [1]), (148, [44, 33]), (225, [])]:
+        lm.model.reset_kv_cache()
+        calls.clear()
+        projected.clear()
+        logits = lm._forward(tokens, 0, start)
+        assert calls == [96] * 12 + [33] * 6
+        assert projected == rows
+        torch.testing.assert_close(logits, expected[:, start:], rtol=1e-5, atol=1e-5)
+
+
+def test_rope_page_reuse_and_restart():
+    from deepseek4.attention import RotaryTable, rotate
+
+    table = RotaryTable(64, "cpu", 160000, 32)
+    for start, n, stride in [(1941, 2048, 1), (1920, 16, 128), (1048576, 12, 4), (0, 16, 1)]:
+        pos = start + torch.arange(n) * stride
+        x = torch.randn(1, n, 64)
+        for inverse in (True, False):
+            expected = rotate(x, pos, 160000, 32, inverse)
+            actual = rotate(x, pos, 160000, 32, inverse, table, start, stride)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert table.cos.size(0) <= 2048 + 127
+
+
 def test_training_signal():
     torch.manual_seed(4)
     model = tiny()

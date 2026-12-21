@@ -18,6 +18,8 @@ bash majob.sh eval --ulysses main
 
 保留 CPT 的 128-token 局部窗口、CSA4、HCA128 和共享 K=V，以 [Ulysses K48 Hybrid，P1024，B′=182](https://github.com/HourunLi/LogKV/blob/4f39a5c16d5e81e4df080180648c3269fc59f2b2/exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k48_p1024_hybrid.yaml) 实际常驻字节为上限。V4 原生缓存用量更低。[预算表](docs/DEEPSEEK4.md#缓存和验证)分别列出两种字节压缩率。命令末尾加 `--print-config` 可查看计划。
 
+Hopper 自动探测[官方 FlashMLA 和 Triton](docs/DEEPSEEK4.md#hopper-推理加速)。查看启动日志的 `V4 inference` 可确认实际后端。缺少兼容算子时会告警，相关运算走 BF16 PyTorch。启动器不安装依赖。
+
 结果写到 CPT 目录的 `evaluation/ulysses-k48-p1024-hybrid/`。长评写入 `long<长度>/{main,niah}/`，主评测写入 `main/` 和 `niah/`。已有阶段目录受保护，复跑可用 `--output` 指定新的输出根目录。
 
 ## 训练与原始评测流程

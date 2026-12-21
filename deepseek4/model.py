@@ -3,7 +3,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .attention import Attention, Cache, Geometry, LAYOUT
+from .attention import Attention, Cache, Geometry, LAYOUT, RotaryTable
 
 
 class MLP(nn.Module):
@@ -53,6 +53,7 @@ class Model(nn.Module):
                 raise ValueError("Expected Qwen3-8B-Base geometry")
             g = Geometry()
         self.g, self.max_seq_length = g, config.block_size
+        self.eval_backends = {}
         self.layout = tuple(layout)
         factor = (config.rope_adjustments or {}).get("factor", 1)
         self.transformer = nn.ModuleDict(
@@ -65,8 +66,24 @@ class Model(nn.Module):
         self.lm_head = nn.Linear(g.width, config.padded_vocab_size, bias=False)
 
     def set_kv_cache(self, batch_size, max_seq_length, device, dtype):
+        from .flashmla import get_flashmla
+        from .index_score import index_score_backend
+
+        flashmla = get_flashmla(device, dtype, self.g) if batch_size == 1 else None
+        self.eval_backends = {
+            "prefill": "flash_mla_sparse_fwd" if flashmla else "torch",
+            "index_score": index_score_backend(device, dtype, self.g),
+            "decode_attention": "torch",
+        }
+        tables = {}
         for block in self.transformer.h:
-            block.attn.kv_cache = Cache(self.g, block.attn.ratio, max_seq_length, batch_size, device, dtype)
+            attn = block.attn
+            key = attn.theta, attn.factor
+            if key not in tables:
+                tables[key] = RotaryTable(self.g.rotary, device, *key)
+            attn.rotary = tables[key]
+            attn.flashmla = flashmla
+            attn.kv_cache = Cache(self.g, attn.ratio, max_seq_length, batch_size, device, dtype)
 
     def reset_kv_cache(self):
         for block in self.transformer.h:
@@ -77,7 +94,8 @@ class Model(nn.Module):
         aux = x.new_zeros((), dtype=torch.float32)
         for block in self.transformer.h:
             x, loss = block(x, start, cached)
-            aux = aux + loss
+            if loss is not None:
+                aux = aux + loss
         return self.transformer.ln_f(x), aux / max(1, self.layout.count(4))
 
     def forward(
@@ -95,6 +113,8 @@ class Model(nn.Module):
             ):
                 raise ValueError("Expected contiguous positions from the current KV cursor")
         h, _ = self.hidden(idx, start, input_pos is not None)
+        if lm_head_start == idx.size(1):
+            return h.new_empty((h.size(0), 0, self.lm_head.out_features))
         return self.lm_head(h[:, lm_head_start:])
 
     def training_loss(self, ids, targets, chunk_size):
