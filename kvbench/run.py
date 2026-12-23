@@ -24,7 +24,7 @@ CONFIGS = BASELINE_ROOT / "configs/niah"
 MAIN_LENGTHS = [1024, 2048, 4096, 8192, 16384, 32768]
 
 
-def stages(args):
+def stages(args, config):
     lists = yaml.safe_load((CONFIGS / "tasks.yaml").read_text())
     native_main, native_niah = lists["main"], lists["niah"]
     rows = []
@@ -34,14 +34,16 @@ def stages(args):
             rows.append(dict(folder=folder, benchmark=",".join(tasks), config_overrides=overrides,
                              lengths=lengths, limit=limit, turn_reserve=1024, **budget_plan(overrides["block_size"])))
 
-    if args.main:
+    # Explicit CLI selections take precedence over the YAML's combined plan.
+    if args.main or (config.get("eval_main", False) and not args.lengths and not args.suites):
         add("main", ["niah_turns_32k"] if TURNS_ONLY else native_main,
             {"block_size": 33792, "rope_adjustments": None}, MAIN_LENGTHS, args.limit)
         if not TURNS_ONLY:
             add("niah", native_niah, {"block_size": 33792, "rope_adjustments": None}, MAIN_LENGTHS, args.limit)
-    else:
+    if not args.main:
+        lengths = args.lengths or ",".join(config["eval_lengths"])
         suites = "turns" if TURNS_ONLY else args.suites or ",".join(reference.SUITES)
-        for p in reference.plan(args.lengths.lower(), suites, "per_length", base_overrides={"rope_adjustments": None}):
+        for p in reference.plan(lengths.lower(), suites, "per_length", base_overrides={"rope_adjustments": None}):
             for group in ("main", "niah"):
                 add(f"{p['output_dir']}/{group}", p[group], p["config_overrides"], p["ruler_lengths"],
                     args.limit or args.long_limit)
@@ -146,12 +148,11 @@ def main():
         parser.error(f"Expected {NAME} on Qwen3-8B-Base")
     if args.suites and (args.main or TURNS_ONLY):
         parser.error("--suites is only available for full long-context methods")
-    args.lengths = args.lengths or ",".join(config["eval_lengths"])
     if args.long_limit is None:
         args.long_limit = config["long_limit"]
     if any(value is not None and value < 1 for value in (args.long_limit, args.limit)):
         parser.error("sample limits must be positive")
-    rows = stages(args)
+    rows = stages(args, config)
     default_checkpoint = config["ckpt_dir"]
     args.weight_role = "explicit" if args.model else "base"
     model = str((args.model or Path(default_checkpoint)).resolve())

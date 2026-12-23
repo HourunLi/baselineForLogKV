@@ -22,8 +22,13 @@ def test_main_and_long():
     main = preview("--main")
     assert [len(row["benchmark"].split(",")) for row in main] == ([1] if TURNS_ONLY else [49, 20])
     assert all(row["limit"] is None and row["config_overrides"]["block_size"] == 33792 for row in main)
-    rows = preview()
+    rows = preview("--lengths", "32k,64k,128k,256k,512k,1m")
     assert len(rows) == (6 if TURNS_ONLY else 12)
+    combined = preview()
+    assert combined == main + rows
+    assert len({row["folder"] for row in combined}) == len(combined)
+    if not TURNS_ONLY:
+        assert preview("--suites", "ruler") == [row for row in rows if row["folder"].endswith("/niah")]
     for level, label in enumerate(("32k", "64k", "128k", "256k", "512k", "1m")):
         tasks = [r for r in rows if r["folder"].startswith(f"long{label}/")]
         assert len(tasks) == (1 if TURNS_ONLY else 2)

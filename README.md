@@ -7,20 +7,22 @@
 每个节点在本分支根目录执行一次，同一作业各节点命令一致。先确认已有 torch218、离线评测资产和 [YAML](./configs/kvzip_8b.yaml) 指向的 `lit_model.pth`、模型配置与 tokenizer。不会修改包或自动下载数据。目标环境为 Python 3.10、PyTorch 2.11.0+cu128、flash-attn 2.8.3、Triton 3.6.0、lm-eval 0.4.11、datasets 4.8.4。
 
 ```bash
-# 32K 到 1M
+# 一次启动，先跑主评测，再跑 32K 到 1M 的全部长评
 bash majob.sh configs/kvzip_8b.yaml
 
 # 只运行 64K 和 128K
 bash majob.sh configs/kvzip_8b.yaml --lengths 64k,128k
 
-# 主评测
+# 只跑主评测
 bash majob.sh configs/kvzip_8b.yaml --main
 
 # 128K 每任务一条，验证真实权重、算子、显存和数据
 bash majob.sh configs/kvzip_8b.yaml --lengths 128k --limit 1 --output outputs/probe/KVzip
 ```
 
-长评只运行每档 niah_turns，主评测只运行 niah_turns_32k。后者没有每任务 100 个样本的默认上限。
+默认共 7 个 Turns 阶段。主评测只运行 niah_turns_32k，默认不限样本。长评只运行每档 niah_turns，每任务最多 100 条。两次 32K 的结果分别保存在 `main/` 和 `long32k/main/`。
+
+YAML 的 `eval_main: true` 会把主评测排在 `eval_lengths` 的六档长评之前。任一阶段失败即停止，已完成的阶段保留各自的输出。只跑六档长评可将 `eval_main` 设为 `false`，或指定 `--lengths 32k,64k,128k,256k,512k,1m`。
 
 命令末尾加 `--print-config` 可查看实际计划，无需 GPU。可用 `--lengths 128k,512k,1m` 限定档位，`--model DIR --tokenizer DIR --output DIR` 固定已有权重、分词器与输出。默认输出在 `outputs/KVzip/base` 下，指定模型时在 `outputs/KVzip/explicit` 下。可通过 `BASELINE_HF_CACHE` 选择离线缓存根，`LONG_PPL_DATA` 与 `LONG_PPL_BOOKS` 选择两个数据源。缺少注册任务资产时停止。
 
