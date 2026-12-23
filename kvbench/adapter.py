@@ -14,7 +14,9 @@ def snapshot(model, processed_tokens):
     allocated = sum(c.allocated_bytes for c in caches)
     dense = lanes * processed_tokens
     dense_bytes = dense * 4 * model.config.head_size
+    first_read = min((c.first_compressed_read for c in caches if c.first_compressed_read is not None), default=None)
     return _with_ratios(dict(
+        first_compressed_read=first_read,
         processed_tokens=processed_tokens, layer_group_count=lanes, retained_slots=slots,
         dense_slots=dense,
         persistent_cache_bytes=allocated, dense_live_bytes=dense_bytes,
@@ -26,6 +28,7 @@ def install_backend(evaluator, row, provenance):
     class BaselineLM(evaluator.LogKVLM):
         baseline_provenance = dict(provenance, model_backend=NAME)
         turn_reserve = row["turn_reserve"]
+        full_prompt_prefill = False
 
         def _prefill_chunk(self):
             return 4096

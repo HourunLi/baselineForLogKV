@@ -30,7 +30,19 @@ def test_pow2_competition_matches_fifo(width):
     for seen, extra in ((0, 1), (cap, 539), (cap + 1, 1), (cap + 67, 7), (cap + 128, 4096)):
         scores = torch.randint(5, (1, 2, cap + extra), generator=g).bfloat16()
         expected = [_fifo(head, seen, width) for head in scores[0].tolist()]
-        assert _retained(scores, cap, 8, seen)[0].tolist() == expected
+        unchanged, suffix = _retained(scores, cap, 8, seen)
+        for i, head in enumerate(expected):
+            assert list(range(unchanged)) + suffix[0, i].tolist() == head
+
+
+def test_decode_rewrites_only_the_levels_that_advance():
+    scores = torch.arange(8 * 31 + 1).view(1, 1, -1)
+    for step in range(248, 248 + 256):
+        unchanged, suffix = _retained(scores, 248, 8, step)
+        expected = _fifo(scores[0, 0].tolist(), step, 31)
+        assert list(range(unchanged)) + suffix[0, 0].tolist() == expected
+        if step % 2:
+            assert suffix.numel() == 32
 
 
 def _rotate(x, angles):
@@ -46,7 +58,7 @@ def test_attention_positions_scores_and_reset():
     history = [torch.empty(1, 2, 0, 8) for _ in range(2)]
     old_scores = torch.empty(1, 2, 0)
     count = 0
-    for n in (1, 2, 21, 7, 1, 69, 1):
+    for n in (1, 2, 21, 7, 1, 69, 1, *([1] * 18)):
         q, k, v = [torch.randn((1, h, n, 8), generator=g) for h in (4, 2, 2)]
         past = history[0].size(-2)
         length = past + n
@@ -101,3 +113,19 @@ def test_cascade_cuda_gqa():
         p = logits.masked_fill_(mask, -torch.inf).softmax(-1)
         torch.testing.assert_close(mass, (p * decay[:, None]).sum(-2), rtol=1e-4, atol=1e-11)
         torch.testing.assert_close(out.float(), p @ v.float().repeat_interleave(4, 1), rtol=.02, atol=.01)
+
+    # Strided partial-cache views in prefill, then a full cache and repeated
+    # single-token updates. Zero logits make the value oracle the historical mean.
+    cos = torch.ones(1, 256, 128, device="cuda", dtype=torch.bfloat16)
+    cache = CascadeCache(80, cos, torch.zeros_like(cos), sinks=16)
+    for count in (31, 49, 1, 1, 1, 1):
+        q = cos[:, None, :count].expand(1, 8, count, 128) * 0
+        k = q[:, :2]
+        v = torch.randn_like(k)
+        if count == 1:
+            values = torch.cat((cache.values, v), dim=2)
+            expected = values.float().mean(2, keepdim=True).repeat_interleave(4, 1)
+        out = cache(q, k, v)
+        if count == 1:
+            torch.testing.assert_close(out.float(), expected, atol=.003, rtol=.01)
+        torch.testing.assert_close(cache.values[:, :, cache.length-1], v[:, :, -1])

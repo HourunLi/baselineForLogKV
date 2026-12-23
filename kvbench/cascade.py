@@ -4,14 +4,15 @@ import torch
 from ._vendor.niahlogkv.litgpt.model import apply_rope
 
 
-def _retained(scores: torch.Tensor, capacity: int, levels: int, seen: int) -> torch.Tensor:
-    """Chronological indices per KV head, excluding sinks. Scores include the new block."""
+def _retained(scores: torch.Tensor, capacity: int, levels: int, seen: int) -> tuple[int, torch.Tensor]:
+    """Return the unchanged KV prefix length and suffix indices, excluding sinks."""
     width = capacity // levels
     index = torch.arange(scores.size(-1), device=scores.device).expand_as(scores)
     # Upstream eager_fill includes the *first* overflow, even at non-pow2 capacities.
     first = int(seen <= capacity)
     old, incoming = index[..., first:capacity + first], index[..., capacity + first:]
     time = max(seen, capacity + 1)
+    unchanged = 0
     keep = []
 
     def compete(a, b):
@@ -29,6 +30,12 @@ def _retained(scores: torch.Tensor, capacity: int, levels: int, seen: int) -> to
             period = 1 << level
             if time % period:
                 newest = compete(queue[..., -1:], incoming[..., :1])
+                if not first and incoming.size(-1) == 1:
+                    # A non-advancing level can replace only its newest entry. All
+                    # older KV stay in place, though their EMA scores still change.
+                    unchanged = stop - 1
+                    keep.append(newest)
+                    break
                 queue = torch.cat((queue[..., :-1], newest), -1)
                 incoming = incoming[..., 1:]
                 time += period // 2
@@ -39,7 +46,7 @@ def _retained(scores: torch.Tensor, capacity: int, levels: int, seen: int) -> to
         queue = torch.cat((queue, incoming), -1)
         incoming, kept = queue[..., :-width], queue[..., -width:]
         keep.append(kept)
-    return torch.cat(keep[::-1], -1)
+    return unchanged, torch.cat(keep[::-1], -1)
 
 
 def _torch_attention(q, k, v, decay):
@@ -48,6 +55,11 @@ def _torch_attention(q, k, v, decay):
     groups, length = k.shape[1:3]
     past = length - rows
     q = q.reshape(groups, heads // groups, rows, dim)
+    if rows == 1:
+        logits = torch.bmm(q.squeeze(2), k[0].transpose(1, 2))
+        p = logits.mul_(dim ** -0.5).softmax(-1, dtype=torch.float32)
+        output = torch.bmm(p.to(v.dtype), v[0])
+        return output.view(1, heads, 1, dim), p.mul_(decay).view(1, heads, length)
     output = q.new_empty(q.shape)
     mass = q.new_zeros(groups, heads // groups, length, dtype=torch.float32)
     for start in range(0, rows, 64):
@@ -81,6 +93,7 @@ class CascadeCache:
 
     def reset(self):
         self.length = self.processed_tokens = 0
+        self.first_compressed_read = None
 
     @property
     def allocated_bytes(self):
@@ -96,15 +109,25 @@ class CascadeCache:
             self.keys = k.new_empty(1, groups, self.capacity, dim)
             self.values = torch.empty_like(self.keys)
             self.scores = k.new_empty(1, groups, room)
+        if self.first_compressed_read is None and self.processed_tokens > self.length:
+            self.first_compressed_read = self.processed_tokens
         total = self.length + count
-        if self.length:
+        if total <= self.capacity:
+            # Append directly. A strided view over the used positions is sufficient
+            # for grouped attention, including flash-attn's last-dimension contract.
+            self.keys[..., self.length:total, :].copy_(k)
+            self.values[..., self.length:total, :].copy_(v)
+            k, v = self.keys[..., :total, :], self.values[..., :total, :]
+        elif self.length:
             k = torch.cat((self.keys[..., :self.length, :], k), -2)
             v = torch.cat((self.values[..., :self.length, :], v), -2)
 
         # Positions belong to the compacted timeline, including protected sinks.
         q = apply_rope(q, self.cos[:, self.length:total], self.sin[:, self.length:total])
         rotated = apply_rope(k, self.cos[:, :total], self.sin[:, :total])
-        decay = (1 - self.beta) * self.beta ** torch.arange(count - 1, -1, -1, device=k.device, dtype=torch.float32)
+        decay = 1 - self.beta
+        if count > 1:
+            decay = decay * self.beta ** torch.arange(count - 1, -1, -1, device=k.device, dtype=torch.float32)
         if q.is_cuda and count > 1:
             from .cascade_flash import flash_attention
             output, mass = flash_attention(q, rotated, v, decay)
@@ -116,17 +139,17 @@ class CascadeCache:
             scores[..., :old].add_(self.scores[..., :old] * self.beta ** count)
 
         if total > self.capacity:
-            keep = _retained(scores, room, self.levels, self.processed_tokens - self.sinks)
-            self.scores.copy_(scores.gather(-1, keep))
+            unchanged, keep = _retained(scores, room, self.levels, self.processed_tokens - self.sinks)
+            if unchanged:
+                self.scores[..., :unchanged].copy_(scores[..., :unchanged])
+            self.scores[..., unchanged:].copy_(scores.gather(-1, keep))
             selected = (keep + self.sinks).unsqueeze(-1).expand(-1, -1, -1, dim)
             for dest, src in ((self.keys, k), (self.values, v)):
                 if self.length < self.sinks:
                     dest[..., :self.sinks, :].copy_(src[..., :self.sinks, :])
-                torch.gather(src, -2, selected, out=dest[..., self.sinks:, :])
+                torch.gather(src, -2, selected, out=dest[..., self.sinks + unchanged:, :])
         else:
             self.scores[..., :scores.size(-1)].copy_(scores)
-            self.keys[..., self.length:total, :].copy_(k[..., self.length:, :])
-            self.values[..., self.length:total, :].copy_(v[..., self.length:, :])
         self.length = min(total, self.capacity)
         self.processed_tokens += count
         return output

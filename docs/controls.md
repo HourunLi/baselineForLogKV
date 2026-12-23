@@ -21,18 +21,18 @@ unset LIMIT
 
 ## Full Attention 和 LogKV P3
 
-分别在 LogKV 的 Ulysses 分支根目录运行，核对版本 `37df00c50e0e1e0a1cf651f889c20cdbd7e11210`。Full CPT 的 YAML 默认继承旧 Gamma 路径，保留下面的显式权重覆盖。
+分别在 LogKV 的 Ulysses 分支根目录运行，核对版本 `2f81f4bc685152168db5e45f1bcfef21058ff05d`。Full CPT 的 YAML 默认继承旧 Gamma 路径，保留下面的显式权重覆盖。
 
 ```bash
 EVAL_CHECKPOINT_DIR="$BASE" bash eval.sh exp/qwen8b-32k/eval_full_dense.yaml
 EVAL_CHECKPOINT_DIR="$K12"  bash eval.sh exp/qwen8b-32k/eval_full_cpt_dense.yaml
-EVAL_CHECKPOINT_DIR="$BASE" bash eval.sh exp/qwen8b-32k/eval_ulysses_p3_full.yaml
+bash eval.sh exp/qwen8b-32k/eval_ablation_a6_without_cpt.yaml
 EVAL_CHECKPOINT_DIR="$K12"  bash eval.sh exp/qwen8b-32k/eval_ulysses_p3_full.yaml
 ```
 
 ## ChunkKV
 
-在 baselineForLogKV 的 `chunkKV` 分支根目录运行，核对版本 `5392d47e965e0650aefc2157cd6eea250d8bf0b8`。两条命令分别需要把 `P3_JSON` 设为对应权重的真实 128K P3 结果 JSON 完整路径。P3 默认写入相应权重目录的 `evaluate/ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3_full/long128k/eval_results_*.json`。核实 `checkpoint_dir`、`log_kv_alpha_swap_policy=p3`、`log_kv_cluster_k_max=24` 与 `log_kv_alpha_exact_tokens=2048`。不传 JSON 会沿用旧 K48 预算。
+在 baselineForLogKV 的 `chunkKV` 分支根目录运行，核对版本 `5392d47e965e0650aefc2157cd6eea250d8bf0b8`。两条命令分别需要把 `P3_JSON` 设为对应权重的真实 128K P3 结果 JSON 完整路径。Base 对照 A6 固定原始 Base 权重和分词器，忽略路径覆盖。其结果为 `$ROOT_DATA/ckpt-logKV/qwen8b-base/evaluate/ulysses_base_a6_without_cpt/long128k/eval_results_*.json`。K12 的 P3 默认写入相应权重目录的 `evaluate/ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3_full/long128k/eval_results_*.json`。核实 `checkpoint_dir`、`log_kv_alpha_swap_policy=p3`、`log_kv_cluster_k_max=24` 与 `log_kv_alpha_exact_tokens=2048`。不传 JSON 会沿用旧 K48 预算。
 
 ```bash
 bash majob.sh configs/chunkkv/jobs/chunkkv_8b.yaml --no-main --lengths 128k --model "$BASE" --tokenizer "$BASE" --logkv-budget-result "${P3_JSON:?set Base P3 result file}" --output outputs/control128k/base
