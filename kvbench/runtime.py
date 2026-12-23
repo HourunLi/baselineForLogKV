@@ -1,5 +1,6 @@
 """Offline environment and provenance for the reference evaluator."""
 import hashlib
+import json
 import importlib.metadata
 import os
 import platform
@@ -33,6 +34,28 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def checkpoint_sha256(path: Path) -> str:
+    """Share one identity across this launch's isolated torchrun stages on rank zero."""
+    scratch = os.environ.get("BASELINE_PPL_SCRATCH")
+    if not scratch:
+        return file_sha256(path)
+    marker = Path(scratch) / "checkpoint.json"
+    stat = path.stat()
+    identity = [str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    if marker.exists():
+        saved = json.loads(marker.read_text())
+        if saved["file"] != identity:
+            raise RuntimeError("Checkpoint changed between evaluation stages. Pin a single export with --model.")
+        return saved["digest"]
+    digest = file_sha256(path)
+    after = path.stat()
+    if (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != (
+            after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        raise RuntimeError("Checkpoint changed during hashing")
+    marker.write_text(json.dumps(dict(file=identity, digest=digest)))
+    return digest
 
 
 def _versions() -> dict:

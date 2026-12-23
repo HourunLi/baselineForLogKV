@@ -106,7 +106,61 @@ def test_qwen3_gqa_prefill_continuation_and_reset(tmp_path, monkeypatch):
         assert point["persistent_cache_bytes"] == budget
     if TURNS_ONLY:
         assert point["replay_tokens"] > 260
+    assert point["first_compressed_read"] == (249 if NAME == "CascadingKV" else 260)
     lm.report_budget([point])
     assert lm.cache_budget["persistent_cache_bytes"] == point["persistent_cache_bytes"]
     lm._reset_eval_cache()
     assert all(b.attn.method_cache.processed_tokens == 0 for b in lm.model.transformer.h)
+
+    # Compare the original full score path to the optimized single-label call, including a shared option.
+    ctx, answer = tokens[:260].tolist(), int(tokens[260])
+    lm._set_eval_cache()
+    ref = lm.score_forward(tokens[:261], 260)[0, 0].float().log_softmax(-1)
+    old_logits = ref[[answer, (answer + 1) % 64]]
+    lm._reset_eval_cache()
+    actual = lm._score_tokens(ctx, [answer], choices=[answer, (answer + 1) % 64])
+    torch.testing.assert_close(torch.tensor([v for v, _ in actual]), old_logits, rtol=0, atol=0)
+    rec = lm.compression_metrics[-1]
+    assert rec["processed_tokens"] == (261 if NAME == "CascadingKV" else 260)
+    assert lm.ppl_metrics[-1]["forwarded_tokens"] == 0
+    assert lm.ppl_metrics[-2]["forwarded_tokens"] == rec["processed_tokens"]
+    coverage = ev._compression_coverage([dict(rec, task="choice")])["choice"]
+    assert coverage["compressed_history"] == int(NAME == "CascadingKV")
+    assert coverage["full_prefill_only"] == int(NAME != "CascadingKV")
+    # A read on the unscored final input alone is not evidence of compression quality.
+    last = dict(rec, task="choice", first_compressed_read=260)
+    assert ev._compression_coverage([last])["choice"]["compressed_history"] == 0
+
+
+def test_job_local_checkpoint_identity(tmp_path, monkeypatch):
+    import pytest
+    from kvbench import runtime
+
+    binary = tmp_path / "lit_model.pth"
+    binary.write_bytes(b"first export")
+    monkeypatch.setenv("BASELINE_PPL_SCRATCH", str(tmp_path))
+    digest = runtime.checkpoint_sha256(binary)
+    assert digest == runtime.file_sha256(binary)
+    monkeypatch.setattr(runtime, "file_sha256", lambda p: pytest.fail("read the weights twice"))
+    assert runtime.checkpoint_sha256(binary) == digest
+    binary.write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="changed"):
+        runtime.checkpoint_sha256(binary)
+
+
+def test_default_base_never_falls_back_to_cpt_or_another_tokenizer(tmp_path):
+    import pytest
+    from kvbench.run import select_checkpoint
+    from kvbench._vendor.niahlogkv import eval as ev
+    step = tmp_path / "step_5"
+    step.mkdir()
+    (step / "lit_model.pth").touch()
+    (step / "tokenizer.json").touch()
+    with pytest.raises(FileNotFoundError, match="pinned weights"):
+        select_checkpoint(ev, tmp_path, tmp_path, explicit=False)
+    with pytest.raises(FileNotFoundError, match="tokenizer.json"):
+        select_checkpoint(ev, tmp_path, tmp_path, explicit=True)
+    (tmp_path / "tokenizer.json").touch()
+    assert select_checkpoint(ev, tmp_path, tmp_path, explicit=True) == step
+    (tmp_path / "lit_model.pth").touch()
+    assert select_checkpoint(ev, tmp_path, tmp_path, explicit=False) == tmp_path

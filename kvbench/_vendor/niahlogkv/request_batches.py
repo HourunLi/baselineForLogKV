@@ -24,13 +24,17 @@ def encode_prompt(tokenizer, prompt, separator):
 def _jobs(lm, kind, requests):
     limit = lm.max_length
     share_choices = hasattr(lm, "baseline_provenance")
+    # Multiple options can share the untruncated prompt, even for multi-token answers.
+    previous = None
     i = 0
     while i < len(requests):
         req = requests[i]
         task = getattr(req, "task_name", None) or "unknown"
         text = req.args[0]
         if kind == "loglikelihood":
-            ctx = lm.tokenizer.encode(text).numpy()
+            if i == 0 or text != previous:
+                ctx = lm.tokenizer.encode(text).numpy()
+                previous = text
             # As before, continuation tokenization must not introduce a second BOS.
             cont = lm.tokenizer.encode(req.args[1], bos=False).numpy()
             count = 1

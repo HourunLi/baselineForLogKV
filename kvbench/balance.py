@@ -35,12 +35,38 @@ def _walk(k, v, draws):
     gram = torch.bmm(keys, keys.transpose(1, 2)).div_(math.sqrt(dim)).exp_()
     gram.mul_(torch.bmm(values, values.transpose(1, 2)).add_(1e-8).add_(0.025))
     draws = draws.reshape(-1, BLOCK)
-    signs = torch.zeros_like(draws, dtype=torch.int16)
+    # Keep +/-1 in the Gram dtype until the end. This avoids a full sign
+    # conversion on each step and keeps torch.sum's original reduction order.
+    signs = gram.new_zeros(draws.shape)
     signs[:, 0] = 1
+    positive = gram.new_ones(())
+    negative = -positive
     for i in range(1, min(n, BLOCK)):
-        probability = 0.5 - 4 * (gram[:, i] * signs).sum(-1)
-        signs[:, i] = torch.where(draws[:, i] < probability, 1, -1)
-    return signs.view(batch, heads, -1)[..., :n]
+        probability = torch.rsub((gram[:, i] * signs).sum(-1), 0.5, alpha=4)
+        torch.where(draws[:, i] < probability, positive, negative, out=signs[:, i])
+    return signs.view(batch, heads, -1)[..., :n].to(torch.int16)
+
+
+def _select(signs):
+    """Stable top half without sorting the three possible weights (2, 1, -2)."""
+    n = signs.size(-1)
+    pos = torch.arange(n, device=signs.device, dtype=torch.int32)
+    positives = (signs == 1).cumsum(-1, dtype=torch.int32)
+
+    def boundary(count):
+        return (count == n // 2).int().argmax(-1, keepdim=True)
+
+    cut = torch.maximum(boundary(positives), boundary(pos + 1 - positives))
+    # Exactly floor(n/2) entries match the cut sign up to and including
+    # cut. Drop them, then take the first floor(n/2) remaining positions:
+    # the surviving prefix has weight 2 and the suffix has weight 1.
+    discard = (pos <= cut) & (signs == signs.gather(-1, cut))
+    rank = discard.cumsum(-1, dtype=torch.int32)
+    dest = torch.where(discard, n - rank, pos - rank)
+    order = torch.empty_like(dest, dtype=torch.long)
+    order.scatter_(-1, dest.long(), pos.long().expand_as(order))
+    order = order[..., :n // 2]
+    return order, (order <= cut).to(torch.int16).add_(1)
 
 
 def _halve(k, v, rng, indices=None, weights=None):
@@ -64,15 +90,7 @@ def _halve(k, v, rng, indices=None, weights=None):
     # Balance across the whole head, including its partial final block.
     signs = torch.cat(parts, dim=-1)
 
-    def boundary(sign):
-        total = (signs == sign).cumsum(-1, dtype=torch.int32)
-        return (total == n // 2).int().argmax(-1, keepdim=True)
-
-    cut = torch.maximum(boundary(-1), boundary(1))
-    prefix = torch.arange(n, device=k.device) <= cut
-    mass = torch.where(prefix, -2 * signs * signs.gather(-1, cut), 1)
-    order = mass.argsort(dim=-1, descending=True, stable=True)[..., :n // 2]
-    selected = mass.gather(-1, order)
+    order, selected = _select(signs)
     if indices is None:
         return order, selected
     return indices.gather(-1, order), selected * weights.gather(-1, order)
@@ -100,21 +118,21 @@ def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, prefill_kept: i
     """Attend to compressed prompt and uncompressed continuation, including q's KV."""
     batch, heads, queries, dim = q.shape
     groups, length = k.shape[1:3]
-    bias = q.new_zeros(length)
-    if prefill_kept > 2 * EDGE:
-        bias[EDGE:prefill_kept - EDGE] = math.log(4)
     # Fold GQA query heads into rows instead of replicating the long KV cache.
+    bias = q.new_full((), math.log(4)) if prefill_kept > 2 * EDGE else None
     output = torch.empty_like(q)
     step = max(1, _MAX_SCORES // (batch * heads * length))
     for start in range(0, queries, step):
         rows = q[:, :, start:start + step]
         chunk = rows.size(2)
         scores = rows.reshape(batch, groups, -1, dim) @ k.transpose(-1, -2)
-        scores.div_(math.sqrt(dim)).add_(bias)
+        scores.div_(math.sqrt(dim))
+        if bias is not None:
+            scores[..., EDGE:prefill_kept - EDGE].add_(bias)
         if queries > 1:
-            future = torch.ones(chunk, length, device=q.device, dtype=torch.bool)
-            future.triu_(length - queries + start + 1)
-            scores.view(batch, heads, chunk, length).masked_fill_(future, -torch.inf)
+            # Only current-chunk keys need a causal mask. All history is visible.
+            future = torch.ones(chunk, queries, device=q.device, dtype=torch.bool).triu_(start + 1)
+            scores.view(batch, heads, chunk, length)[..., -queries:].masked_fill_(future, -torch.inf)
         result = scores.softmax(-1) @ v
         output[:, :, start:start + step] = result.view_as(rows)
     return output

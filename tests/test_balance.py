@@ -60,3 +60,34 @@ def test_attention_bias_and_causal_continuation(monkeypatch, kept, rows):
     expected = scores.masked_fill(future, -torch.inf).softmax(-1) @ v.repeat_interleave(4, 1)
     monkeypatch.setattr(balance, "_MAX_SCORES", length * 8 * 2)
     torch.testing.assert_close(balance.attention(q, k, v, kept), expected)
+
+
+def test_stable_partition_all_sign_patterns():
+    for n in range(2, 11):
+        signs = (torch.arange(2**n)[:, None] >> torch.arange(n)) & 1
+        signs = (2 * signs - 1).to(torch.int16)
+        cuts = [(signs.eq(v).cumsum(-1) == n // 2).int().argmax(-1, keepdim=True) for v in (-1, 1)]
+        cut = torch.maximum(*cuts)
+        weights = torch.where(torch.arange(n) <= cut, -2 * signs * signs.gather(-1, cut), 1)
+        ids = weights.argsort(dim=-1, descending=True, stable=True)[..., :n // 2]
+        order, selected = balance._select(signs)
+        assert torch.equal(order, ids)
+        assert torch.equal(selected, weights.gather(-1, ids))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA not available"))])
+def test_walk_matches_original_operator_order(device, dtype):
+    generator = torch.Generator(device=device).manual_seed(78)
+    k, v = torch.randn(2, 1, 2, 256, 128, dtype=dtype, generator=generator, device=device)
+    draws = torch.rand(1, 2, 1, 256, generator=generator, device=device)
+    centered = k - k.mean(-2, keepdim=True)
+    gram = (centered @ centered.transpose(-1, -2) / math.sqrt(128)).exp()
+    gram *= v @ v.transpose(-1, -2) + 1e-8 + 0.025
+    signs = torch.zeros_like(k[..., 0], dtype=torch.int16)
+    signs[..., 0] = 1
+    for i in range(1, 256):
+        probability = 0.5 - 4 * (gram[..., i, :] * signs).sum(-1)
+        signs[..., i] = 2 * (draws[..., 0, i] < probability) - 1
+    assert torch.equal(signs, balance._walk(k, v, draws))
