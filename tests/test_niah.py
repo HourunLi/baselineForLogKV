@@ -72,7 +72,8 @@ def test_books_source_matches_ulysses_even_when_legacy_folder_exists(tmp_path, m
     assert os.environ["LONG_PPL_DATA"] == str(tmp_path / "long_ppl_data/emozilla--pg19-test")
 
 
-def test_matched_cache_on_reference_requests(tmp_path, monkeypatch):
+@pytest.fixture
+def tiny_h2o(tmp_path, monkeypatch):
     pytest.importorskip("lm_eval")
     from tokenizers import Tokenizer, models, pre_tokenizers
     from h2okv._vendor.niahlogkv import eval as ref
@@ -85,7 +86,8 @@ def test_matched_cache_on_reference_requests(tmp_path, monkeypatch):
                     n_layer=3, n_head=4, n_query_groups=2, n_embd=32, head_size=8, intermediate_size=64,
                     norm_qk=True, mlp_class_name="LLaMAMLP", norm_class_name="RMSNorm",
                     parallel_residual=False, bias=False)
-    torch.save(GPT(config).state_dict(), tmp_path / "lit_model.pth")
+    original = GPT(config)
+    torch.save(original.state_dict(), tmp_path / "lit_model.pth")
     (tmp_path / "model_config.yaml").write_text(yaml.safe_dump(asdict(config)))
     tokenizer = Tokenizer(models.WordLevel(dict(zip(vocab, range(64))), unk_token="<unk>"))
     tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
@@ -100,7 +102,16 @@ def test_matched_cache_on_reference_requests(tmp_path, monkeypatch):
     install_backend(ref, "h2o", {}, dict(score_chunk_size=8, prefill_chunk_size=16, gqa_score_agg="mean"),
                     capacity_per_layer=55, target_cache_bytes=target)
     lm = ref.LogKVLM(str(tmp_path), **kwargs)
+    assert torch.equal(lm.model.cos, original.cos.bfloat16())
+    assert torch.equal(lm.model.sin, original.sin.bfloat16())
+    for key, weight in original.state_dict().items():
+        assert torch.equal(lm.model.state_dict()[key], weight.bfloat16())
     lm._set_eval_cache()
+    return lm, config, target, vocab
+
+
+def test_matched_cache_on_reference_requests(tiny_h2o):
+    lm, config, target, vocab = tiny_h2o
     budget = lm.cache_budget
     bytes_per_entry = config.n_layer * config.n_query_groups * (2 * config.head_size * 2 + 4)
     assert 0 <= target - budget["persistent_cache_bytes"] < bytes_per_entry
@@ -122,3 +133,32 @@ def test_matched_cache_on_reference_requests(tmp_path, monkeypatch):
     assert len(lm.loglikelihood_rolling([SimpleNamespace(args=(prompt,))])) == 1
     assert len(lm._generate_turns(prompt+"|w3|w5", "|", 2, "test").split("|")) == 2
     assert storage() == buffers
+
+
+@pytest.mark.parametrize("length", [0, 63, 64, 1025])
+def test_shared_choices_match_independent_forwards(tiny_h2o, length, monkeypatch):
+    from h2okv._vendor.niahlogkv.eval import summarize_inference_metrics
+
+    lm, config, _, _ = tiny_h2o
+    context = "w3 " * length
+    options = [" w4", " w5", " w4", " w6", " w4 w5"]
+    requests = [SimpleNamespace(args=(context, answer)) for answer in options]
+    expected = [lm.loglikelihood([req])[0] for req in requests]
+    snapshots = lm.compression_metrics.copy()
+    lm.compression_metrics.clear()
+    lm.ppl_metrics.clear()
+    calls = []
+    forward = lm._forward
+
+    def count(tokens, start, lm_head_start):
+        calls.append(tokens.numel())
+        return forward(tokens, start, lm_head_start)
+
+    monkeypatch.setattr(lm, "_forward", count)
+    assert lm.loglikelihood(requests) == expected
+    assert lm.compression_metrics == snapshots
+    assert calls == [min(max(length, 1) + n, config.block_size) for n in (1, 2)]
+    summary = summarize_inference_metrics([], lm.ppl_metrics)["scoring"]
+    assert summary["requests"] == 5 and summary["shared_choice_reuses"] == 3
+    assert summary["input_tokens"] == sum(calls)
+    assert summary["forward_time_s"] == lm.ppl_metrics[0]["forward_time_s"] + lm.ppl_metrics[4]["forward_time_s"]

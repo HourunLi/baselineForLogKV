@@ -11,7 +11,10 @@
     "Report the same dense KV denominator for reference and full attention backends",
     "Resolve legacy LitGPT prompt style paths within the bundled package",
     "Dispatch to project-owned streaming H2O after QK norm and RoPE, before dense KV expansion",
-    "Record evaluated backend and provenance in the reference result and identify streaming H2O at startup"
+    "Record evaluated backend and provenance in the reference result and identify streaming H2O at startup",
+    "Adapt rank-zero harness and memory reporting from baselineForLogKV deepseek4@46309891a810c9131b7996946094bb44fd9181e2 (Apache-2.0, see LICENSE.md). Dispatch bounded token batches by estimated work and restore request order.",
+    "Stream PPL selections from legacy JSON or raw documents to a job-local compact cache.",
+    "Initialize H2O weights on meta, rebuild the original CPU RoPE, skip unused prefix logits and share causal next-token scores for identical single-token choice contexts."
   ],
   "long_evaluation_reference": {
     "branch": "Ulysses",

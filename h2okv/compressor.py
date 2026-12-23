@@ -26,11 +26,33 @@ scores and evicts back to the budget, so no forward ever holds more than the bud
 from __future__ import annotations
 
 import math
+import warnings
+from functools import cache
 
 import torch
 import torch.nn.functional as F
 
 from .options import GQA_SCORE_AGGS, H2OSettings
+
+
+@cache
+def _fused_scores(device):
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (8, 0):
+        return None
+    try:
+        from .fused_scores import normalize_and_sum, probe
+        probe(device)
+    except (MemoryError, torch.cuda.OutOfMemoryError):
+        raise
+    except Exception as exc:
+        warnings.warn(f"H2O Triton probe failed on {device} ({exc}). Using grouped PyTorch.", RuntimeWarning)
+        return None
+    return normalize_and_sum
+
+
+def score_backend(device: torch.device) -> str:
+    """Scoring backend for the BF16, head_dim=128 inference protocol."""
+    return "triton_sm80" if _fused_scores(device) else "torch_grouped"
 
 
 def reduce_group_scores(scores: torch.Tensor, groups: int, agg: str) -> torch.Tensor:
@@ -55,15 +77,16 @@ def accumulated_attention(query_states: torch.Tensor, key_states: torch.Tensor, 
     B, H, L, D = query_states.shape
     H_kv = key_states.size(1)
     groups = H // H_kv
-    keys_t = key_states.transpose(-1, -2).unsqueeze(2)  # (B, H_kv, 1, D, L)
+    keys_t = key_states.flatten(0, 1).transpose(1, 2)
     total = torch.zeros(B, H_kv, groups, L, dtype=torch.float32, device=query_states.device)
     positions = torch.arange(L, device=query_states.device)
     for start in range(0, L, chunk_size):
         end = min(start + chunk_size, L)
-        queries = query_states[:, :, start:end].reshape(B, H_kv, groups, end - start, D)
-        scores = torch.matmul(queries, keys_t[..., :end]) / math.sqrt(D)
+        queries = query_states[:, :, start:end].reshape(B * H_kv, groups * (end - start), D)
+        scores = torch.bmm(queries, keys_t[..., :end]).view(B, H_kv, groups, end - start, end)
+        scores.div_(math.sqrt(D))
         future = positions[:end].view(1, end) > positions[start:end].view(end - start, 1)
-        scores = scores.masked_fill(future, torch.finfo(scores.dtype).min)
+        scores.masked_fill_(future, torch.finfo(scores.dtype).min)
         total[..., :end] += F.softmax(scores, dim=-1, dtype=torch.float32).sum(dim=-2)
     return reduce_group_scores(total, groups, agg)
 
@@ -78,24 +101,37 @@ def attention_with_scores(query_states: torch.Tensor, key_states: torch.Tensor, 
     B, H, T, D = query_states.shape
     H_kv, L = key_states.size(1), key_states.size(2)
     groups = H // H_kv
-    queries = query_states.reshape(B, H_kv, groups, T, D)
-    keys_t = key_states.transpose(-1, -2).unsqueeze(2)
+    # Fold grouped heads into the query dimension. Never broadcast/copy the cache per query head.
+    keys_t = key_states.flatten(0, 1).transpose(1, 2)
+    values = value_states.flatten(0, 1)
+    fused = (_fused_scores(query_states.device)
+             if D == 128 and query_states.dtype == torch.bfloat16 and not query_states.requires_grad
+             and not key_states.requires_grad else None)
     step = T if chunk_size is None else chunk_size
     outputs, total = [], None
     for start in range(0, T, step):
         end = min(start + step, T)
-        scores = torch.matmul(queries[:, :, :, start:end], keys_t) / math.sqrt(D)
-        if T > 1:
-            # Query start + i sits at cache position L - T + start + i.
-            future = torch.ones(end - start, L, dtype=torch.bool, device=scores.device).tril(
-                diagonal=L - T + start).logical_not()
-            scores = scores.masked_fill(future, torch.finfo(scores.dtype).min)
-        probs = F.softmax(scores, dim=-1, dtype=torch.float32)
-        outputs.append(torch.matmul(probs.to(value_states.dtype), value_states.unsqueeze(2)))
-        summed = probs.sum(dim=-2)
+        rows = end - start
+        queries = query_states[:, :, start:end].reshape(B * H_kv, groups * rows, D)
+        scores = torch.bmm(queries, keys_t).view(B * H, rows, L)
+        offset = L - T + start
+        if fused is not None:
+            summed = fused(scores, offset)  # overwrites BF16 logits with BF16 probabilities
+        else:
+            scores.div_(math.sqrt(D))
+            if T > 1:
+                future = torch.ones(rows, L, dtype=torch.bool, device=scores.device).triu_(offset + 1)
+                scores.masked_fill_(future, torch.finfo(scores.dtype).min)
+            probs = F.softmax(scores, dim=-1, dtype=torch.float32)
+            summed = probs.sum(dim=-2)
+            scores = probs.to(value_states.dtype)
+            del probs
+        output = torch.bmm(scores.view(B * H_kv, groups * rows, L), values)
+        outputs.append(output.view(B, H, rows, D))
+        del scores
         total = summed if total is None else total + summed
-    output = torch.cat(outputs, dim=3).reshape(B, H, T, D)
-    return output, reduce_group_scores(total, groups, agg)
+    output = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=2)
+    return output, reduce_group_scores(total.view(B, H_kv, groups, L), groups, agg)
 
 
 def keep_heavy_hitters(scores: torch.Tensor, capacity: int, window_size: int, *tensors: torch.Tensor):

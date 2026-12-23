@@ -10,6 +10,12 @@ bash majob.sh configs/niah/qwen8b.yaml
 
 每档先跑 BABILong、LongBench v2、多轮 NIAH、总 PPL、Books PPL 全部曲线点和支持的 InfiniteBench，再跑 RULER。每个任务最多 100 条，缺数据报错。InfiniteBench 到 256K，RULER SQuAD 到 128K。总 PPL 默认读 `$HF_HOME/long_ppl_data/emozilla--pg19-test`，六档 Books 共用 `$HF_HOME/long_ppl_books_1m/emozilla--pg19`。
 
+只跑原生主评测和对应的 NIAH 阶段时使用
+
+```bash
+bash majob.sh configs/niah/qwen8b.yaml --main --lengths none
+```
+
 | 长度 | 含生成预留的窗口 | Ulysses 上限（B） | H2O 每层每组保留数 | H2O 常驻字节（B） | 字节压缩比 |
 |---|---:|---:|---:|---:|---:|
 | 32K | 33,792 | 3,244,618,368 | 19,801 | 3,244,576,896 | 1.54× |
@@ -22,6 +28,13 @@ bash majob.sh configs/niah/qwen8b.yaml
 压缩比取同窗口 BF16 Full KV 字节除以常驻缓存字节。H2O 每层每组先预留 2,048 个 BF16 K/V 位置，再按每条 512 B K/V 和 4 B 累计分数向下取整。最近窗口占一半，奇数时多出的一条给 heavy hitters。共享 RoPE 和临时工作区不计入，CUDA 峰值单独记录。
 
 结果在 `outputs/niahlogkv/8b/baseline/h2o/ulysses-k48-p1024-hybrid/long<长度>/{main,niah}/`。核对 JSON 的 `cache_budget` 中 `reference_logkv_bytes`、`persistent_cache_bytes`、`unused_reference_bytes` 和 `kv_byte_compression_factor`。加 `--print-config` 可预览 12 个阶段。显式传 `--logkv-budget-k 12`、`24` 或 `48` 仍选择旧版 v2 预算，单窗口可用 `--logkv-budget-result` 指定 LogKV 结果 JSON。
+
+### 8B 多卡运行与核对
+
+- rank 0 构建一次 lm-eval 任务并分词，按有效长度分批分发。采样请求保留原 rank 和顺序。响应、逐请求 KV 和耗时按原索引还原。日志 `[host-memory]` 每个 rank 默认每 300 秒显示任务、进度、RSS 和可用的 cgroup 内存事件。同步超时仍为 7200 秒。
+- PPL 逐篇读取已有 JSON 选文或原始数据。各阶段复用本次启动的临时 uint32 文件，正常退出自动清理，共享选文只读。六档各选满 100 篇时建议给 rank 0 所在节点的临时目录留出约 1.1 GiB 用于选文。空间不足会告警并逐篇直读。
+- A800 上启动时自动校验 Triton 融合评分。查看 `H2O scoring by rank` 或结果 JSON 的 `inference_metrics.h2o_scoring_by_rank`。`triton_sm80` 使用融合缩放、掩码、Softmax 和列求和，`torch_grouped` 使用分组 PyTorch。缺少 Triton 或自测失败会告警，显存不足直接报错。两条路径都对所有查询按 256 行分片累计 FP32 分数，不改变 2048 个 token 一块的淘汰时机、最近窗口或 Top-K 规则。浮点归约顺序不同可能影响极接近的候选分数。
+- 同一任务中连续、上下文相同且选项各为单 token 的请求可共用一次因果前向。每项独立取分并保留逻辑 KV 统计，首项记录本次前向时间和 token 数，复用项的 `forwarded_tokens` 和耗时为零。汇总的 `scoring.input_tokens` 只统计实际前向，`shared_choice_reuses` 为省去的重复前向次数。
 
 ## Qwen3-1.7B-Base 旧版评测
 

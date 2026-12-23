@@ -26,6 +26,7 @@ import builtins
 import sys
 import warnings
 import logging
+import threading
 import time
 import inspect
 import contextlib
@@ -41,6 +42,7 @@ from typing import Any
 import tqdm
 
 from h2okv._vendor.niahlogkv.utils import *
+from h2okv._vendor.niahlogkv.request_batches import encode_prompt, request_batches
 
 
 # ==========================================
@@ -116,28 +118,45 @@ def _eval_print(*args, **kwargs) -> None:
         print(*args, **kwargs)
 
 
-def _eval_progress(items, desc: str):
-    """Rank 0's shard as one short line at the start, at every 10% and at the end (with the time left), and at
-    most every 5 minutes in between when items are slow; never synchronizes model calls."""
-    if _eval_verbose():
-        yield from tqdm.tqdm(items, desc=f"{desc} {_rank_label()}", position=_global_rank())
-        return
-    if not _is_main():
-        yield from items
-        return
-    total = len(items)
-    label = f"{desc} [{_rank_label()} 分片]"
-    started = last_report = time.perf_counter()
-    print(f"⏳ {label}: 0/{total}", flush=True)
-    step = max(1, -(-total // 10))
-    for completed, item in enumerate(items, 1):
-        yield item
-        now = time.perf_counter()
-        if completed == total or completed % step == 0 or now - last_report >= 300:
-            left = (now - started) / completed * (total - completed)
-            print(f"⏳ {label}: {completed}/{total} ({100 * completed // total}%)，已用 {now - started:.0f}s"
-                  + (f"，约剩 {left:.0f}s" if completed < total else ""), flush=True)
-            last_report = now
+def _host_memory(stage):
+    """Linux reports current RSS and the container's cumulative memory events."""
+    def read(*paths):
+        for path in paths:
+            try:
+                return Path(path).read_text().strip()
+            except OSError:
+                continue
+        return "n/a"
+
+    status = read("/proc/self/status")
+    rss = next((s.split(":", 1)[1].strip() for s in status.splitlines() if s.startswith("VmRSS:")), "n/a")
+    cg = "/sys/fs/cgroup/"
+    current = read(cg + "memory.current", cg + "memory/memory.usage_in_bytes")
+    maximum = read(cg + "memory.max", cg + "memory/memory.limit_in_bytes")
+    events = read(cg + "memory.events", cg + "memory/memory.failcnt").replace("\n", ", ")
+    print(f"[host-memory][{_rank_label()}] {stage} rss={rss} cgroup_bytes={current}/{maximum} "
+          f"events_or_failcnt=[{events}]", flush=True)
+
+
+@contextlib.contextmanager
+def _progress_heartbeat(lm):
+    """A single long prefill or a blocked worker should still leave a trace."""
+    interval = max(1, _env_int("LOGKV_EVAL_SYNC_HEARTBEAT_S", 300))
+    stop = threading.Event()
+    lm._progress = ("building tasks" if _is_main() else "waiting for driver", time.monotonic())
+
+    def report():
+        while not stop.wait(interval):
+            stage, since = lm._progress
+            _host_memory(f"{stage} elapsed_since_progress={time.monotonic() - since:.0f}s")
+
+    thread = threading.Thread(target=report, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
 
 
 @contextlib.contextmanager
@@ -427,9 +446,7 @@ os.environ['HF_DATASETS_TRUST_REMOTE_CODE'] = '1'
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
 os.environ["HF_ALLOW_CODE_EVAL"] = "1"
 
-# 每个 rank 各自独立加载一遍数据集，HF datasets 的 "Found the latest cached
-# dataset configuration ..." 日志和内部 tqdm 进度条会被重复打印 rank 份，
-# 跟评测本身的计算进度混在一起。这里关掉，计算进度由 _eval_progress 报告。
+# Only the driver loads datasets. Report model progress separately on each rank.
 os.environ.setdefault("HF_DATASETS_DISABLE_PROGRESS_BARS", "1")
 import datasets.config as _hf_datasets_config
 import huggingface_hub.constants as _hf_hub_constants
@@ -1168,7 +1185,7 @@ def summarize_inference_metrics(gen_metrics: list[dict], ppl_metrics: list[dict]
     total_time = sum(row["total_time_s"] for row in gen_metrics)
     prefill_time = sum(row["prefill_time_s"] for row in gen_metrics)
     decode_time = sum(row["decode_time_s"] for row in gen_metrics)
-    forward_tokens = sum(row["total_seq_len"] for row in ppl_metrics)
+    forward_tokens = sum(row.get("forwarded_tokens", row["total_seq_len"]) for row in ppl_metrics)
     forward_time = sum(row["forward_time_s"] for row in ppl_metrics)
     return {
         "throughput_scope": "Effective single-device throughput: sum(tokens) / sum(request stage seconds) across all ranks; not aggregate cluster throughput.",
@@ -1191,6 +1208,7 @@ def summarize_inference_metrics(gen_metrics: list[dict], ppl_metrics: list[dict]
         },
         "scoring": {
             "requests": len(ppl_metrics),
+            "shared_choice_reuses": sum(row.get("choice_index", 0) > 0 for row in ppl_metrics),
             "input_tokens": forward_tokens,
             "forward_time_s": forward_time,
             "forward_tokens_per_sec": rate(forward_tokens, forward_time),
@@ -1372,10 +1390,20 @@ class LogKVLM(LM):
         mode_name = "全程 SWA" if swa_window_size is not None else (
             "dense 标准 KV 注意力" if self.log_kv_dense_mode else "logKV 压缩注意力"
         )
-        if getattr(self, "baseline_provenance", {}).get("model_backend") == "h2o":
+        h2o = getattr(self, "baseline_provenance", {}).get("model_backend") == "h2o"
+        if h2o:
             mode_name = "Streaming H2O"
         if is_master: print(f"🔧 正在初始化 Transformer ({mode_name})...")
-        self.model = GPT(self.config).to(device).bfloat16()
+        if h2o:
+            # Avoid a random FP32 8B model per host process. RoPE is not in the checkpoint.
+            with torch.device("meta"):
+                self.model = GPT(self.config)
+            self.model.bfloat16().to_empty(device=device)
+            self.model.cos, self.model.sin = (
+                t.to(device=device, dtype=torch.bfloat16) for t in self.model.rope_cache(device=torch.device("cpu"))
+            )
+        else:
+            self.model = GPT(self.config).to(device).bfloat16()
         if log_kv_alpha_exact_tokens:
             self.model.set_alpha_span_boundary_ids(
                 self.tokenizer.alpha_span_boundary_ids,
@@ -1407,6 +1435,7 @@ class LogKVLM(LM):
 
         # Same-checkpoint comparisons require every parameter to load.
         load_result = self.model.load_state_dict(state_dict, strict=True)
+        del state_dict, checkpoint
 
         if is_master:
             print(f"✅ 权重加载完毕！缺失的 keys: {len(load_result.missing_keys)} 个")
@@ -1571,7 +1600,72 @@ class LogKVLM(LM):
             print(f"⚠️ [{_rank_label()}] {kind}: 触发截断，保留 context/prompt 长度 {kept}；"
                   "本轮截断总数将在汇总时报告", flush=True)
 
-    def all_gather_results(self, local_result_list: list, tag: str = ""):
+    def _local_batches(self, kind, requests):
+        world = _world_size() if _dist_ready() else 1
+        if requests is None:
+            packet = [None]
+            while True:
+                dist.recv_object_list(packet, src=0, group=self.process_group)
+                if packet[0] is None:
+                    return
+                yield packet[0]
+        else:
+            if world > 1:
+                _broadcast_obj(kind, group=self.process_group)
+            for shards in request_batches(self, kind, requests, world):
+                for rank, shard in enumerate(shards):
+                    if kind == "generate_until":
+                        for job in shard:
+                            job.sample_id = _request_sample_id(requests[job.index],
+                                                               global_request_index=job.index, rank=rank)
+                    if rank:
+                        dist.send_object_list([shard], dst=rank, group=self.process_group)
+                yield shards[0]
+            for rank in range(1, world):
+                dist.send_object_list([None], dst=rank, group=self.process_group)
+
+    def _dispatch(self, kind, requests, run):
+        metrics = self.gen_metrics if kind == "generate_until" else self.ppl_metrics
+        compression = self.compression_metrics
+        local = []
+        completed = tokens = 0
+        started = time.monotonic()
+        self._progress = (f"{kind} waiting for first batch", started)
+        for batch, shard in enumerate(self._local_batches(kind, requests), 1):
+            for job in tqdm.tqdm(shard, desc=f"{kind} {_rank_label()}", disable=not _eval_verbose()):
+                label = f"{kind} batch={batch} task={job.task} global_req={job.index}"
+                self._progress = (f"{label} cost={job.cost} done={completed} tokens={tokens}", time.monotonic())
+                if not completed:
+                    _host_memory(self._progress[0])
+                m, c = len(metrics), len(compression)
+                values = run(job)
+                if len(values) != job.count:
+                    raise RuntimeError(f"{label}: expected {job.count} responses, got {len(values)}")
+                # Keep every turn/window/choice with its original request, including on rank zero.
+                rows = metrics[m:]
+                local.append((job.index, values, rows, compression[c:]))
+                del metrics[m:], compression[c:]
+                completed += len(values)
+                tokens += sum(row.get("forwarded_tokens", row.get("total_seq_len",
+                              row.get("prompt_len", 0) + row.get("decode_tokens", 0))) for row in rows)
+            self._progress = (f"{kind} batch={batch} done={completed} tokens={tokens} waiting", time.monotonic())
+            _wait_all_ranks(self._progress[0])
+        _host_memory(f"{kind} finished done={completed} tokens={tokens} elapsed={time.monotonic()-started:.1f}s")
+        torch.cuda.empty_cache()
+        collected = self._gather_results(local, tag=kind)
+        results = []
+        for index, values, rows, snapshots in sorted(collected, key=lambda item: item[0]):
+            if index != len(results):
+                raise RuntimeError(f"{kind}: expected index {len(results)}, got {index}")
+            results.extend(values)
+            metrics.extend(rows)
+            compression.extend(snapshots)
+        if requests is not None and len(requests) != len(results):
+            raise RuntimeError(f"{kind}: expected {len(requests)} responses, got {len(results)}")
+        self._progress = ("scoring responses" if _is_main() else "waiting for driver", time.monotonic())
+        return results
+
+    def _gather_results(self, local_result_list: list, tag: str):
         for kind, count in self._truncation_counts.items():
             print(f"⚠️ [{_rank_label()}] {kind}: 本 rank 本轮共截断 {count} 次", flush=True)
         self._truncation_counts.clear()
@@ -1583,32 +1677,9 @@ class LogKVLM(LM):
         if not _dist_ready():
             return local_result_list
 
-        # 结果只有 float/bool/str，不必经 GPU/NCCL 序列化与通信。
-        # 汇合等待长上下文的负载差异；等待期间的心跳与超时见 _wait_all_ranks。
-        _eval_print(f"⏳ [{_rank_label()}] {tag} 本 rank {len(local_result_list)} 条已完成，等待其它 rank", flush=True)
-        wait_s = _wait_all_ranks(f"{tag} 汇总")
-        _eval_print(
-            f"🤝 [{_rank_label()}] {tag} 全部 rank 已就绪，等待用时 {wait_s:.1f}s；开始 Gloo 结果汇总",
-            flush=True,
-        )
-
-        dp_size = _world_size()
-        all_results_list = [None for _ in range(dp_size)]
-        t0 = time.perf_counter()
-        dist.all_gather_object(all_results_list, local_result_list, group=self.process_group)
-
-        final_results = []
-        max_load = max(len(r) for r in all_results_list)
-        for i in range(max_load):
-            for rank_id in range(dp_size):
-                if i < len(all_results_list[rank_id]):
-                    final_results.append(all_results_list[rank_id][i])
-        _eval_print(
-            f"✅ [{_rank_label()}] {tag} Gloo 结果汇总完成，共 {len(final_results)} 条，"
-            f"用时 {time.perf_counter() - t0:.1f}s",
-            flush=True,
-        )
-        return final_results
+        gathered = [None] * _world_size() if _is_main() else None
+        dist.gather_object(local_result_list, gathered, dst=0, group=self.process_group)
+        return [item for shard in gathered for item in shard] if gathered else []
 
     # ==========================================
     # 🌟 核心 1：PPL 与 选择题评测
@@ -1631,11 +1702,11 @@ class LogKVLM(LM):
         kept = []
         for a in range(0, T, chunk):
             b = min(a + chunk, T)
-            first = min(max(lm_head_start - a, 0), b - a - 1)  # a chunk before the scored span keeps one row
+            first = min(max(lm_head_start - a, 0), b - a)
             out = self.model(tokens[None, a:b], input_pos=torch.arange(start + a, start + b, device=self._device),
                              input_pos_maxp1=start + b, lm_head_start=first)
             if b > lm_head_start:
-                kept.append(out[:, max(lm_head_start - a, 0) - first:])
+                kept.append(out)
         return torch.cat(kept, dim=1)
 
     def _generate_chunked(self, prompt, max_returned_tokens, temperature, top_k, top_p, *, timing=None):
@@ -1672,17 +1743,19 @@ class LogKVLM(LM):
         return torch.cat(out)
 
     def _score_tokens(
-        self, ctx_enc: list[int], cont_enc: list[int], *, request_type: str = "loglikelihood"
-    ) -> tuple[float, bool]:
-        """Forward (context + continuation) and return
-        ``(sum log p(continuation | context), is_greedy)``.
+        self, ctx_enc: list[int] | np.ndarray, cont_enc: list[int] | np.ndarray, *, request_type: str = "loglikelihood",
+        choices: list[int] | None = None,
+    ) -> tuple[float, bool] | list[tuple[float, bool]]:
+        """Return (sum log p(continuation | context), is_greedy), or one pair per shared choice.
 
         Left-truncates so the sequence fits ``max_seq_length``. If the
         continuation alone meets/exceeds the window, the context is dropped and
         the continuation is left-truncated to its last ``max_len - 1`` tokens —
         scoring is then partial but the forward stays in bounds.
         """
-        # 🌟 安全阀：如果 题干 + 选项 > max_seq_length，必须切掉题干最前面的部分
+        if choices is not None and (not choices or cont_enc != choices[:1] or
+                                    getattr(self, "baseline_provenance", {}).get("model_backend") != "h2o"):
+            raise ValueError("Shared scoring requires single-token H2O choices and the first option as target")
         max_len = self.model.max_seq_length
         if len(ctx_enc) + len(cont_enc) > max_len:
             keep_ctx_len = max_len - len(cont_enc)
@@ -1691,12 +1764,14 @@ class LogKVLM(LM):
                 ctx_enc = []
             else:
                 ctx_enc = ctx_enc[-keep_ctx_len:]
-            self._warn_truncation(request_type, len(ctx_enc))
+            for _ in range(len(choices) if choices else 1):
+                self._warn_truncation(request_type, len(ctx_enc))
 
         if len(ctx_enc) == 0:
             ctx_enc = [self.tokenizer.bos_id]
 
-        inps = torch.tensor([ctx_enc + cont_enc], dtype=torch.long, device=self._device)
+        # Keep even a 1M-token request in flat integer storage on the host.
+        inps = torch.as_tensor(np.concatenate((ctx_enc, cont_enc)), dtype=torch.long, device=self._device)[None]
         seq_len = inps.size(1)
         ctx_len = len(ctx_enc)
 
@@ -1713,10 +1788,9 @@ class LogKVLM(LM):
                     score, is_greedy, forward_time = self._score_dense_256k(inps[0], ctx_len)
                 else:
                     t0 = time.perf_counter()
-                    input_pos = torch.arange(seq_len, device=self._device, dtype=torch.int64)
                     # Only the scoring span needs logits.
                     logits = self._forward(inps[0], 0, ctx_len - 1) if self._prefill_chunk() \
-                        else self.model(inps, input_pos=input_pos, lm_head_start=ctx_len - 1)
+                        else self.model(inps, input_pos=torch.arange(seq_len, device=self._device), lm_head_start=ctx_len - 1)
                     _synchronize_inference_device(self._device)
                     forward_time = time.perf_counter() - t0
                 peak_memory = _inference_peak_memory(self._device)
@@ -1747,9 +1821,21 @@ class LogKVLM(LM):
         # len(cont_enc) rows are the positions [ctx_len-1, seq_len-2] that
         # predict the continuation tokens.
         cont_logits = logits[0, : len(cont_enc)]
-        cont_targets = torch.tensor(cont_enc, dtype=torch.long, device=self._device)
-
-        return _score_continuation_logits(cont_logits, cont_targets)
+        if choices is not None:
+            # Keep the original forward shape. The causal row before the answer cannot see its ID.
+            block = cont_logits.float()
+            targets = torch.tensor(choices, dtype=torch.long, device=self._device)
+            scores = torch.log_softmax(block, dim=-1)[0, targets]
+            greedy = block.argmax(dim=-1) == targets
+            # H2O slot counts depend only on length. Charge the shared call to the first option.
+            first = self.ppl_metrics[-1]
+            first.update(shared_choices=len(choices), choice_index=0, forwarded_tokens=seq_len)
+            for i in range(1, len(choices)):
+                self.compression_metrics.append(self.compression_metrics[-1].copy())
+                self.ppl_metrics.append(dict(first, choice_index=i, forwarded_tokens=0,
+                                             forward_time_s=0., forward_time_ms=0., forward_tokens_per_sec=None))
+            return list(zip(scores.tolist(), greedy.tolist()))
+        return _score_continuation_logits(cont_logits, inps[0, ctx_len:])
 
     def _score_dense_256k(self, tokens, ctx_len):
         """Consume each chunk's logits before prefill advances to the next chunk."""
@@ -1774,25 +1860,13 @@ class LogKVLM(LM):
         return total_logprob, is_greedy, forward_time
 
     def loglikelihood(self, requests):
-        dp_rank = _global_rank()
-        dp_size = _world_size()
+        def score(job):
+            ctx, cont = job.args
+            if job.count > 1:
+                return self._score_tokens(ctx, cont[:1], choices=cont)
+            return [self._score_tokens(ctx, cont)]
 
-        local_requests = requests[dp_rank::dp_size]
-        results = []
-
-        for req in _eval_progress(local_requests, "loglikelihood"):
-            context, continuation = req.args[0], req.args[1]
-
-            ctx_enc = self.tokenizer.encode(context).tolist()
-            # Llama 3 等 use_bos=True：若对 continuation 再 encode 一次会多一个 BOS，拼接后破坏
-            # loglikelihood 对齐；Qwen 通常无 BOS，bos=False 与默认行为一致。
-            cont_enc = self.tokenizer.encode(continuation, bos=False).tolist()
-
-            results.append(self._score_tokens(ctx_enc, cont_enc))
-
-        # 清理 CUDA 缓存，避免 all_gather 时 OOM
-        torch.cuda.empty_cache()
-        return self.all_gather_results(results, tag="loglikelihood")
+        return self._dispatch("loglikelihood", requests, score)
 
     # ==========================================
     # 🌟 核心 2：自回归生成任务 (LongBench)
@@ -1826,7 +1900,7 @@ class LogKVLM(LM):
         tail = prompt_tensor[-CUE_QUERY_TOKENS:].tolist()
         self.model.set_gamma_queries([query_region(tail, self._query_line_ends)])
 
-    def _generate_turns(self, prompt, separator, max_new_tokens, sample_id):
+    def _generate_turns(self, prompt, separator, max_new_tokens, sample_id, *, encoded=None):
         """Questions asked one after another on one cache (SCBench's multi-turn mode).
 
         ``prompt`` is the shared context, then each question, joined by ``separator``. The context is
@@ -1835,10 +1909,10 @@ class LogKVLM(LM):
         ends at a line end (or the end of text) or after ``max_new_tokens``. A context too long for the
         window loses its start. Returns the answers joined by ``separator``.
         """
-        context, *questions = prompt.split(separator)
+        if encoded is None:
+            encoded = encode_prompt(self.tokenizer, prompt, separator)
+        pending, *asked = [torch.as_tensor(ids, device=self._device) for ids in encoded]
         stops = set(self.tokenizer.alpha_line_end_ids)
-        asked = [self.tokenizer.encode(q, device=self._device, bos=False) for q in questions]
-        pending = self.tokenizer.encode(context, device=self._device)
         room = self.model.max_seq_length - sum(q.numel() for q in asked) - len(asked) * max_new_tokens
         context_was_truncated = pending.numel() > room
         if pending.numel() > room:
@@ -1851,7 +1925,7 @@ class LogKVLM(LM):
                     and getattr(self.model, "log_kv_cue_stream", None) is not None):
                 if getattr(self, "log_kv_gamma_query_detector", None):
                     # Only the context visible at cache creation; never inspect future turns.
-                    self._set_gamma_query(pending, None if context_was_truncated else context)
+                    self._set_gamma_query(pending, None if context_was_truncated else prompt.split(separator, 1)[0])
                 else:
                     self.model.set_gamma_queries([None])
             try:
@@ -1907,16 +1981,10 @@ class LogKVLM(LM):
 
     def generate_until(self, requests):
         dp_rank = _global_rank()
-        dp_size = _world_size()
 
-        local_requests = requests[dp_rank::dp_size]
-        results = []
-
-        for local_i, req in enumerate(_eval_progress(local_requests, "generate_until")):
-            global_request_index = local_i * dp_size + dp_rank
-            sample_id = _request_sample_id(req, global_request_index=global_request_index, rank=dp_rank)
-            prompt = req.args[0]
-            gen_args = req.args[1]
+        def generate(job):
+            encoded, gen_args, prompt = job.args
+            sample_id = job.sample_id
 
             # 解析 lm-eval 的 gen_kwargs：`until` 是停词（字符串列表），长度上限用 `max_gen_toks`（见 lm-eval model_guide）
             max_new_tokens = int(gen_args.get("max_gen_toks", gen_args.get("max_length", self.max_gen_toks)))
@@ -1929,10 +1997,10 @@ class LogKVLM(LM):
                 temperature = 0.0
                 top_p = 0.0
             if gen_args.get("turn_separator"):  # several questions on one cache (eval_tasks/niah_turns)
-                results.append(self._generate_turns(prompt, gen_args["turn_separator"], max_new_tokens, sample_id))
-                continue
+                return [self._generate_turns(prompt, gen_args["turn_separator"], max_new_tokens, sample_id,
+                                             encoded=encoded)]
 
-            prompt_tensor = self.tokenizer.encode(prompt, device=self._device)
+            prompt_tensor = torch.as_tensor(encoded[0], device=self._device)
             original_prompt_tokens = int(prompt_tensor.size(0))
             prompt_token_offset = 0
 
@@ -2008,11 +2076,9 @@ class LogKVLM(LM):
             })
 
             decoded = self.tokenizer.decode(generated_tokens)
-            results.append(_before_stop(decoded, gen_args.get("until")))
+            return [_before_stop(decoded, gen_args.get("until"))]
 
-        # 清理 CUDA 缓存，避免 all_gather 时 OOM
-        torch.cuda.empty_cache()
-        return self.all_gather_results(results, tag="generate_until")
+        return self._dispatch("generate_until", requests, generate)
 
     def loglikelihood_rolling(self, requests):
         """Rolling log-likelihood over full documents (lm-eval PPL tasks, e.g.
@@ -2025,17 +2091,9 @@ class LogKVLM(LM):
         window starts from BOS). This matches lm-eval's standard rolling-window
         scoring; a ``pass`` stub would return None and break PPL tasks.
         """
-        dp_rank = _global_rank()
-        dp_size = _world_size()
-
-        local_requests = requests[dp_rank::dp_size]
-        results = []
-
-        max_len = self.model.max_seq_length
-        for req in _eval_progress(local_requests, "loglikelihood_rolling"):
-            (text,) = req.args
-            tokens = self.tokenizer.encode(text, bos=False).tolist()
-
+        def score(job):
+            max_len = self.model.max_seq_length
+            tokens = job.args[0]
             total_logprob = 0.0
             # Non-overlapping windows; window size max_len - 1 leaves room for
             # the 1-token context (BOS or the previous window's last token).
@@ -2049,10 +2107,9 @@ class LogKVLM(LM):
                 logprob, _ = self._score_tokens(ctx, chunk, request_type="loglikelihood_rolling")
                 total_logprob += logprob
 
-            results.append(total_logprob)
+            return [total_logprob]
 
-        torch.cuda.empty_cache()
-        return self.all_gather_results(results, tag="loglikelihood_rolling")
+        return self._dispatch("loglikelihood_rolling", requests, score)
 
     @property
     def eot_token_id(self): return self.tokenizer.eos_id
@@ -2066,6 +2123,30 @@ class LogKVLM(LM):
     def device(self): return self._device
     def tok_encode(self, string): return self.tokenizer.encode(string).tolist()
     def tok_decode(self, tokens): return self.tokenizer.decode(torch.tensor(tokens))
+
+def _run_harness(lm, benchmark, metadata, limit):
+    """Rank zero owns the harness and all documents. Workers run only the dispatched model calls."""
+    if _dist_ready() and not _is_main():
+        torch.manual_seed(evaluator.DEFAULT_OTHER_SEED)
+        while True:
+            kind = _broadcast_obj(None, group=lm.process_group)
+            if kind is None:
+                return None
+            getattr(lm, kind)(None)
+
+    results = evaluator.simple_evaluate(
+        model=lm,
+        tasks=["piqa"] if benchmark == "debug" else benchmark.split(","),
+        task_manager=_task_manager(metadata),
+        confirm_run_unsafe_code=True,
+        batch_size=1,
+        metadata=metadata,
+        limit=limit,
+        log_samples=True,
+    )
+    _broadcast_obj(None, group=lm.process_group)
+    return results
+
 
 def _resolve_checkpoint_dir(checkpoint_dir: str, group=None) -> str:
     """优先使用指定目录自身的 lit_model.pth；仅在它不存在时回退到最大的 step_* 保存点。
@@ -2505,15 +2586,24 @@ def main(
             tokenizer_dir=tokenizer_dir,
             process_group=eval_group,
         )
+        score_backends = []
+        if getattr(lm_model, "baseline_provenance", {}).get("model_backend") == "h2o":
+            lm_model._set_eval_cache()
+            score_backends = [lm_model.score_backend] * world_size
+            if world_size > 1:
+                dist.all_gather_object(score_backends, lm_model.score_backend, group=eval_group)
+            _eval_print(f"H2O scoring by rank: {score_backends}", flush=True)
         if world_size > 1:
             _hb("checkpoint + tokenizer + 模型加载完成，即将进入 simple_evaluate")
-        if benchmark != "debug":
+        _host_memory("before task construction")
+        if _is_main() and benchmark != "debug":
             benchmark = ",".join(_skip_optional_tasks(benchmark.split(","), lm_model.max_length))
             _check_task_lengths(benchmark.split(","), lm_model.max_length)
             _check_task_data(benchmark.split(","))
 
         with (
             _harness_logging(),
+            _progress_heartbeat(lm_model),
             _trace_hf_cache_resolution(),
             evaluation_sample_limit(limit),
             diag_mode(
@@ -2524,31 +2614,18 @@ def main(
                 second_order_max_layer=log_kv_diag_second_order_max_layer,
             ) if diag_active else contextlib.nullcontext()
         ):
-            results = evaluator.simple_evaluate(
-                model=lm_model,
-                tasks=["piqa"] if benchmark == "debug" else benchmark.split(","),
-                task_manager=_task_manager(metadata),
-                confirm_run_unsafe_code=True,
-                batch_size=1,
-                metadata=metadata,
-                limit=limit,
-                log_samples=True,
-            )
+            results = _run_harness(lm_model, benchmark, metadata, limit)
+        _host_memory("after simple_evaluate")
         _hb("simple_evaluate 已返回")
         if results:
             _drop_empty_lengths(results)
-        compression_samples = lm_model.all_gather_results(lm_model.compression_metrics, tag="KV compression")
-        speed_samples = lm_model.all_gather_results(
-            [{"generation": lm_model.gen_metrics, "scoring": lm_model.ppl_metrics}], tag="inference speed",
-        )
-
         # 落盘阶段：只有 rank 0 写文件（建目录、写 json/csv/xlsx）。其它 rank 什么都
         # 不做，直接到下面的 barrier 等 rank 0 写完 —— 各 rank 同时往共享盘写同名文件
         # 会互相截断，而 mkdir/exists 各判各的又会引入分支不一致。
         if _is_main():
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            gen_metrics = [row for rank in speed_samples for row in rank["generation"]]
-            ppl_metrics = [row for rank in speed_samples for row in rank["scoring"]]
+            compression_samples = lm_model.compression_metrics
+            gen_metrics, ppl_metrics = lm_model.gen_metrics, lm_model.ppl_metrics
             inference_summary = summarize_inference_metrics(gen_metrics, ppl_metrics)
             inference_report = {
                 **inference_summary,
@@ -2557,6 +2634,13 @@ def main(
                 "generate_until": gen_metrics,
                 "loglikelihood": ppl_metrics,
             }
+            if score_backends:
+                inference_report["h2o_scoring_by_rank"] = score_backends
+                inference_report["triton_version"] = getattr(sys.modules.get("triton"), "__version__", None)
+                inference_report["timing_scope"] += (
+                    " Identical single-token choice prompts share a forward. Time and forwarded tokens "
+                    "are counted on the first option only. Slot counts are per logical request."
+                )
             for kind in ("generation", "scoring"):
                 if inference_summary[kind]["requests"]:
                     print(f"⏱ 推理速度（{kind}，全部 rank 样本，单设备有效吞吐）: "
@@ -2613,22 +2697,10 @@ def main(
 
             # 🌟 第一步：立即保存原始 results 对象，便于后续恢复
             results_cache_file = Path("eval_results_cache.json")
-            try:
-                with open(results_cache_file, "w", encoding="utf-8") as f:
-                    json.dump(results, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
-                print(f"💾 原始 results 已缓存到: {results_cache_file}")
-            except Exception as e:
-                print(f"❌ 缓存 results 失败: {e}")
-                print(f"⚠️ 尝试使用备用方案...")
-                try:
-                    # 备用方案：先转换为字符串表示
-                    results_str = str(results)
-                    with open(results_cache_file, "w", encoding="utf-8") as f:
-                        json.dump({"results_str": results_str}, f, indent=2, ensure_ascii=False)
-                    print(f"💾 results 已以字符串形式缓存到: {results_cache_file}")
-                except Exception as e2:
-                    print(f"❌ 备用方案也失败了: {e2}")
-                    return
+            # Never stringify the full set of long prompts on a write error.
+            with open(results_cache_file, "w", encoding="utf-8") as f:
+                json.dump(results, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
+            print(f"💾 原始 results 已缓存到: {results_cache_file}")
 
             # 🌟 第二步：打印表格
             from lm_eval.utils import make_table
@@ -2715,20 +2787,9 @@ def main(
                         writer.writerows(compression_samples)
                     print(f"📊 KV 槽位压缩明细已保存至 {compression_csv}")
 
-                try:
-                    with open(output_file, "w", encoding="utf-8") as f:
-                        json.dump(json_output, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
-                    print(f"✅ 完整结果已保存到: {output_file}")
-                except Exception as e:
-                    print(f"❌ 保存完整结果失败: {e}")
-                    print(f"⚠️ 尝试备用方案...")
-                    try:
-                        json_output["results"] = str(results)
-                        with open(output_file, "w", encoding="utf-8") as f:
-                            json.dump(json_output, f, indent=2, ensure_ascii=False)
-                        print(f"✅ 完整结果已以备用方案保存到: {output_file}")
-                    except Exception as e2:
-                        print(f"❌ 备用方案也失败了: {e2}")
+                with open(output_file, "w", encoding="utf-8") as f:
+                    json.dump(json_output, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
+                print(f"✅ 完整结果已保存到: {output_file}")
 
                 # 🌟 第四步：保存推理时延 xlsx
                 inference_xlsx = output_file.with_suffix(".inference_metrics.xlsx")

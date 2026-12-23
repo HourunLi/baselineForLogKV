@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 import yaml
 
@@ -106,7 +107,8 @@ def run_stage(args, row, config, model, tokenizer, output):
                         evaluation_code={str(p.relative_to(ROOT)): file_sha256(p) for p in ROOT.rglob("*")
                                          if p.is_file() and "__pycache__" not in p.parts},
                         compatibility_code={p: file_sha256(Path(__file__).with_name(p)) for p in
-                                            ("niah.py", "full_eval_data.py", "niah_cache.py", "compressor.py", "kv_cache.py", "logkv_budget.py")},
+                                            ("niah.py", "full_eval_data.py", "niah_cache.py", "compressor.py",
+                                             "fused_scores.py", "kv_cache.py", "logkv_budget.py")},
                         versions={p: importlib.metadata.version(p) for p in
                                   ("torch", "lm-eval", "datasets", "transformers", "tokenizers", "pyarrow")},
                         cache={k: os.getenv(k) for k in ("HF_HOME", "HF_DATASETS_CACHE", "HF_HUB_CACHE",
@@ -239,11 +241,14 @@ def main():
             base_port = int(os.getenv("EVAL_MASTER_PORT") or os.getenv("MASTER_PORT") or 6001)
             if not 1 <= base_port <= 65536 - len(rows):
                 parser.error("the rendezvous port range for the selected stages exceeds 1..65535")
-        for i, row in enumerate(rows):
-            print(f"Running {row['folder']} in {output}", flush=True)
-            stage_port = ["--master_port", str(base_port + i)] if nodes > 1 else []
-            subprocess.run([sys.executable, "-m", "torch.distributed.run", *rendezvous, *stage_port, "--nproc_per_node", gpus,
-                            "-m", "h2okv.niah", *sys.argv[1:], "--stage", str(i)], check=True)
+        # Share compact PPL selections across this launch's stages without writing to shared assets.
+        with tempfile.TemporaryDirectory(prefix="h2o-ppl-") as scratch:
+            for i, row in enumerate(rows):
+                print(f"Running {row['folder']} in {output}", flush=True)
+                stage_port = ["--master_port", str(base_port + i)] if nodes > 1 else []
+                subprocess.run([sys.executable, "-m", "torch.distributed.run", *rendezvous, *stage_port,
+                                "--nproc_per_node", gpus, "-m", "h2okv.niah", *sys.argv[1:], "--stage", str(i)],
+                               env={**os.environ, "H2O_PPL_SCRATCH": scratch}, check=True)
 
 
 if __name__ == "__main__":

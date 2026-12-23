@@ -2,7 +2,7 @@
 import torch
 
 from ._vendor.niahlogkv.litgpt.kv_compression import _with_ratios
-from .compressor import H2OCompressor
+from .compressor import H2OCompressor, score_backend
 from .kv_cache import CompressedKVCache
 from .logkv_budget import streaming_budget
 
@@ -64,7 +64,11 @@ def install_backend(evaluator, backend, provenance, settings, capacity_per_layer
             if self._eval_cache_ready:
                 self._reset_eval_cache()
                 return
-            dtype_size = next(self.model.parameters()).element_size()
+            parameter = next(self.model.parameters())
+            dtype_size = parameter.element_size()
+            self.score_backend = (score_backend(parameter.device)
+                                  if self.config.head_size == 128 and parameter.dtype == torch.bfloat16
+                                  else "torch_grouped")
             layers, groups = self.config.n_layer, self.config.n_query_groups
             kv_bytes = 2 * self.config.head_size * dtype_size
             capacity, per_position, slack = streaming_budget(target_cache_bytes, chunk, layers * groups, kv_bytes)
