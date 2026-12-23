@@ -48,17 +48,17 @@ tok.save(str(checkpoint / "tokenizer.json"))
 context = " ".join(f"w{i % 49 + 3}" for i in range(320))
 sep = "<|turn|>"
 turns = sep.join([context] + [f"w{j} w52 w53" for j in range(11, 15)])
-names = []
-for name in ("smoke_ll", "smoke_generate", "smoke_turns"):
-    if NAME.lower() == "kvzip" and name != "smoke_turns":
-        continue
-    names.append(name)
+names = ["smoke_ll", "smoke_generate", "smoke_turns", "smoke_choice"]
+for name in names:
     doc = dict(prompt=turns if name == "smoke_turns" else context, answer="w60 w61 w62")
     data = tasks / f"{name}.jsonl"
     data.write_text(json.dumps(doc) + "\n")
     spec = dict(task=name, dataset_path="json", dataset_kwargs=dict(data_files={"test":str(data)}),
                 test_split="test", doc_to_text="{{prompt}}", doc_to_target="{{answer}}")
-    if name == "smoke_ll":
+    if name == "smoke_choice":
+        spec.update(output_type="multiple_choice", doc_to_choice=["w60", "w61", "w62", "w63"],
+                    doc_to_target=0, metric_list=[dict(metric="acc", aggregation="mean", higher_is_better=True)])
+    elif name == "smoke_ll":
         spec.update(output_type="loglikelihood",
                     metric_list=[dict(metric="perplexity", aggregation="perplexity", higher_is_better=False)])
     else:
@@ -102,13 +102,18 @@ turn_metrics = [m for m in gen if m.get("request_type") == "generate_turns"]
 assert [m["turn_index"] for m in turn_metrics] == [1, 2, 3, 4]
 assert all(m["context_len"] == 320 and 1 <= m["generated_tokens"] <= 3 for m in turn_metrics)
 assert all(x["processed_tokens"] < y["processed_tokens"] for x, y in zip(turn_metrics, turn_metrics[1:]))
-if "smoke_ll" in names:
-    assert len(metrics["loglikelihood"]) == 1 and len(gen) == 5
-    assert math.isfinite(result["results"]["smoke_ll"]["perplexity,none"])
-    assert any("task=smoke_generate" in m["sample_id"] and m["generated_tokens"] > 0 for m in gen)
+assert len(metrics["loglikelihood"]) == 5 and len(gen) == 5
+assert math.isfinite(result["results"]["smoke_ll"]["perplexity,none"])
+assert any("task=smoke_generate" in m["sample_id"] and m["generated_tokens"] > 0 for m in gen)
 compression = payload["kv_compression"]["samples"]
-assert len(compression) == len(names)
+assert len(compression) == len(names) + 3
+assert all(x["replay_tokens"] > 320 for x in compression)
 coverage = payload["kv_compression"]["coverage_by_task"]
+options = [x for x in compression if x["task"] == "smoke_choice"]
+assert len({x["input_sha256"] for x in options}) == 4
+assert all(x["shared_choices"] == 4 for x in options)
+assert coverage["smoke_choice"] == dict(requests=4, compressed_history=0, full_prefill_only=4)
+assert coverage["smoke_ll"]["compressed_history"] == 1
 assert coverage["smoke_turns"]["compressed_history"] == 1
 assert all("read_compressed_history" in x for x in compression)
 assert {m["task"] for m in compression} == set(names)

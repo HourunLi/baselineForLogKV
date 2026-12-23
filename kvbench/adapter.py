@@ -122,14 +122,17 @@ def install_backend(evaluator, row, provenance):
             capacity = row["kv_capacity_per_layer"] - self.reserve
             if capacity < 1:
                 raise ValueError("The continuation alone exhausts the P3 KV budget")
-            repeat, spans = kvzip.reconstruction(tokens, self.tokenizer)
-            reconstruction = model.transformer.wte(repeat[None])
-            if self.config.scale_embeddings:
-                reconstruction.mul_(self.config.n_embd ** 0.5)
-            end = length + max(j - i for a, b, i, j in spans)
-            if end > model.cos.size(0):
-                raise ValueError("KVzip reconstruction exceeds private RoPE extension")
-            replay_pos = torch.arange(length, end, device=x.device)
+            compress = length > capacity
+            end = length + self.reserve
+            if compress:
+                repeat, spans = kvzip.reconstruction(tokens, self.tokenizer)
+                reconstruction = model.transformer.wte(repeat[None])
+                if self.config.scale_embeddings:
+                    reconstruction.mul_(self.config.n_embd ** 0.5)
+                end = length + max(j - i for a, b, i, j in spans)
+                if end > model.cos.size(0):
+                    raise ValueError("KVzip reconstruction exceeds private RoPE extension")
+                replay_pos = torch.arange(length, end, device=x.device)
             pos = torch.arange(length, device=x.device)
             for index, block in enumerate(model.transformer.h):
                 cache = block.attn.method_cache
@@ -142,6 +145,9 @@ def install_backend(evaluator, row, provenance):
                     else:
                         x[:, a:b] = out
                     del out
+                if not compress:
+                    cache.prefill_kept = cache.length
+                    continue
                 cache.scores = x.new_empty(1, self.config.n_query_groups, length)
                 for a, b, i, j in spans:
                     cache.replay = (a, b)

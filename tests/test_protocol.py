@@ -6,7 +6,7 @@ import sys
 import torch
 import yaml
 
-from kvbench.budget import NAME, TURNS_ONLY
+from kvbench.budget import NAME
 
 
 def preview(*args):
@@ -20,18 +20,17 @@ def preview(*args):
 
 def test_main_and_long():
     main = preview("--main")
-    assert [len(row["benchmark"].split(",")) for row in main] == ([1] if TURNS_ONLY else [49, 20])
+    assert [len(row["benchmark"].split(",")) for row in main] == [49, 20]
     assert all(row["limit"] is None and row["config_overrides"]["block_size"] == 33792 for row in main)
     rows = preview("--lengths", "32k,64k,128k,256k,512k,1m")
-    assert len(rows) == (6 if TURNS_ONLY else 12)
+    assert len(rows) == 12
     combined = preview()
     assert combined == main + rows
     assert len({row["folder"] for row in combined}) == len(combined)
-    if not TURNS_ONLY:
-        assert preview("--suites", "ruler") == [row for row in rows if row["folder"].endswith("/niah")]
+    assert preview("--suites", "ruler") == [row for row in rows if row["folder"].endswith("/niah")]
     for level, label in enumerate(("32k", "64k", "128k", "256k", "512k", "1m")):
         tasks = [r for r in rows if r["folder"].startswith(f"long{label}/")]
-        assert len(tasks) == (1 if TURNS_ONLY else 2)
+        assert len(tasks) == 2
         for row in tasks:
             assert row["limit"] == 100 and row["lengths"] == [32768 << level]
             overrides = row["config_overrides"]
@@ -42,11 +41,10 @@ def test_main_and_long():
             if NAME in ("CentroidKV", "KVzip", "CascadingKV"):
                 assert 0 <= row["kv_budget_bytes"] - row["projected_cache_bytes"] < 36 * 8 * 514 * 8
         names = [f"niah_turns_{label}"]
-        if not TURNS_ONLY:
-            names += [f"{s}_{label}" for s in ("babilong", "long_ppl", "long_ppl_books", "longbench2")]
-            if level < 4:
-                names.append(f"infinitebench_{label}")
-            assert len(tasks[1]["benchmark"].split(",")) == (13 if level < 3 else 12)
+        names += [f"{s}_{label}" for s in ("babilong", "long_ppl", "long_ppl_books", "longbench2")]
+        if level < 4:
+            names.append(f"infinitebench_{label}")
+        assert len(tasks[1]["benchmark"].split(",")) == (13 if level < 3 else 12)
         assert sorted(names) == sorted(tasks[0]["benchmark"].split(","))
     assert preview("--lengths", "128k") == [r for r in rows if r["folder"].startswith("long128k/")]
 
@@ -89,6 +87,9 @@ def test_qwen3_gqa_prefill_continuation_and_reset(tmp_path, monkeypatch):
     lm._prefill_chunk = lambda: 83
     lm.reserve = 8
     got = lm._forward(tokens[:58], 0, 0)
+    short = snapshot(lm.model, 58)
+    assert short["replay_tokens"] == 0 and short["prefill_kept"] == 58
+    assert short["persistent_cache_bytes"] == 5 * 66 * 512
     expected = original(tokens[None, :58])
     torch.testing.assert_close(got.float(), expected.float(), rtol=0.03, atol=0.035)
     output = lm._forward(tokens[58:60], 58, 0)
@@ -109,8 +110,7 @@ def test_qwen3_gqa_prefill_continuation_and_reset(tmp_path, monkeypatch):
     else:
         assert point["retained_slots"] == 192 * 5
         assert point["persistent_cache_bytes"] == budget
-    if TURNS_ONLY:
-        assert point["replay_tokens"] > 260
+    assert point["replay_tokens"] > 260
     assert point["first_compressed_read"] == (249 if NAME == "CascadingKV" else 260)
     lm.report_budget([point])
     assert lm.cache_budget["persistent_cache_bytes"] == point["persistent_cache_bytes"]
@@ -126,7 +126,8 @@ def test_qwen3_gqa_prefill_continuation_and_reset(tmp_path, monkeypatch):
     actual = lm._score_tokens(ctx, [answer], choices=[answer, (answer + 1) % 64])
     torch.testing.assert_close(torch.tensor([v for v, _ in actual]), old_logits, rtol=0, atol=0)
     rec = lm.compression_metrics[-1]
-    assert rec["processed_tokens"] == (261 if NAME == "CascadingKV" else 260)
+    assert rec["processed_tokens"] == 260
+    assert rec["replay_tokens"] == point["replay_tokens"]
     assert lm.ppl_metrics[-1]["forwarded_tokens"] == 0
     assert lm.ppl_metrics[-2]["forwarded_tokens"] == rec["processed_tokens"]
     coverage = ev._compression_coverage([dict(rec, task="choice")])["choice"]

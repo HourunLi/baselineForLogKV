@@ -1,6 +1,6 @@
 """Real P3 buffers per Qwen3-8B layer (excluding shared RoPE), Ulysses@37df00c."""
 NAME = "KVzip"
-TURNS_ONLY = True
+TURNS_ONLY = False
 P3_LAYER_BYTES = {
     33792: 89805792, 66560: 110678496, 132096: 131436384,
     263168: 152079840, 525312: 172837344, 1049600: 172837344,
