@@ -68,12 +68,15 @@ class Model(nn.Module):
     def set_kv_cache(self, batch_size, max_seq_length, device, dtype):
         from .flashmla import get_flashmla
         from .index_score import index_score_backend
+        from .sparse_attention import get_sparse_attention
 
-        flashmla = get_flashmla(device, dtype, self.g) if batch_size == 1 else None
+        sparse = get_sparse_attention(device, dtype, self.g) if batch_size == 1 else None
+        flashmla = get_flashmla(device, dtype, self.g) if batch_size == 1 and sparse is None else None
+        attention = "triton_sm80" if sparse else "torch"
         self.eval_backends = {
-            "prefill": "flash_mla_sparse_fwd" if flashmla else "torch",
+            "prefill": "flash_mla_sparse_fwd" if flashmla else attention,
             "index_score": index_score_backend(device, dtype, self.g),
-            "decode_attention": "torch",
+            "decode_attention": attention,
         }
         tables = {}
         for block in self.transformer.h:
@@ -83,6 +86,7 @@ class Model(nn.Module):
                 tables[key] = RotaryTable(self.g.rotary, device, *key)
             attn.rotary = tables[key]
             attn.flashmla = flashmla
+            attn.sparse_attention = sparse
             attn.kv_cache = Cache(self.g, attn.ratio, max_seq_length, batch_size, device, dtype)
 
     def reset_kv_cache(self):

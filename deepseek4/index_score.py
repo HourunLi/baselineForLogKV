@@ -1,4 +1,4 @@
-"""Optional fused BF16 CSA index scores for Hopper inference."""
+"""Optional fused BF16 CSA index scores for SM80 and SM90 inference."""
 
 from functools import cache
 from subprocess import CalledProcessError
@@ -41,8 +41,8 @@ def _backend(device, dtype, heads, dim):
         return "torch"
     if triton is None:
         reason = _import_error
-    elif torch.cuda.get_device_capability(device) != (9, 0):
-        reason = "requires a Hopper GPU (SM90)"
+    elif torch.cuda.get_device_capability(device) not in ((8, 0), (9, 0)):
+        reason = "requires SM80 or SM90"
     else:
         # Exercise JIT and BF16 rounding before accepting a backend for the run.
         q = torch.zeros(1, 2, heads, dim, device=device, dtype=dtype)

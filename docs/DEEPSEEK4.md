@@ -41,12 +41,15 @@ bash majob.sh all
 - 两组命令的总 PPL 默认读取 `$HF_HOME/long_ppl_data/emozilla--pg19-test`，Books 各档共用 `$HF_HOME/long_ppl_books_1m/emozilla--pg19`。可用 `LONG_PPL_DATA` 和 `LONG_PPL_BOOKS` 覆盖。512K/1M 优先采用对应的 `_1M` 环境变量。离线环境需准备 `$HF_HOME/nltk_data/tokenizers/punkt_tab/english/`。
 - 每阶段的 `protocol.json` 记录任务、数据、训练来源和预计缓存。评测前按底层 storage 去重统计实际分配，若与计划不符或超出 Ulysses 上限则停止。结果 JSON 的 `cache_budget` 包含 `target_cache_bytes`、`persistent_cache_bytes`、`unused_reference_bytes`，以及参考和实际的 `reference_kv_byte_compression_factor`、`kv_byte_compression_factor`。
 
-### Hopper 推理加速
+### 推理加速
 
 两条命令都默认每次预填充 2048 个 token，保留 `DEEPSEEK4_PREFILL_CHUNK` 覆盖方式。每层的 Q 和分组 O 投影按整块运行。相同 theta 和 YaRN 参数的层共享按需计算的 RoPE 表，重置后按位置复用。只计算生成或评分所需的词表输出。
 
+- 在 A800（SM80）上使用本项目的 Triton BF16 内核。每个查询从滑窗和共享压缩池直接读取 K=V。CSA 按选中索引读取，HCA 顺序读取已闭合的块。在线 Softmax 合并两者和每头的 sink。单 token 解码将历史分成最多 32 份，按各段的最大值、归一化分母和加权和合并，sink 仅计一次。整个过程无需复制完整压缩池或按查询展开历史 KV，临时分段归约空间不进入常驻缓存。
+- A800 首次设置缓存时独立验证注意力和 CSA 打分。注意力自检包含滑窗、CSA、HCA 和单步解码，逐查询逐头对照 FP32 参考，要求相对 L2 误差不超过 3%。成功时 `prefill` 和 `decode_attention` 都为 `triton_sm80`，`index_score` 为 `triton-<版本>`。无需 FlashMLA。可在仓库根目录用评测解释器执行 `python -m pytest -q -rs tests/deepseek4/test_index_score.py tests/deepseek4/test_sparse_attention.py` 做独立数值对照，不加载 CPT。
+
 - 在 SM90 上自动检测环境中的 [DeepSeek 官方 FlashMLA 的 Hopper 兼容版](https://github.com/deepseek-ai/FlashMLA/tree/ba89a3466e9470ad08ab39738d4e7bb66989e1e7)。按[该版稀疏预填充接口](https://github.com/deepseek-ai/FlashMLA/blob/ba89a3466e9470ad08ab39738d4e7bb66989e1e7/flash_mla/flash_mla_interface.py#L171-L204)用 BF16 小样例验证 attention sink 与无效索引。通过后，单请求多 token 预填充使用 `flash_mla_sparse_fwd`。滑窗、已闭合的压缩块和 sink 共享归一化，索引用 −1 补齐到 128 的倍数。单 token 解码继续用原生 BF16 注意力，不量化 KV。
-- CSA 在预填充和解码时都检查全部可见候选。Hopper 上通过自检的 Triton 内核融合点积、ReLU 和带符号的逐头加权归约，保留两次 BF16 舍入。分块选出全局前 512 项，同分优先较早块。HCA 仍读取全部已闭合的块。
+- CSA 在预填充和解码时都检查全部可见候选。SM80、SM90 上通过自检的 Triton 内核融合点积、ReLU 和带符号的逐头加权归约，保留两次 BF16 舍入。分块选出全局前 512 项，同分优先较早块。HCA 仍读取全部已闭合的块。
 - 两项加速独立启用。缺包或兼容性自检未通过时明确告警，受影响的运算走 BF16 PyTorch。PyTorch 按 8192 个历史项分块打分，注意力按 CSA 64、HCA 16 个查询分块。正常前向中的错误及显存不足直接报错。作业不会下载或安装软件。
 
 启动日志 `V4 inference` 和结果 JSON 的 `inference_metrics.backends`、`prefill_chunk_size` 记录实际路径和块大小，`protocol.json` 记录可用的包版本。临时拼接的共享 KV、索引和投影计入峰值显存，常驻缓存统计仍排除共享 RoPE 和临时工作区。融合内核的归约顺序可能造成舍入差异，临界分数的排序及生成结果可能随之变化。目标卡吞吐和完整任务指标需在 ModelArts 实测。

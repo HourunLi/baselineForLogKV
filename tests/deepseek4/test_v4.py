@@ -100,6 +100,40 @@ def test_sparse_prefill_indices_and_decode(monkeypatch):
 
 
 @torch.inference_mode()
+def test_sm80_cached_dispatch(monkeypatch):
+    from deepseek4 import sparse_attention
+    from deepseek4.attention import Attention
+
+    torch.manual_seed(16)
+    model = tiny().eval()
+    tokens = torch.randint(79, (1, 145))
+    expected = model(tokens)
+    calls = []
+
+    def fused(q, local, pool, ids, limits, sink):
+        if pool is not None:
+            assert limits.dtype == torch.int32
+        if ids is not None:
+            assert ids.dtype == torch.int32
+        calls.append((q.size(1), pool is not None, ids is not None))
+        attn = SimpleNamespace(g=model.g, sink=sink, training=False)
+        pos = torch.arange(local.size(1) - q.size(1), local.size(1))
+        loc = pos[:, None] - torch.arange(min(model.g.window, local.size(1))).flip(0)
+        return Attention._torch_attention(attn, q, local, loc, pool, limits, ids, None)[0]
+
+    monkeypatch.setattr(sparse_attention, "get_sparse_attention", lambda *args: fused)
+    model.set_kv_cache(1, 256, "cpu", torch.float32)
+    assert model.eval_backends == dict(prefill="triton_sm80", decode_attention="triton_sm80", index_score="torch")
+    chunks = [3, 124, 1, 16, 1]
+    outputs = [model(x, p) for x, p in zip(tokens.split(chunks, 1), torch.arange(145).split(chunks))]
+    torch.testing.assert_close(torch.cat(outputs, 1), expected, rtol=1e-5, atol=1e-5)
+    assert calls[-3:] == [(1, False, False), (1, True, True), (1, True, False)]
+    assert len(calls) == 3 * len(chunks)
+    model.reset_kv_cache()
+    torch.testing.assert_close(model(tokens[:, :3], torch.arange(3)), expected[:, :3], rtol=1e-5, atol=1e-5)
+
+
+@torch.inference_mode()
 def test_prefill_projections_and_scored_rows(monkeypatch):
     from deepseek4._vendor.niahlogkv.eval import LogKVLM
 

@@ -155,7 +155,7 @@ class Attention(nn.Module):
             self.iq = nn.Linear(g.q_rank, g.index_heads * g.index_dim, bias=False)
             self.iw = nn.Linear(g.width, g.index_heads, bias=False)
         self.kv_cache = None
-        self.rotary = self.flashmla = None
+        self.rotary = self.flashmla = self.sparse_attention = None
 
     def rope(self, x, pos, inverse=False, *, start=None, stride=1):
         d = self.g.rotary
@@ -277,14 +277,22 @@ class Attention(nn.Module):
         g = self.g
         q = self.qb(qr).unflatten(-1, (g.heads, g.dim))
         q = self.rope(F.rms_norm(q, (g.dim,), eps=1e-6), pos, start=start)
-        loc = (pos - local_start)[:, None] - torch.arange(min(g.window, local.size(1)), device=x.device).flip(0)
         scores = index_ids = limits = None
         if pool is not None:
             limits = (pos + 1) // self.ratio
             if self.ratio == 4:
                 scores, index_ids, _ = self.index(qr, x, keys, (pos, limits), start=start)
 
-        if self.training:
+        fused = self.sparse_attention is not None and not self.training and x.size(0) == 1
+        if not fused:
+            loc = (pos - local_start)[:, None] - torch.arange(min(g.window, local.size(1)), device=x.device).flip(0)
+        if fused:
+            out = self.sparse_attention(
+                q, local, pool, index_ids.int() if index_ids is not None else None,
+                limits.int() if limits is not None else None, self.sink.float(),
+            )
+            loss = None
+        elif self.training:
             out, loss = self._torch_attention(q, local, loc, pool, limits, index_ids, scores)
         elif self.flashmla is not None and x.size(0) == 1 and x.size(1) > 1:
             out = self._sparse_prefill(q, local, loc, pool, limits, index_ids)

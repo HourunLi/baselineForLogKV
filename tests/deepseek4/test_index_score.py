@@ -22,12 +22,20 @@ def test_unsupported_or_missing_triton(monkeypatch):
         index_score._backend.cache_clear()
 
 
-def test_index_probe_and_compile_fallback(monkeypatch):
+def test_unsupported_gpu_skips_index_probe(monkeypatch):
+    monkeypatch.setattr(index_score, "triton", object())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 6))
+    with pytest.warns(RuntimeWarning, match="SM80 or SM90"):
+        assert index_score._backend.__wrapped__(torch.device("cuda"), torch.bfloat16, 64, 128) == "torch"
+
+
+@pytest.mark.parametrize("capability", [(8, 0), (9, 0)])
+def test_index_probe_and_compile_fallback(monkeypatch, capability):
     from types import SimpleNamespace
 
     zeros = torch.zeros
     monkeypatch.setattr(torch, "zeros", lambda *shape, device, dtype: zeros(*shape, dtype=dtype))
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     monkeypatch.setattr(index_score, "triton", SimpleNamespace(__version__="test"))
     monkeypatch.setattr(index_score, "TritonError", ValueError, raising=False)
 
@@ -42,17 +50,20 @@ def test_index_probe_and_compile_fallback(monkeypatch):
     args = torch.device("cuda"), torch.bfloat16, 64, 128
     monkeypatch.setattr(index_score, "_launch", launch)
     assert detect(*args) == "triton-test"
+    monkeypatch.setattr(index_score, "_launch", lambda *args: launch(*args) + 1)
+    with pytest.warns(RuntimeWarning, match="failed the BF16 index score probe"):
+        assert detect(*args) == "torch"
     monkeypatch.setattr(index_score, "_launch", missing_compiler)
     with pytest.warns(RuntimeWarning, match="missing compiler"):
         assert detect(*args) == "torch"
 
 
-@pytest.mark.parametrize("queries,n", [(1, 64), (3, 131)])
+@pytest.mark.parametrize("queries,n", [(1, 64), (1, 131), (3, 131), (64, 8192)])
 def test_fused_index_matches_bf16_einsums(queries, n):
     if index_score.triton is None:
         pytest.skip("Triton is not installed")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
-        pytest.skip("Requires a Hopper GPU")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((8, 0), (9, 0)):
+        pytest.skip("Requires SM80 or SM90")
 
     torch.manual_seed(14)
 
