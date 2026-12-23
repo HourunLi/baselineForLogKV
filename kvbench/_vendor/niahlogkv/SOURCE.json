@@ -1,0 +1,37 @@
+{
+  "repository": "https://github.com/HourunLi/LogKV",
+  "branch": "niahLogKV",
+  "commit": "a126a1b3a11262a5dea85c0416b57753a44e9c6f",
+  "license": "Apache-2.0",
+  "changes": [
+    "Private package imports and minimal litgpt exports",
+    "Configurable offline cache root",
+    "Strict checkpoint loading for same-weight comparisons",
+    "Normalize private import prefix only when fingerprinting upstream RULER generator source",
+    "Report the same dense KV denominator for reference and full attention backends",
+    "Resolve legacy LitGPT prompt style paths within the bundled package",
+    "Dispatch to project-owned streaming H2O after QK norm and RoPE, before dense KV expansion",
+    "Record evaluated backend and provenance in the reference result and identify streaming H2O at startup",
+    "Adapt rank-zero harness and memory reporting from baselineForLogKV deepseek4@46309891a810c9131b7996946094bb44fd9181e2 (Apache-2.0, see LICENSE.md). Dispatch bounded token batches by estimated work and restore request order.",
+    "Stream PPL selections from legacy JSON or raw documents to a job-local compact cache.",
+    "Initialize H2O weights on meta, rebuild the original CPU RoPE, skip unused prefix logits and share causal next-token scores for identical single-token choice contexts.",
+    "Repackage the above H2O evaluator as kvbench. Replace H2O with the local frozen attention adapter. Record request input digests, live slots, peak memory and reserved cache bytes. Expose context-only compression before multi-turn questions and teacher-forced continuations."
+  ],
+  "long_evaluation_reference": {
+    "branch": "Ulysses",
+    "commit": "37df00c50e0e1e0a1cf651f889c20cdbd7e11210",
+    "config": "exp/qwen8b-32k/eval_ulysses_p3_full.yaml",
+    "changes": "Separate standalone main and long jobs; require all registered datasets. P3 non-RoPE registered buffers in budget.py."
+  },
+  "generator_sources": {
+    "ruler_patch.py": {
+      "upstream": "07a13cfb66e15b50a6fbaad631972f2e336cd413d98559e7c8b712d6812e061e",
+      "bundled": "daf113a80c4c99bf3596ee942ea8ad783bd461ddd58015c1ae17b85ed1c08633"
+    },
+    "ruler_dataset_cache.py": {
+      "upstream": "23039e42bb98be62d71704b9aeea1a99bf42bdad216e3e6e3b05337e09a75328",
+      "bundled": "7235b98c94f63000326531d74de9c02b79244fbaa6659ab4e114c9e6405a3e2a"
+    }
+  },
+  "packaging_source": "https://github.com/HourunLi/baselineForLogKV/tree/dbaedbf9b30159daa95449479d7d3e084be8d197"
+}

@@ -1,0 +1,139 @@
+"""Frozen Qwen3 attention and per-request cache accounting for the LogKV harness."""
+import torch
+
+from ._vendor.niahlogkv.litgpt.kv_compression import _with_ratios
+from .budget import NAME
+from . import balance
+
+
+def snapshot(model, processed_tokens):
+    caches = [block.attn.method_cache for block in model.transformer.h]
+    if any(c.processed_tokens != processed_tokens for c in caches):
+        raise RuntimeError("Attention and evaluator disagree on forwarded token count")
+    groups = model.config.n_query_groups
+    lanes = len(caches) * groups
+    slots = sum(c.length for c in caches) * groups
+    allocated = sum(c.allocated_bytes for c in caches)
+    dense = lanes * processed_tokens
+    dense_bytes = dense * 4 * model.config.head_size
+    return _with_ratios(dict(
+        processed_tokens=processed_tokens, layer_group_count=lanes, retained_slots=slots,
+        dense_slots=dense,
+        persistent_cache_bytes=allocated, dense_live_bytes=dense_bytes,
+        kv_byte_compression_factor=dense_bytes / allocated,
+        prefill_kept=caches[0].prefill_kept,
+    ))
+
+
+def causal(q, k, v):
+    """Bottom-right causal GQA. CUDA must never create a quadratic score mask."""
+    if q.is_cuda:
+        from flash_attn import flash_attn_func
+        y = flash_attn_func(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), causal=True)
+        return y.transpose(1, 2)
+    rows, length = q.size(2), k.size(2)
+    mask = torch.ones(rows, length, device=q.device, dtype=torch.bool).tril_(length - rows)
+    return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+
+
+class LayerCache:
+    def reset(self):
+        self.k = self.v = None
+        self.length = self.processed_tokens = self.prefill_kept = 0
+        self.prefilling = True
+
+    @property
+    def allocated_bytes(self):
+        return self.k.untyped_storage().nbytes() + self.v.untyped_storage().nbytes()
+
+    def allocate(self, like, capacity):
+        self.k = like.new_empty(1, like.size(1), capacity, like.size(-1))
+        self.v = torch.empty_like(self.k)
+        self.length = 0
+
+    def append(self, k, v):
+        end = self.length + k.size(2)
+        self.k[:, :, self.length:end].copy_(k)
+        self.v[:, :, self.length:end].copy_(v)
+        self.length = end
+
+    def __call__(self, q, k, v):
+        self.processed_tokens += k.size(2)
+        self.append(k, v)
+        keys, values = self.k[:, :, :self.length], self.v[:, :, :self.length]
+        if not self.prefilling:
+            return balance.attention(q, keys, values, self.prefill_kept)
+        return causal(q, keys, values)
+
+
+def install_backend(evaluator, row, provenance):
+    class BaselineLM(evaluator.LogKVLM):
+        baseline_provenance = dict(provenance, model_backend=NAME)
+        turn_reserve = row["turn_reserve"]
+
+        def _prefill_chunk(self):
+            return 4096
+
+        def _set_eval_cache(self):
+            if not self._eval_cache_ready:
+                for block in self.model.transformer.h:
+                    block.attn.method_cache = LayerCache()
+                self._eval_cache_ready = True
+            self._reset_eval_cache()
+
+        def _reset_eval_cache(self):
+            self.reserve = 0
+            for block in self.model.transformer.h:
+                block.attn.method_cache.reset()
+
+        def score_forward(self, tokens, ctx_len):
+            # The final causal context row predicts the first target. Only later rows see the compressed prefix.
+            self.reserve = tokens.numel() - ctx_len
+            first = self._forward(tokens[:ctx_len], 0, ctx_len - 1)
+            if not self.reserve:
+                return first
+            rest = self._forward(tokens[ctx_len:], ctx_len, 0)
+            return torch.cat((first, rest), dim=1)
+
+        def _forward(self, tokens, start, lm_head_start):
+            if start:
+                return super()._forward(tokens, start, lm_head_start)
+            # Exact causal prefill, one layer's dense KV at a time. Earlier layers have already
+            # completed attention over the entire prompt, so their dense buffers can be freed.
+            model = self.model
+            length, chunk = tokens.numel(), self._prefill_chunk()
+            x = model.transformer.wte(tokens[None])
+            if self.config.scale_embeddings:
+                x.mul_(self.config.n_embd ** 0.5)
+            rng = torch.Generator(device=x.device).manual_seed(42)
+            pos = torch.arange(length, device=x.device)
+            for index, block in enumerate(model.transformer.h):
+                cache = block.attn.method_cache
+                cache.allocate(x.new_empty(1, self.config.n_query_groups, 0, self.config.head_size), length)
+                for a in range(0, length, chunk):
+                    b = min(a + chunk, length)
+                    x[:, a:b] = block(x[:, a:b], model.cos[None, a:b], model.sin[None, a:b], None, pos[a:b], b)
+                cache.prefilling = False
+                k, v = balance.compress(cache.k, cache.v, rng)
+                cache.allocate(k, k.size(2) + self.reserve)
+                cache.append(k, v)
+                del k, v
+                cache.prefill_kept = cache.length
+            return model.lm_head(model.transformer.ln_f(x[:, lm_head_start:]))
+
+        def report_budget(self, samples):
+            target = row["kv_budget_bytes"]
+            peak = max((x["persistent_cache_bytes"] for x in samples), default=0)
+            dense = self.model.max_seq_length * self.config.n_layer * self.config.n_query_groups * 4 * self.config.head_size
+            self.cache_budget = dict(
+                method=NAME, allocation="weightedbw prefill x2 + uncompressed continuation", reference_logkv_bytes=target,
+                persistent_cache_bytes=peak, byte_scope="max request cache storage including capacity and method-specific buffers",
+                dense_cache_bytes=dense, dense_reference_window_tokens=self.model.max_seq_length,
+                target_compression_factor=dense / target, difference_from_reference_bytes=peak - target,
+                kv_byte_compression_factor=dense / peak if peak else None,
+                seed=42, rounds=2, block_width=256,
+            )
+            print(f"{NAME} max persistent allocation {peak} bytes, P3 target {target}", flush=True)
+
+    evaluator.LogKVLM = BaselineLM
+    evaluator.cache_compression_snapshot = snapshot
