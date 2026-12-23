@@ -3,12 +3,24 @@
 """KVzip reconstruction and uniform eviction, adapted from snu-mllab/KVzip@5d84729."""
 
 import math
+from functools import lru_cache
 
 import torch
 
 CHUNK = 2000
 OVERLAP = 8
 QUERY_BLOCK = 256
+
+
+@lru_cache(maxsize=1)
+def _prompts(tokenizer, dtype, device):
+    """Keep only the two constant reconstruction prefixes for the active tokenizer."""
+    def encode(text):
+        ids = tokenizer.encode(text, bos=False, eos=False)
+        return torch.as_tensor(ids, dtype=dtype, device=device).flatten()
+
+    return (encode("\n\nRepeat the previous context exactly."),
+            encode("\n\nRepeat the part of the previous context exactly, starting with "))
 
 
 def reconstruction(tokens: torch.Tensor, tokenizer) -> tuple[torch.Tensor, list[tuple[int, int, int, int]]]:
@@ -18,12 +30,7 @@ def reconstruction(tokens: torch.Tensor, tokenizer) -> tuple[torch.Tensor, list[
     if tokens.ndim != 1 or not tokens.numel():
         raise ValueError("KVzip requires a single nonempty document")
 
-    def encode(text):
-        ids = tokenizer.encode(text, bos=False, eos=False)
-        return torch.as_tensor(ids, dtype=tokens.dtype, device=tokens.device).flatten()
-
-    first = encode("\n\nRepeat the previous context exactly.")
-    rest = encode("\n\nRepeat the part of the previous context exactly, starting with ")
+    first, rest = _prompts(tokenizer, tokens.dtype, tokens.device)
     parts, spans = [], []
     i = 0
     for a in range(0, tokens.numel(), CHUNK):
@@ -46,17 +53,30 @@ def importance(q: torch.Tensor, context_k_slice: torch.Tensor, repeat_k: torch.T
     """Score a document chunk using the post-RoPE queries of its entire replay prompt and copy."""
     batch, groups, length, dim = context_k_slice.shape
     q = q.unflatten(1, (groups, -1))
-    keys = torch.cat((context_k_slice, repeat_k), dim=2).unsqueeze(2).transpose(-2, -1).contiguous()
-    positions = torch.arange(q.size(-2), device=q.device)
+    keys = torch.cat((context_k_slice, repeat_k), dim=2).transpose(-2, -1)
+    # On CPU, grouping BF16 rows removes the repeated K broadcast. Keep the original
+    # GEMM geometry on CUDA and for FP32, including the final partial tile.
+    group_rows = q.device.type == "cpu" and q.dtype == torch.bfloat16
+    if not group_rows:
+        keys = keys.unsqueeze(2).expand(-1, -1, q.size(2), -1, -1).contiguous()
+    positions = torch.arange(min(QUERY_BLOCK, q.size(-2)), device=q.device)
+    future = positions[None, :] > positions[:, None]
+    invalid = torch.finfo(q.dtype).min
     scores = q.new_zeros(batch, groups, length)
     for start in range(0, q.size(-2), QUERY_BLOCK):
-        rows = slice(start, start + QUERY_BLOCK)
-        logits = (q[..., rows, :] @ keys) / math.sqrt(dim)
-        future = positions[None, :] > positions[rows, None]
-        logits[..., length:].masked_fill_(future, torch.finfo(logits.dtype).min)
-        probs = logits.softmax(dim=-1)  # Keep the original model precision, including BF16.
-        scores = torch.maximum(scores, probs[..., :length].amax(dim=(-3, -2)))
-        del logits, probs
+        chunk = q[..., start:start + QUERY_BLOCK, :]
+        rows = chunk.size(-2)
+        logits = (chunk.flatten(2, 3) if group_rows else chunk) @ keys
+        logits = logits.view(batch, groups, -1, rows, keys.size(-1))
+        logits.div_(math.sqrt(dim))
+        # Earlier replay keys are visible, and all keys beyond this tile are future.
+        offset = length + start
+        logits[..., offset:offset + rows].masked_fill_(future[:rows, :rows], invalid)
+        if offset + rows < keys.size(-1):
+            logits[..., offset + rows:].fill_(invalid)
+        torch.softmax(logits, -1, out=logits)
+        torch.maximum(scores, logits[..., :length].amax(dim=(-3, -2)), out=scores)
+        del logits
     return scores
 
 

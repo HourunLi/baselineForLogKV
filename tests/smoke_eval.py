@@ -15,7 +15,7 @@ work = Path(temp.name)
 print(f"smoke directory {work}", flush=True)
 os.environ.update(HF_HOME=str(work / "hf"), HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1",
                   TRANSFORMERS_OFFLINE="1", TOKENIZERS_PARALLELISM="false", DISABLE_MULTIPROC="1",
-                  MPLCONFIGDIR=str(work / "mpl"), OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
+                  MPLCONFIGDIR=os.environ.get("MPLCONFIGDIR", str(work / "mpl")), OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
                   EVAL_OPTIONAL_TASKS="", MKL_NUM_THREADS="1")
 
 import torch
@@ -108,6 +108,9 @@ if "smoke_ll" in names:
     assert any("task=smoke_generate" in m["sample_id"] and m["generated_tokens"] > 0 for m in gen)
 compression = payload["kv_compression"]["samples"]
 assert len(compression) == len(names)
+coverage = payload["kv_compression"]["coverage_by_task"]
+assert coverage["smoke_turns"]["compressed_history"] == 1
+assert all("read_compressed_history" in x for x in compression)
 assert {m["task"] for m in compression} == set(names)
 assert all(len(m["input_sha256"]) == 64 and m["persistent_cache_bytes"] > 0 for m in compression)
 allocation = payload["cache_budget"]

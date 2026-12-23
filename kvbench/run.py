@@ -14,7 +14,7 @@ import yaml
 from ._vendor.niahlogkv import long_eval_plan as reference
 from .full_eval_data import configure_ppl_sources
 from .runtime import (configure_hf_environment, DEFAULT_HF_CACHE_BASE, check_evaluation_environment,
-                      file_sha256, runtime_environment)
+                      checkpoint_sha256, file_sha256, runtime_environment)
 from .budget import NAME, budget_plan, TURNS_ONLY
 
 BASELINE_ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +50,15 @@ def stages(args):
     return rows
 
 
+def select_checkpoint(evaluator, model, tokenizer, *, explicit):
+    """Match the pinned A6 Base export. Only --model may opt into a training directory."""
+    checkpoint = Path(evaluator._resolve_checkpoint_dir(model)) if explicit else Path(model)
+    if not (checkpoint / "lit_model.pth").is_file():
+        raise FileNotFoundError(f"Missing pinned weights: {checkpoint / 'lit_model.pth'}")
+    evaluator._probe_tokenizer_dir(str(checkpoint), tokenizer)
+    return checkpoint
+
+
 def run_stage(args, row, config, model, tokenizer, output):
     check_evaluation_environment()
     configure_hf_environment(os.getenv("BASELINE_HF_CACHE") or os.getenv("HF_HOME") or DEFAULT_HF_CACHE_BASE)
@@ -75,13 +84,14 @@ def run_stage(args, row, config, model, tokenizer, output):
     kwargs.update(log_kv_alpha_exact_tokens=0, log_kv_gamma_cue_tokens=0)
     contract = resolved = None
     if int(os.environ.get("RANK", "0")) == 0:
-        checkpoint = Path(evaluator._resolve_checkpoint_dir(model))
+        checkpoint = select_checkpoint(evaluator, model, tokenizer, explicit=args.model is not None)
         kwargs["checkpoint_dir"] = str(checkpoint)  # rank zero broadcasts this step inside eval.main
         binary = evaluator._checkpoint_file_for_loading(checkpoint / "lit_model.pth")
-        digest = file_sha256(binary)
+        digest = checkpoint_sha256(Path(binary))
         # Pin the selected step for this launch even if another checkpoint arrives later.
         record = dict(checkpoint_dir=str(checkpoint), binary=str(binary), lit_model_sha256=digest,
-                      weight_role=args.weight_role)
+                      weight_role=args.weight_role, tokenizer_dir=tokenizer,
+                      tokenizer_role="explicit" if args.tokenizer else "base")
         architecture = evaluator._config_for_evaluation(str(checkpoint), row["config_overrides"], config["arch_name"])
         if (architecture.n_layer, architecture.n_query_groups, architecture.head_size,
                 architecture.n_head, architecture.norm_qk) != (36, 8, 128, 32, True):
@@ -102,6 +112,8 @@ def run_stage(args, row, config, model, tokenizer, output):
                         cache={k: os.getenv(k) for k in ("HF_HOME", "HF_DATASETS_CACHE", "HF_HUB_CACHE",
                               "RULER_CACHE_DIR", "RULER_DATASET_CACHE_DIR", "RULER_LONG_SAMPLES", "LONG_PPL_DATA",
                               "LONG_PPL_BOOKS", "LONG_PPL_DOCS", "BABILONG_DIR", "BABILONG_DATASET", "LONGBENCH2_DIR", "INFINITEBENCH_DIR")},
+                        task_manifest_sha256=file_sha256(CONFIGS / "tasks.yaml"),
+                        experiment_yaml_sha256=file_sha256(args.config),
                         benchmark=kwargs["benchmark"], metadata=kwargs["metadata"], limit=kwargs["limit"],
                         max_seq_length=row["config_overrides"]["block_size"],
                         rope_adjustments=row["config_overrides"].get("rope_adjustments"))

@@ -1157,8 +1157,11 @@ class CausalSelfAttention(nn.Module):
         else:
             q_roped = apply_rope(q[..., :rope_n_elem], cos, sin)
             k_roped = apply_rope(k[..., :rope_n_elem], cos, sin)
-        q = torch.cat((q_roped, q[..., rope_n_elem:]), dim=-1)  # (B, nh_q, T, hs)
-        k = torch.cat((k_roped, k[..., rope_n_elem:]), dim=-1)  # (B, nh_k, T, hs)
+        if rope_n_elem == q.size(-1):  # Qwen3 rotates the whole head.
+            q, k = q_roped, k_roped
+        else:
+            q = torch.cat((q_roped, q[..., rope_n_elem:]), dim=-1)
+            k = torch.cat((k_roped, k[..., rope_n_elem:]), dim=-1)
 
         if input_pos is not None and hasattr(self, "method_cache"):
             y = self.method_cache(q, k, v)

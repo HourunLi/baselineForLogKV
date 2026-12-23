@@ -60,3 +60,43 @@ def test_full_budget_copies_only_used_storage():
     for x in (keys, values):
         assert torch.equal(x, k)
         assert x.untyped_storage().nbytes() == k.numel() * k.element_size()
+
+
+def test_replay_reuses_only_constant_prefixes():
+    class CountingTokenizer(Tokenizer):
+        calls = 0
+
+        def encode(self, text, bos, eos):
+            self.calls += 1
+            return super().encode(text, bos, eos)
+
+    tokenizer = CountingTokenizer()
+    first, _ = reconstruction(torch.arange(2002), tokenizer)
+    second, _ = reconstruction(torch.arange(2002) + 1, tokenizer)
+    assert tokenizer.calls == 2
+    assert first[-10:].tolist() == list(range(1992, 2002))
+    assert second[-10:].tolist() == list(range(1993, 2003))
+    other = CountingTokenizer()
+    reconstruction(torch.arange(2002), other)
+    assert other.calls == 2
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_bf16_replay_preserves_scores_and_eviction_across_tile_edges(device):
+    rng = torch.Generator().manual_seed(91)
+    q = torch.randn(1, 515, 8, 128, generator=rng, dtype=torch.bfloat16).to(device).transpose(1, 2)
+    k = torch.randn(1, 2, 1015, 128, generator=rng, dtype=torch.bfloat16).to(device)
+    ctx, replay = k[:, :, :500], k[:, :, 500:]
+    # Reference uses the previous per-tile broadcast, full mask, and out-of-place softmax.
+    positions = torch.arange(515, device=device)
+    keys = k.unsqueeze(2).transpose(-2, -1).contiguous()
+    expected = k.new_zeros(1, 2, 500)
+    for start in range(0, 515, 256):
+        sl = slice(start, start + 256)
+        logits = q.unflatten(1, (2, 4))[..., sl, :] @ keys / math.sqrt(128)
+        logits[..., 500:].masked_fill_(positions[None, :] > positions[sl, None], torch.finfo(k.dtype).min)
+        expected = torch.maximum(expected, logits.softmax(-1)[..., :500].amax((-3, -2)))
+    actual = importance(q, ctx, replay)
+    assert torch.equal(actual, expected)
+    assert torch.equal(evict(ctx, ctx, actual, 117)[0], evict(ctx, ctx, expected, 117)[0])

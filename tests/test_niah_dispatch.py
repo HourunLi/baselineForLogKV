@@ -84,6 +84,9 @@ def _driver(rank, url):
             data = [("1", "2"), ("1", "3"), ("1", "4 5"), ("6", "1")]
             assert model.loglikelihood([req("loglikelihood", a, i) for i, a in enumerate(data)]) == [
                 (v, False) for v in (2., 3., 9., 1.)]
+            # Separate and grouped hashing must identify each option independently.
+            choices = [m["input_sha256"] for m in lm.compression_metrics[-4:-2]]
+            assert choices[0] != choices[1]
             assert model.loglikelihood([]) == []
             text = ["3", "1 2 3 4 5", "8"]
             assert model.loglikelihood_rolling([req("loglikelihood_rolling", (t,), i)
@@ -105,3 +108,18 @@ def _driver(rank, url):
 def test_rank_zero_runs_harness_and_reassembles_all_outputs(tmp_path):
     pytest.importorskip("lm_eval")
     torch.multiprocessing.spawn(_driver, args=((tmp_path / "rdzv").as_uri(),), nprocs=2)
+
+
+def test_reuse_adjacent_context_only():
+    calls = []
+
+    def encode(text, bos=True):
+        if bos:
+            calls.append(text)
+        return _encode(text, bos)
+
+    lm = SimpleNamespace(max_length=1024, tokenizer=SimpleNamespace(encode=encode))
+    jobs = [SimpleNamespace(args=(str(i), "1 2")) for i in (4, 4, 7, 4)]
+    packet, = request_batches(lm, "loglikelihood", jobs, 1)
+    assert calls == ["4", "7", "4"]
+    assert [j.args[0][-1] for j in packet[0]] == [4, 4, 7, 4]

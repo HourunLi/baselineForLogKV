@@ -16,7 +16,9 @@ def snapshot(model, processed_tokens):
     allocated = sum(c.allocated_bytes for c in caches)
     dense = lanes * processed_tokens
     dense_bytes = dense * 4 * model.config.head_size
+    first_read = min((c.first_compressed_read for c in caches if c.first_compressed_read is not None), default=None)
     return _with_ratios(dict(
+        first_compressed_read=first_read,
         processed_tokens=processed_tokens, layer_group_count=lanes, retained_slots=slots,
         dense_slots=dense,
         persistent_cache_bytes=allocated, dense_live_bytes=dense_bytes,
@@ -32,13 +34,14 @@ def causal(q, k, v):
         y = flash_attn_func(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), causal=True)
         return y.transpose(1, 2)
     rows, length = q.size(2), k.size(2)
-    mask = torch.ones(rows, length, device=q.device, dtype=torch.bool).tril_(length - rows)
+    mask = None if rows == 1 else torch.ones(rows, length, device=q.device, dtype=torch.bool).tril_(length - rows)
     return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
 
 
 class LayerCache:
     def reset(self):
         self.k = self.v = None
+        self.first_compressed_read = None
         self.length = self.processed_tokens = self.prefill_kept = 0
         self.replay = None
         self.replay_tokens = 0
@@ -68,6 +71,8 @@ class LayerCache:
             self.length = self.processed_tokens
             self.replay_tokens += q.size(2)
             return result
+        if self.first_compressed_read is None and self.processed_tokens > self.length:
+            self.first_compressed_read = self.processed_tokens
         self.processed_tokens += k.size(2)
         self.append(k, v)
         keys, values = self.k[:, :, :self.length], self.v[:, :, :self.length]
@@ -78,6 +83,7 @@ def install_backend(evaluator, row, provenance):
     class BaselineLM(evaluator.LogKVLM):
         baseline_provenance = dict(provenance, model_backend=NAME)
         turn_reserve = row["turn_reserve"]
+        full_prompt_prefill = True
 
         def _prefill_chunk(self):
             return 4096
@@ -130,7 +136,12 @@ def install_backend(evaluator, row, provenance):
                 cache.allocate(x.new_empty(1, self.config.n_query_groups, 0, self.config.head_size), end)
                 for a in range(0, length, chunk):
                     b = min(a + chunk, length)
-                    x[:, a:b] = block(x[:, a:b], model.cos[None, a:b], model.sin[None, a:b], None, pos[a:b], b)
+                    out = block(x[:, a:b], model.cos[None, a:b], model.sin[None, a:b], None, pos[a:b], b)
+                    if length <= chunk:
+                        x = out
+                    else:
+                        x[:, a:b] = out
+                    del out
                 cache.scores = x.new_empty(1, self.config.n_query_groups, length)
                 for a, b, i, j in spans:
                     cache.replay = (a, b)
