@@ -1,4 +1,4 @@
-"""H2O local PPL selections must match the shared JSON and the original scan order."""
+"""BASELINE local PPL selections must match the shared JSON and the original scan order."""
 import errno
 import json
 import zipfile
@@ -9,7 +9,7 @@ pytest.importorskip("datasets")
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from h2okv._vendor.niahlogkv.eval_tasks.long_ppl import long_ppl_utils as ppl
+from kvbench._vendor.niahlogkv.eval_tasks.long_ppl import long_ppl_utils as ppl
 
 
 class Tokenizer:
@@ -31,7 +31,7 @@ def source(tmp_path, monkeypatch):
     monkeypatch.setenv("LONG_PPL_DOCS", "2")
     monkeypatch.setenv("LONG_PPL_CONCAT", "0")
     monkeypatch.setenv("LONG_PPL_CACHE", str(tmp_path))
-    monkeypatch.setenv("H2O_PPL_SCRATCH", str(scratch))
+    monkeypatch.setenv("BASELINE_PPL_SCRATCH", str(scratch))
     monkeypatch.setattr(ppl, "_tokenizer", lambda kwargs: ("tiny", Tokenizer()))
     return path
 
@@ -104,5 +104,5 @@ def test_no_eligible_document_publishes_nothing(source, monkeypatch):
     with pytest.raises(ValueError, match="LONG_PPL_CONCAT"):
         ppl._documents({}, 6)
     assert not list((source.parent / "scratch").iterdir())
-    monkeypatch.delenv("H2O_PPL_SCRATCH")
+    monkeypatch.delenv("BASELINE_PPL_SCRATCH")
     assert ppl._documents({}, 5) == [list(b"short")]
