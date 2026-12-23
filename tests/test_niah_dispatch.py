@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from h2okv._vendor.niahlogkv.request_batches import request_batches
+from kvbench._vendor.niahlogkv.request_batches import request_batches
 
 
 def _encode(text, bos=True):
@@ -37,7 +37,7 @@ def test_payload_limit_uses_untruncated_token_bytes():
 
 def _driver(rank, url):
     from lm_eval.api.instance import Instance
-    from h2okv._vendor.niahlogkv import eval as ev
+    from kvbench._vendor.niahlogkv import eval as ev
 
     dist.init_process_group("gloo", init_method=url, rank=rank, world_size=2, timeout=timedelta(seconds=60))
     try:
@@ -46,7 +46,7 @@ def _driver(rank, url):
         lm.process_group = dist.group.WORLD
         lm.model = SimpleNamespace(max_seq_length=5)
         lm.tokenizer = SimpleNamespace(encode=_encode if rank == 0 else None, bos_id=100)
-        lm.baseline_provenance = {"model_backend": "h2o"}
+        lm.baseline_provenance = {"model_backend": "baseline"}
         lm.compression_metrics, lm.gen_metrics, lm.ppl_metrics = [], [], []
 
         def score(ctx, cont, *, choices=None, **kw):
