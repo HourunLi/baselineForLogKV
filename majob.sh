@@ -1,54 +1,20 @@
 #!/usr/bin/env bash
-# Training-platform entry point: run once per node. At 32K (the default) it evaluates the main suite, then
-# NIAH; with a 64K / 128K config (context: in the YAML) the long suite, then RULER. A failed stage stops the job.
+# Once per ModelArts node, with the same YAML on every node.
 set -eo pipefail
 cd "$(dirname "$0")"
-
-usage="Usage: bash majob.sh [configs/qwen3_1.7b_32k_h2o.yaml] [evaluation options, e.g. --limit 4 --output DIR]"
-if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-    echo "$usage"
-    echo "For the full Qwen3-8B H2O evaluation (32K through 1M): bash majob.sh configs/niah/qwen8b.yaml"
-    echo "Runs configs/eval_suites.yaml: main (47 entries), then NIAH (3 entries, 32768 only);"
-    echo "Use --context 64k, 128k, 256k, 512k or 1m to run the long and RULER suites at that length."
-    echo "Default environment: conda torch218; set H2O_PYTHON to use an existing interpreter."
-    exit 0
+if [[ $# == 0 ]]; then
+    echo 'Usage: bash majob.sh configs/cascadingkv_8b.yaml [--main | --lengths 128k] [--print-config]' >&2
+    exit 2
 fi
-FULL_PROTOCOL=0
-if [[ $# -gt 0 && -f "$1" ]] && grep -Eq '^protocol:[[:space:]]+niahlogkv' "$1"; then
-    FULL_PROTOCOL=1
-    set -- --config "$@"
-fi
-CONFIG_FILE=configs/qwen3_1.7b_32k_h2o.yaml
-if [[ $# -gt 0 && "$1" != -* ]]; then
-    CONFIG_FILE=$1
-    shift
-fi
-[[ -f "$CONFIG_FILE" ]] || { echo "Missing evaluation YAML: $CONFIG_FILE" >&2; exit 2; }
-# The formal protocol fixes tasks, NIAH lengths, window and offline data; only the
-# method, budget, output and a debugging --limit may be chosen here.
-for arg in "$@"; do
-    if (( FULL_PROTOCOL )); then break; fi
-    case "$arg" in
-        --suite|--suite=*|--tasks|--tasks=*|--eval-suites|--eval-suites=*|--include-path|--include-path=*|\
-        --ruler-lengths|--ruler-lengths=*|--ruler-pretrained|--ruler-pretrained=*|\
-        --max-seq-length|--max-seq-length=*|--print-config)
-            echo "majob.sh runs the fixed suites of the config's context; $arg is not allowed here." >&2
-            echo "Use scripts/evaluate.sh for selected tasks or diagnostics." >&2
-            exit 2 ;;
-    esac
-done
-
 # Conda activation scripts may read unset variables; enable nounset afterwards.
-if [[ -z "${H2O_PYTHON:-}" ]]; then
-    source /home/ma-user/anaconda3/bin/activate "${H2O_CONDA_ENV:-torch218}"
-    H2O_PYTHON=$(python -c 'import sys; print(sys.executable)')
+if [[ -z "${BASELINE_PYTHON:-}" ]]; then
+    source /home/ma-user/anaconda3/bin/activate "${BASELINE_CONDA_ENV:-torch218}"
+    BASELINE_PYTHON=$(python -c 'import sys; print(sys.executable)')
 fi
 set -u
-if (( FULL_PROTOCOL )); then
-    for arg in "$@"; do
-        if [[ "$arg" == --print-config ]]; then exec "$H2O_PYTHON" -m h2okv.niah "$@"; fi
-    done
-fi
+for arg in "$@"; do
+    if [[ "$arg" == --print-config || "$arg" == --help ]]; then exec "$BASELINE_PYTHON" -m kvbench.run "$@"; fi
+done
 # Runtime settings of SemanticLogKV's eval.sh/majob.sh (commit 4fd97c7) on this platform. A training job's
 # default LD_LIBRARY_PATH can reach an older libcuda first; torch218's cu128 build needs these libraries first.
 # Its NVTE_*/CUDNN_PATH settings serve Transformer Engine, which this project does not use.
@@ -78,8 +44,8 @@ except Exception as exc:
              f"LD_LIBRARY_PATH={paths}")
 print(torch.cuda.device_count())
 '
-VISIBLE_GPUS=$("$H2O_PYTHON" -c "$CUDA_PROBE")
-[[ "$VISIBLE_GPUS" =~ ^[1-9][0-9]*$ ]] || { echo "No CUDA device is visible to $H2O_PYTHON" >&2; exit 2; }
+VISIBLE_GPUS=$("$BASELINE_PYTHON" -c "$CUDA_PROBE")
+[[ "$VISIBLE_GPUS" =~ ^[1-9][0-9]*$ ]] || { echo "No CUDA device is visible to $BASELINE_PYTHON" >&2; exit 2; }
 GPUS_PER_NODE=${MA_NUM_GPUS:-${NPROC_PER_NODE:-${LOCAL_WORLD_SIZE:-$VISIBLE_GPUS}}}
 NUM_NODES=${MA_NUM_HOSTS:-${GROUP_WORLD_SIZE:-1}}
 NODE_RANK=${VC_TASK_INDEX:-${NODE_RANK:-${GROUP_RANK:-0}}}
@@ -114,41 +80,6 @@ export KV_BASELINE_EXPECTED_WORLD_SIZE=$((NUM_NODES * GPUS_PER_NODE))
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 export NCCL_IB_TIMEOUT=${NCCL_IB_TIMEOUT:-22}
 
-if (( FULL_PROTOCOL )); then
-    export NPROC_PER_NODE="$GPUS_PER_NODE" MASTER_ADDR NODE_RANK EVAL_MASTER_PORT
-    export LITGPT_EXPECTED_WORLD_SIZE="$KV_BASELINE_EXPECTED_WORLD_SIZE"
-    exec "$H2O_PYTHON" -m h2okv.niah "$@"
-fi
-
-# The YAML's top-level context: key (32k when absent) picks the stages.
-CONTEXT=$(sed -n -E 's/^context:[[:space:]]*["'"'"']?([0-9a-z]+)["'"'"']?[[:space:]]*(#.*)?$/\1/p' "$CONFIG_FILE" | tail -n 1)
-CONTEXT=${CONTEXT:-32k}
-previous=
-for arg in "$@"; do
-    [[ "$previous" != --context ]] || CONTEXT=$arg
-    [[ "$arg" != --context=* ]] || CONTEXT=${arg#--context=}
-    previous=$arg
-done
-case "$CONTEXT" in
-    32k) SUITES=(main niah) ;;
-    64k|128k|256k|512k|1m) SUITES=(long ruler) ;;
-    *) echo "Unknown context '$CONTEXT' in $CONFIG_FILE (32k, 64k, 128k, 256k, 512k or 1m)" >&2; exit 2 ;;
-esac
-
-echo "Python=$H2O_PYTHON node=$NODE_RANK/$NUM_NODES GPUs/node=$GPUS_PER_NODE (visible $VISIBLE_GPUS) world_size=$KV_BASELINE_EXPECTED_WORLD_SIZE"
-echo "Context $CONTEXT: suites ${SUITES[*]}"
-for suite in "${SUITES[@]}"; do
-    if (( NUM_NODES == 1 )); then
-        # A fixed port may already be taken on the node; standalone rendezvous binds a free one.
-        rendezvous=(--standalone)
-        echo "Evaluating suite '$suite' on one node (free local port) using $CONFIG_FILE"
-    else
-        port=$EVAL_MASTER_PORT
-        [[ "$suite" != "${SUITES[1]}" ]] || port=$NIAH_MASTER_PORT
-        rendezvous=(--nnodes "$NUM_NODES" --node_rank "$NODE_RANK" --master_addr "$MASTER_ADDR" --master_port "$port")
-        echo "Evaluating suite '$suite' at $MASTER_ADDR:$port using $CONFIG_FILE"
-    fi
-    # set -e stops here when a stage fails, so the second stage never runs after a failed first one.
-    "$H2O_PYTHON" -m torch.distributed.run "${rendezvous[@]}" --nproc_per_node "$GPUS_PER_NODE" \
-        -m h2okv.evaluate --config "$CONFIG_FILE" --suite "$suite" "$@"
-done
+export NPROC_PER_NODE="$GPUS_PER_NODE" MASTER_ADDR NODE_RANK EVAL_MASTER_PORT
+export LITGPT_EXPECTED_WORLD_SIZE="$KV_BASELINE_EXPECTED_WORLD_SIZE"
+exec "$BASELINE_PYTHON" -m kvbench.run "$@"
