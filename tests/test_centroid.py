@@ -65,3 +65,44 @@ def test_too_small_budget_is_not_silently_exceeded():
     k = torch.ones(1, 1, 96, 8)
     with pytest.raises(ValueError, match="cannot reach"):
         compress(k, k, 80)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_batched_writes_match_individual_heads(dtype):
+    # Includes a short final block, odd tail, repeated merges and strided output slices.
+    rng = torch.Generator().manual_seed(35)
+    k, v = torch.randn(2, 1, 579, 3, 16, generator=rng, dtype=dtype).transpose(2, 3)
+    all_k, all_v = compress(k, v, 192)
+    for head in range(k.size(1)):
+        sl = slice(head, head + 1)
+        keys, values = compress(k[:, sl], v[:, sl], 192)
+        assert torch.equal(all_k[:, sl], keys)
+        assert torch.equal(all_v[:, sl], values)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA + flash-attn"))])
+def test_bf16_centroid_gqa_continuation(device):
+    from kvbench.adapter import LayerCache
+
+    # Only the last block has a positive match, so the retained pair is unambiguous.
+    k = torch.zeros(1, 8, 338, 128, device=device, dtype=torch.bfloat16)
+    k[..., ::2, 0] = -1
+    k[..., 1::2, 1] = 1
+    k[..., 272:274, 0] = 1
+    k[..., 272:274, 1] = 0
+    v = torch.randn_like(k)
+    keys, values = compress(k, v, 337)
+    assert torch.equal(keys[..., -65, :], k[..., 272, :])
+    assert torch.equal(values[..., -65, :], (v[..., 272, :] + v[..., 273, :]) / 2)
+    cache = LayerCache()
+    cache.reset()
+    cache.allocate(k, 339)
+    cache.append(keys, values)
+    cache.processed_tokens = 338
+    q = torch.zeros(1, 32, 2, 128, device=device, dtype=k.dtype)
+    out = cache(q, k[..., :2, :], v[..., :2, :])
+    sums = values.float().sum(2, keepdim=True) + v[..., :2, :].float().cumsum(2)
+    expected = sums / torch.tensor([338, 339], device=device).view(1, 1, 2, 1)
+    torch.testing.assert_close(out.float(), expected.repeat_interleave(4, 1), atol=.002, rtol=.01)
+    assert cache.first_compressed_read == 338

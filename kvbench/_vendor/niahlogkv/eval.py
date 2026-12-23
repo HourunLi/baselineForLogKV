@@ -341,6 +341,7 @@ def _wait_all_ranks(stage: str) -> float:
     timeout_s = _env_int("LOGKV_EVAL_SYNC_TIMEOUT_S", 7200)
     t0 = time.perf_counter()
     next_report = heartbeat_s
+    delay = 0.01
     while store.add(key, 0) < world:
         waited = time.perf_counter() - t0
         timed_out = 0 < timeout_s <= waited
@@ -351,7 +352,8 @@ def _wait_all_ranks(stage: str) -> float:
                 raise RuntimeError(f"{message}（超过 LOGKV_EVAL_SYNC_TIMEOUT_S={timeout_s}）")
             print(f"⏳ {message}", flush=True)
             next_report += heartbeat_s
-        time.sleep(1.0)
+        time.sleep(delay)
+        delay = min(delay * 2, 1.)
     return time.perf_counter() - t0
 
 
@@ -996,8 +998,10 @@ def _score_continuation_logits(logits, targets):
         target = targets[i:i + 1024]
         log_probs = torch.log_softmax(block, dim=-1)
         total_logprob += log_probs.gather(dim=-1, index=target.unsqueeze(-1)).sum().item()
+        del log_probs
         if is_greedy:
             is_greedy = bool((block.argmax(dim=-1) == target).all().item())
+        del block
     return total_logprob, is_greedy
 
 
@@ -1077,55 +1081,11 @@ def _coerce_yaml_sci_floats(cfg: dict) -> dict:
 # ==========================================
 
 def _probe_tokenizer_dir(checkpoint_dir: str, tokenizer_dir: str | None) -> Path:
-    """Resolve a directory that actually holds tokenizer.json / tokenizer.model.
-
-    The training save dir normally receives a copy of the tokenizer files
-    (demo.py copies them next to lit_model.pth), but older checkpoints,
-    interrupted runs, or ``save_ckpt: false`` leave it without one. litgpt's
-    ``Tokenizer`` then raises a bare ``NotImplementedError``, so resolve the
-    directory up front and fail with an actionable message instead.
-
-    Search order:
-      1. explicit ``tokenizer_dir`` (CLI/YAML),
-      2. ``checkpoint_dir`` itself,
-      3. the base model dir recorded in ``model_config.yaml``
-         (demo.py convention: checkpoints/<hf org>/<hf name>).
-
-    仅供 ``_find_tokenizer_dir`` 在 rank 0 上调用 —— 探测结果由 rank 0 广播，
-    不要在各 rank 上分别调用（分支不一致会挂死，见文件顶部的分布式约定）。
-    """
-    candidates: list[tuple[str, Path]] = []
-    if tokenizer_dir is not None:
-        candidates.append(("--tokenizer_dir", Path(tokenizer_dir)))
-    candidates.append(("checkpoint_dir", Path(checkpoint_dir)))
-
-    cfg_path = Path(checkpoint_dir) / "model_config.yaml"
-    if cfg_path.is_file():
-        try:
-            with open(cfg_path, encoding="utf-8") as f:
-                cfg = yaml.safe_load(f) or {}
-            hf = cfg.get("hf_config") or {}
-            if hf.get("org") and hf.get("name"):
-                candidates.append(
-                    ("base checkpoint (from model_config.yaml)",
-                     Path("checkpoints") / hf["org"] / hf["name"])
-                )
-        except Exception as e:  # noqa: BLE001 — fallback probing only
-            print(f"[eval] WARNING: could not read {cfg_path} for tokenizer fallback: {e}")
-
-    for label, d in candidates:
-        if (d / "tokenizer.json").is_file() or (d / "tokenizer.model").is_file():
-            return d
-
-    tried = "\n".join(f"  - {label}: {d.resolve()}" for label, d in candidates)
-    raise FileNotFoundError(
-        "No tokenizer.json / tokenizer.model found. Searched:\n"
-        f"{tried}\n"
-        "Fix: pass --tokenizer_dir <dir containing the tokenizer files>, or copy "
-        "the base model's tokenizer files into the checkpoint dir. Note that a "
-        "training run with `save_ckpt: false` writes NO checkpoint (no weights, "
-        "no tokenizer) — the train->eval pipeline requires `save_ckpt: true`."
-    )
+    """The tokenizer recorded in the comparison contract must actually be used."""
+    directory = Path(tokenizer_dir if tokenizer_dir is not None else checkpoint_dir)
+    if not any((directory / f).is_file() for f in ("tokenizer.json", "tokenizer.model")):
+        raise FileNotFoundError(f"Missing tokenizer.json or tokenizer.model in pinned directory {directory}")
+    return directory
 
 
 def _find_tokenizer_dir(checkpoint_dir: str, tokenizer_dir: str | None, group=None) -> Path:
@@ -1208,6 +1168,7 @@ def summarize_inference_metrics(gen_metrics: list[dict], ppl_metrics: list[dict]
         },
         "scoring": {
             "requests": len(ppl_metrics),
+            "full_prefill_only_requests": sum(row.get("full_prefill_only", False) for row in ppl_metrics),
             "shared_choice_reuses": sum(row.get("choice_index", 0) > 0 for row in ppl_metrics),
             "input_tokens": forward_tokens,
             "forward_time_s": forward_time,
@@ -1644,12 +1605,18 @@ class LogKVLM(LM):
                 # Keep every turn/window/choice with its original request, including on rank zero.
                 rows = metrics[m:]
                 parts = job.args[0] if kind == "generate_until" else job.args
-                digest = hashlib.sha256()
-                for part in parts:
+                # Hash each logical option exactly as if it ran separately. The shared prefix
+                # is hashed once. These IDs precede the evaluator's left-truncation step.
+                base = hashlib.sha256()
+                for part in (parts[:1] if job.count > 1 else parts):
                     ids = np.asarray(part, dtype="<i8")
-                    digest.update(ids.size.to_bytes(8, "little"))
-                    digest.update(ids)
+                    base.update(ids.size.to_bytes(8, "little"))
+                    base.update(ids)
                 for option, record in enumerate(compression[c:]):
+                    digest = base
+                    if job.count > 1:
+                        digest = base.copy()
+                        digest.update(np.asarray((1, parts[1][option]), dtype="<i8"))
                     record.update(task=job.task, request_index=job.index + (option if job.count > 1 else 0),
                                   input_sha256=digest.hexdigest(), shared_choices=job.count)
                 local.append((job.index, values, rows, compression[c:]))
@@ -1716,7 +1683,8 @@ class LogKVLM(LM):
                              input_pos_maxp1=start + b, lm_head_start=first)
             if b > lm_head_start:
                 kept.append(out)
-        return torch.cat(kept, dim=1)
+        # A context-only Turns pass can deliberately request no vocabulary logits.
+        return torch.cat(kept, dim=1) if kept else out
 
     def _generate_chunked(self, prompt, max_returned_tokens, temperature, top_k, top_p, *, timing=None):
         """litgpt's generate for a prompt prefilled in chunks (_forward): the same tokens, the prompt included and
@@ -1729,9 +1697,10 @@ class LogKVLM(LM):
             generation_start = time.perf_counter()
         eos, out = self.tokenizer.eos_id, [prompt]
         logits, pos = self._forward(prompt, 0, prompt.numel() - 1), int(prompt.numel())
+        positions = torch.arange(pos, max_returned_tokens, device=self._device)
         for step in range(max_returned_tokens - pos):
             if step:
-                logits = self.model(token.view(1, 1), input_pos=torch.tensor([pos], device=self._device),
+                logits = self.model(token.view(1, 1), input_pos=positions[step - 1:step],
                                     input_pos_maxp1=pos + 1, lm_head_start=0)
                 pos += 1
             token = sample(logits, temperature=temperature, top_k=top_k, top_p=top_p).to(dtype=torch.int64)
@@ -1783,6 +1752,10 @@ class LogKVLM(LM):
         inps = torch.as_tensor(np.concatenate((ctx_enc, cont_enc)), dtype=torch.long, device=self._device)[None]
         seq_len = inps.size(1)
         ctx_len = len(ctx_enc)
+        # A single label is fully scored by the final context row on dense-prefill methods.
+        # Keep the configured reservation, but do not run an unused one-token second pass.
+        prompt_only = len(cont_enc) == 1 and self.full_prompt_prefill
+        forwarded = seq_len - int(prompt_only)
 
         with torch.no_grad():
             # Score through whichever eval cache was selected. In LogKV mode,
@@ -1798,14 +1771,19 @@ class LogKVLM(LM):
                 else:
                     t0 = time.perf_counter()
                     # Only the scoring span needs logits.
-                    logits = self.score_forward(inps[0], ctx_len)
+                    if prompt_only:
+                        self.reserve = 1
+                        logits = self._forward(inps[0, :ctx_len], 0, ctx_len - 1)
+                    else:
+                        logits = self.score_forward(inps[0], ctx_len)
                     _synchronize_inference_device(self._device)
                     forward_time = time.perf_counter() - t0
                 peak_memory = _inference_peak_memory(self._device)
                 self.compression_metrics.append({
                     "request_type": request_type, "rank": _global_rank(),
                     "context_len": ctx_len, "cont_len": len(cont_enc),
-                    **cache_compression_snapshot(self.model, seq_len),
+                    "full_prefill_only": prompt_only,
+                    **cache_compression_snapshot(self.model, forwarded),
                 })
             finally:
                 # In-place state reset (defensive: the next request resets again
@@ -1814,11 +1792,12 @@ class LogKVLM(LM):
 
         self.ppl_metrics.append({
             "rank": _global_rank(), "request_type": request_type,
-            "total_seq_len": seq_len, "context_len": ctx_len,
+            "total_seq_len": seq_len, "context_len": ctx_len, "forwarded_tokens": forwarded,
+            "full_prefill_only": prompt_only,
             "cont_len": len(cont_enc),
             "forward_time_s": forward_time,
             "forward_time_ms": forward_time * 1000,
-            "forward_tokens_per_sec": seq_len / forward_time if forward_time > 0 else None,
+            "forward_tokens_per_sec": forwarded / forward_time if forward_time > 0 else None,
             **peak_memory,
         })
 
@@ -1830,14 +1809,14 @@ class LogKVLM(LM):
         # predict the continuation tokens.
         cont_logits = logits[0, : len(cont_enc)]
         if choices is not None:
-            # Keep the original forward shape. The causal row before the answer cannot see its ID.
+            # The final context row is causal and cannot see the answer ID.
             block = cont_logits.float()
             targets = torch.tensor(choices, dtype=torch.long, device=self._device)
             scores = torch.log_softmax(block, dim=-1)[0, targets]
             greedy = block.argmax(dim=-1) == targets
             # Cache lengths depend only on length. Charge the shared call to the first option.
             first = self.ppl_metrics[-1]
-            first.update(shared_choices=len(choices), choice_index=0, forwarded_tokens=seq_len)
+            first.update(shared_choices=len(choices), choice_index=0)
             for i in range(1, len(choices)):
                 self.compression_metrics.append(self.compression_metrics[-1].copy())
                 self.ppl_metrics.append(dict(first, choice_index=i, forwarded_tokens=0,
@@ -1939,8 +1918,9 @@ class LogKVLM(LM):
             try:
                 for turn_index, question in enumerate(asked, start=1):
                     # The previous answer's last token has not been forwarded yet: it leads this chunk.
-                    pending = torch.cat([pending, question])
-                    prompt_len = int(pending.numel())
+                    prompt_len = int(pending.numel() + question.numel())
+                    if turn_index > 1:
+                        pending = torch.cat([pending, question])
                     answer = []
                     _synchronize_inference_device(self._device)
                     _reset_inference_peak_memory(self._device)
@@ -1951,19 +1931,19 @@ class LogKVLM(LM):
                         self.reserve = self.turn_reserve
                         if sum(q.numel() for q in asked) + len(asked) * max_new_tokens > self.reserve:
                             raise ValueError("Turns exceed the reserved interaction budget")
-                        self._forward(pending[:context_len], 0, context_len - 1)
-                        pending, pos = pending[context_len:], context_len
+                        self._forward(pending, 0, context_len)
+                        pending, pos = question, context_len
                     for step in range(max_new_tokens):
                         T = pending.numel()
                         logits = self._forward(pending, pos, T - 1)
                         pos += T
-                        token = int(logits[0, -1].argmax())
+                        pending = logits[0, -1].argmax().view(1)
+                        token = int(pending[0])
                         # Reading the sampled token synchronizes the device, as in _generate_chunked.
                         total_time_s = time.perf_counter() - generation_start
                         if step == 0:
                             prefill_time_s = total_time_s
                         answer.append(token)
-                        pending = torch.tensor([token], device=self._device, dtype=torch.long)
                         if token in stops:
                             break
                     _synchronize_inference_device(self._device)
@@ -2126,6 +2106,24 @@ class LogKVLM(LM):
     def device(self): return self._device
     def tok_encode(self, string): return self.tokenizer.encode(string).tolist()
     def tok_decode(self, tokens): return self.tokenizer.decode(torch.tensor(tokens))
+
+
+def _compression_coverage(samples):
+    """Logical requests with at least one scored or generated row reading compacted history."""
+    counts = {}
+    for record in samples:
+        task = counts.setdefault(record["task"], dict(requests=0, compressed_history=0, full_prefill_only=0))
+        task["requests"] += 1
+        task["full_prefill_only"] += int(record.get("full_prefill_only", False))
+        first = record["first_compressed_read"]
+        # The last teacher-forced input does not predict a scored target.
+        stop = record["processed_tokens"]
+        if "cont_len" in record:
+            stop = record["context_len"] + record["cont_len"] - 1
+        record["read_compressed_history"] = first is not None and first < stop
+        task["compressed_history"] += int(record["read_compressed_history"])
+    return counts
+
 
 def _run_harness(lm, benchmark, metadata, limit):
     """Rank zero owns the harness and all documents. Workers run only the dispatched model calls."""
@@ -2534,7 +2532,8 @@ def main(
                 eval_group = dist.new_group(backend="gloo", timeout=timedelta(hours=12))
                 eval_group_owned_here = True
             _hb("评测 Gloo 通信组就绪（CPU 对象通信，超时 12 小时）")
-        checkpoint_dir = _resolve_checkpoint_dir(checkpoint_dir, group=eval_group)
+        # run_stage already resolved and fingerprinted the export on rank zero.
+        checkpoint_dir = _broadcast_obj(checkpoint_dir, group=eval_group)
 
         lm_model = LogKVLM(
             checkpoint_dir,
@@ -2641,6 +2640,7 @@ def main(
                 "measurement_point": "request_end_before_cache_reset",
                 "slot_definition": "live KV pairs across layers and groups, excluding padding and workspace",
                 "summary": compression_summary,
+                "coverage_by_task": _compression_coverage(compression_samples),
                 "by_request_type": {
                     kind: summarize_compression([row for row in compression_samples if row["request_type"] == kind])
                     for kind in sorted({row["request_type"] for row in compression_samples})
@@ -2649,7 +2649,7 @@ def main(
             }
             if compression_summary["request_count"]:
                 print(
-                    f"🧮 KV 槽位压缩（全部 rank，{compression_summary['request_count']} 次调用，结束时快照）: "
+                    f"🧮 KV 槽位压缩（全部 rank，{compression_summary['request_count']} 条逻辑请求，结束时快照）: "
                     f"保留比例 {compression_summary['kv_retention_ratio']:.2%}，"
                     f"节省比例 {compression_summary['kv_saving_ratio']:.2%}，"
                     f"压缩倍数 {compression_summary['kv_compression_factor']:.2f}x",
@@ -2796,7 +2796,7 @@ def main(
                             gen_df.to_excel(writer, sheet_name="generate_until", index=False)
                             # 按 prompt 长度分桶统计
                             gen_df["prompt_bucket"] = pd.cut(gen_df["prompt_len"],
-                                bins=[0, 1024, 4096, 8192, 16384, 32768, 999999],
+                                bins=[0, 1024, 4096, 8192, 16384, 32768, float("inf")],
                                 labels=["0-1K", "1K-4K", "4K-8K", "8K-16K", "16K-32K", "32K+"])
                             summary = pd.DataFrame([
                                 {"prompt_bucket": str(bucket), **summarize_inference_metrics(

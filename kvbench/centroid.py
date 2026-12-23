@@ -23,10 +23,12 @@ def _match(keys, remove):
             score, index = sim.max(-1)
             scores.append(score.flatten(-2))
             indices.append(index.flatten(-2))
-    order = torch.cat(scores, -1).sort(descending=True).indices
+    scores = scores[0] if len(scores) == 1 else torch.cat(scores, -1)
+    indices = indices[0] if len(indices) == 1 else torch.cat(indices, -1)
+    order = scores.sort(descending=True).indices
     src, kept = order[..., :remove], order[..., remove:]
     width = BLOCK // 2
-    dst = (src // width) * width + torch.cat(indices, -1).gather(-1, src)
+    dst = (src // width) * width + indices.gather(-1, src)
     return src.unsqueeze(-1), dst.unsqueeze(-1), kept.unsqueeze(-1)
 
 
@@ -50,13 +52,28 @@ def _compress_heads(k, v, capacity):
         def merge(x):
             mid = x[..., middle, :]
             a, b = mid[..., ::2, :], mid[..., 1::2, :]
-            source = a.gather(-2, src.expand(*src.shape[:-1], x.size(-1))).mul_(mass)
-            centers = (b * odd).scatter_reduce_(-2, dst.expand_as(source), source, reduce="sum")
-            unmerged = a.gather(-2, kept.expand(*kept.shape[:-1], x.size(-1)))
-            return torch.cat((x[..., :SINK, :], unmerged, centers.div_(merged), x[..., -recent:, :]), -2)
+            # Write each region once. Materializing two arrays and concatenating
+            # them copies the entire retained prefix on every round.
+            result = x.new_empty(*x.shape[:-2], length - remove, x.size(-1))
+            split = SINK + kept.size(-2)
+            result[..., :SINK, :].copy_(x[..., :SINK, :])
+            result[..., -recent:, :].copy_(x[..., -recent:, :])
+            unmerged = result[..., SINK:split, :]
+            torch.gather(a, -2, kept.expand_as(unmerged), out=unmerged)
+            centers = result[..., split:-recent, :]
+            source = a.gather(-2, src.expand(*src.shape[:-1], x.size(-1)))
+            if step:
+                source.mul_(mass)
+                torch.mul(b, odd, out=centers)
+            else:
+                centers.copy_(b)  # Unit weights in the first round.
+            centers.scatter_reduce_(-2, dst.expand_as(source), source, reduce="sum")
+            centers.div_(merged)
+            return result
 
         k, v = merge(k), merge(v)
-        count = torch.cat((count[..., :SINK, :], even.gather(-2, kept), merged, count[..., -recent:, :]), -2)
+        if k.size(-2) > capacity:
+            count = torch.cat((count[..., :SINK, :], even.gather(-2, kept), merged, count[..., -recent:, :]), -2)
         step += 1
     return k, v
 
