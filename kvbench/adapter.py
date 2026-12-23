@@ -16,7 +16,10 @@ def snapshot(model, processed_tokens):
     allocated = sum(c.allocated_bytes for c in caches)
     dense = lanes * processed_tokens
     dense_bytes = dense * 4 * model.config.head_size
+    first_read = min((c.first_compressed_read for c in caches if c.first_compressed_read is not None), default=None)
     return _with_ratios(dict(
+        first_compressed_read=first_read,
+        shared_quantizer_bytes=next((c.codec.nbytes for c in caches if c.packed is not None), 0),
         processed_tokens=processed_tokens, layer_group_count=lanes, retained_slots=slots,
         dense_slots=dense,
         persistent_cache_bytes=allocated, dense_live_bytes=dense_bytes,
@@ -32,13 +35,14 @@ def causal(q, k, v):
         y = flash_attn_func(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), causal=True)
         return y.transpose(1, 2)
     rows, length = q.size(2), k.size(2)
-    mask = torch.ones(rows, length, device=q.device, dtype=torch.bool).tril_(length - rows)
+    mask = None if rows == 1 else torch.ones(rows, length, device=q.device, dtype=torch.bool).tril_(length - rows)
     return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
 
 
 class LayerCache:
     def reset(self):
         self.k = self.v = None
+        self.first_compressed_read = None
         self.length = self.processed_tokens = self.prefill_kept = 0
         self.packed = None
 
@@ -60,6 +64,8 @@ class LayerCache:
         self.length = end
 
     def __call__(self, q, k, v):
+        if self.first_compressed_read is None and self.packed is not None:
+            self.first_compressed_read = self.processed_tokens
         self.processed_tokens += k.size(2)
         if self.packed is not None:
             output = self.codec.continue_attention(q, k, v, self.packed, self.length, causal)
@@ -74,6 +80,7 @@ def install_backend(evaluator, row, provenance):
     class BaselineLM(evaluator.LogKVLM):
         baseline_provenance = dict(provenance, model_backend=NAME)
         turn_reserve = row["turn_reserve"]
+        full_prompt_prefill = True
 
         def _prefill_chunk(self):
             return 4096
@@ -117,7 +124,12 @@ def install_backend(evaluator, row, provenance):
                 cache.allocate(x.new_empty(1, self.config.n_query_groups, 0, self.config.head_size), length + self.reserve if index < 2 or index >= self.config.n_layer - 2 else length)
                 for a in range(0, length, chunk):
                     b = min(a + chunk, length)
-                    x[:, a:b] = block(x[:, a:b], model.cos[None, a:b], model.sin[None, a:b], None, pos[a:b], b)
+                    out = block(x[:, a:b], model.cos[None, a:b], model.sin[None, a:b], None, pos[a:b], b)
+                    if length <= chunk:
+                        x = out
+                    else:
+                        x[:, a:b] = out
+                    del out
                 if 2 <= index < self.config.n_layer - 2:
                     cache.packed = self.codec.store(cache.k, cache.v, self.reserve)
                     cache.k = cache.v = None
@@ -135,7 +147,7 @@ def install_backend(evaluator, row, provenance):
                 dense_cache_bytes=dense, dense_reference_window_tokens=self.model.max_seq_length,
                 target_compression_factor=dense / target, difference_from_reference_bytes=peak - target,
                 kv_byte_compression_factor=dense / peak if peak else None,
-                shared_quantizer_bytes=self.codec.nbytes,
+                shared_quantizer_bytes=max((x["shared_quantizer_bytes"] for x in samples), default=self.codec.nbytes),
             )
             print(f"{NAME} max persistent allocation {peak} bytes, P3 target {target}", flush=True)
 

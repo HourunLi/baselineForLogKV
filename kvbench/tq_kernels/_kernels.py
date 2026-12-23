@@ -669,15 +669,18 @@ def triton_turboquant_decode_attention(
     return output  # already in query dtype
 
 
-def unpack(cache, length: int, Pi, centroids):
-    """Decode a contiguous prefix, then follow vLLM's FP16 inverse rotation."""
+def unpack(cache, length: int, Pi, centroids, *, tail=0, pages=None):
+    """Dequantize the prefix directly into the final K/V pair. Caller fills the suffix."""
     _check_cache(cache, Pi.size(-1), 4, 66, 4, False)
-    if not 0 <= length <= cache.size(0) * 16 or centroids.numel() != 16:
+    if min(length, tail) < 0 or length + tail > cache.size(0) * 16 or centroids.numel() != 16:
         raise ValueError("Invalid cache prefix or centroid table")
     heads = cache.size(2)
-    k = torch.empty((1, heads, length, 128), device=cache.device, dtype=torch.bfloat16)
+    k = torch.empty((1, heads, length + tail, 128), device=cache.device, dtype=torch.bfloat16)
     v = torch.empty_like(k)
-    pages = torch.arange((length + 15) // 16, device=cache.device, dtype=torch.int32)
+    if pages is None:
+        pages = torch.arange((length + 15) // 16, device=cache.device, dtype=torch.int32)
+    elif pages.numel() * 16 < length or pages.ndim != 1 or not pages.is_contiguous():
+        raise ValueError("Insufficient or non-contiguous block table")
     rotation = Pi.half()
     # Reuse bounded FP16 scratch, not an extra pair of full-sequence tensors.
     tile = min(length, _TILE)

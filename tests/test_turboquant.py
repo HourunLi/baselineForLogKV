@@ -28,7 +28,8 @@ def test_layout_and_norm_correction():
 
 
 @pytest.mark.parametrize("length", [1, 5, 128, 129])
-def test_append_keeps_history_and_is_causal(length):
+def test_append_keeps_history_and_is_causal(length, monkeypatch):
+    monkeypatch.setattr("kvbench.turboquant.TILE", 16)  # Cross both tile and page boundaries.
     torch.manual_seed(3)
     codec = Codec(128, "cpu")
     k, v = torch.randn(2, 1, 2, 29 + length, 128).bfloat16()
@@ -50,6 +51,16 @@ def test_append_keeps_history_and_is_causal(length):
         torch.testing.assert_close(out[:, :, i:i+1], local, atol=0.016, rtol=0.02)
 
 
+def test_shared_positions_cover_last_slot_and_final_length():
+    codec = Codec(128, "cpu")
+    fixed = codec.nbytes
+    cache = torch.empty(3, 16, 2, 134, dtype=torch.uint8)
+    ids = codec._offsets(cache)
+    assert ids.dtype == torch.int32 and ids[48].item() == 48
+    assert codec._offsets(cache[:1]).data_ptr() == ids.data_ptr()
+    assert codec.nbytes == fixed + 49 * 4
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA kernels require a GPU")
 def test_cuda_store_decode_and_unpack():
     from kvbench.tq_kernels import unpack
@@ -59,10 +70,12 @@ def test_cuda_store_decode_and_unpack():
     cache = codec.store(keys[:, :, :129], values[:, :, :129], 3)
     packed = cache.flatten(0, 1)[:129].transpose(0, 1)[None]
     assert torch.equal(packed, codec.encode(keys[:, :, :129], values[:, :, :129]))
-    unpacked = unpack(cache, 129, codec.pi, codec.centroids)
+    pages = codec._offsets(cache)[:cache.size(0)]
+    unpacked = unpack(cache, 129, codec.pi, codec.centroids, tail=3, pages=pages)
     expected = codec.decode(packed, continuation=True)
     for got, exp in zip(unpacked, expected):
-        torch.testing.assert_close(got, exp, rtol=0.02, atol=0.016)
+        assert got.shape == keys.shape
+        torch.testing.assert_close(got[:, :, :129], exp, rtol=0.02, atol=0.016)
     q = torch.randn(1, 32, 3, 128, device="cuda", dtype=torch.bfloat16)
     out = codec.continue_attention(q, keys[:, :, 129:], values[:, :, 129:], cache, 129, causal)
     k, v = codec.decode(cache.flatten(0, 1)[:132].transpose(0, 1)[None])
