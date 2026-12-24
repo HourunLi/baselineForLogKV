@@ -99,3 +99,68 @@ def test_failed_write_restores_rng_and_stream(builders, tmp_path, monkeypatch):
     assert random.getstate() == state
     assert cache._read(tmp_path / "broken.arrow", 3) is None
     assert len(cache._build(builder, dict(max_seq_lengths=[8192]), 3)["test"]) == 3
+
+
+@pytest.fixture
+def qwen_tokenizer():
+    from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, processors
+    from transformers import Qwen2TokenizerFast
+
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    backend = Tokenizer(models.BPE({c: i for i, c in enumerate(alphabet)}, []))
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence([pre_tokenizers.ByteLevel(add_prefix_space=False)])
+    backend.post_processor = processors.ByteLevel(trim_offsets=False)
+    return Qwen2TokenizerFast(tokenizer_object=backend)
+
+
+def test_qwen_count_only_matches_full_encoding(qwen_tokenizer, monkeypatch):
+    from functools import partial
+
+    tok = qwen_tokenizer
+    backend = tok.backend_tokenizer
+    encode = backend.encode_batch_fast
+    calls = []
+
+    def count_only(texts, *, add_special_tokens):
+        calls.append(add_special_tokens)
+        return encode(texts, add_special_tokens=add_special_tokens)
+
+    monkeypatch.setattr(backend, "encode_batch_fast", count_only)
+    original = backend.to_str()
+    for text in ("", "测试 a\u0301 🔋\n<|endoftext|> 23", "needle " * 4096):
+        for special in (True, False):
+            expected = len(tok(text, truncation=False, add_special_tokens=special, verbose=False).input_ids)
+            assert patch._token_count(tok, text, add_special_tokens=special) == expected
+            assert patch._token_count(partial(tok, verbose=False), text, add_special_tokens=special) == expected
+    assert calls == [True, True, False, False] * 3
+    assert backend.to_str() == original
+
+
+@pytest.mark.parametrize("setting", ["padding", "truncation", "split", "normalizer", "partial", "override"])
+def test_nonstandard_qwen_uses_original_call(qwen_tokenizer, monkeypatch, setting):
+    from functools import partial
+    from tokenizers import normalizers
+
+    tok = qwen_tokenizer
+    backend = tok.backend_tokenizer
+    if setting == "padding":
+        backend.enable_padding(length=256)
+    elif setting == "truncation":
+        backend.enable_truncation(max_length=1)
+    elif setting == "split":
+        tok.split_special_tokens = True
+    elif setting == "normalizer":
+        backend.normalizer = normalizers.Lowercase()
+    elif setting == "partial":
+        tok = partial(tok, add_special_tokens=False, verbose=False)
+    else:
+        monkeypatch.setattr(tok, "_call_one", lambda **kwargs: SimpleNamespace(input_ids=[10]))
+
+    def fail(*args, **kwargs):
+        pytest.fail("nonstandard tokenizer bypassed its original call")
+
+    monkeypatch.setattr(backend, "encode_batch_fast", fail)
+    text = "Testing <|endoftext|> and whitespace."
+    actual = patch._token_count(tok, text)
+    assert actual == len(tok(text, truncation=False).input_ids)

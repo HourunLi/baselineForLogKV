@@ -29,6 +29,7 @@ import warnings
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import inspect
 import contextlib
 from datetime import datetime, timedelta
@@ -1572,20 +1573,37 @@ class LogKVLM(LM):
                 dist.recv_object_list(packet, src=0, group=self.process_group)
                 if packet[0] is None:
                     return
+                if isinstance(packet[0], str):
+                    raise RuntimeError(packet[0])
                 yield packet[0]
         else:
             if world > 1:
                 _broadcast_obj(kind, group=self.process_group)
-            for shards in request_batches(self, kind, requests, world):
-                for rank, shard in enumerate(shards):
-                    if kind == "generate_until":
-                        for job in shard:
-                            job.sample_id = _request_sample_id(requests[job.index],
-                                                               global_request_index=job.index, rank=rank)
-                    if rank:
-                        dist.send_object_list([shard], dst=rank, group=self.process_group)
-                        shard.clear()  # send_object_list is blocking. Release remote tokens before local inference.
-                yield shards[0]
+            batches = request_batches(self, kind, requests, world)
+            with ThreadPoolExecutor(max_workers=1) as encoder:
+                pending = None
+                while True:
+                    try:
+                        shards = pending.result() if pending else next(batches, None)
+                    except Exception as error:
+                        for rank in range(1, world):
+                            dist.send_object_list([f"Rank 0 {kind} encoding failed: {error}"],
+                                                  dst=rank, group=self.process_group)
+                        raise
+                    if shards is None:
+                        break
+                    for rank, shard in enumerate(shards):
+                        if kind == "generate_until":
+                            for job in shard:
+                                job.sample_id = _request_sample_id(requests[job.index],
+                                                                   global_request_index=job.index, rank=rank)
+                        if rank:
+                            dist.send_object_list([shard], dst=rank, group=self.process_group)
+                            shard.clear()
+                    # Start one CPU batch only after all remote token buffers have been released.
+                    # Keep model calls, sample IDs and Gloo sends on the original thread.
+                    pending = encoder.submit(next, batches, None) if world > 1 else None
+                    yield shards[0]
             for rank in range(1, world):
                 dist.send_object_list([None], dst=rank, group=self.process_group)
 
@@ -1697,7 +1715,7 @@ class LogKVLM(LM):
             if b > lm_head_start:
                 kept.append(out)
         # A context-only Turns pass can deliberately request no vocabulary logits.
-        return torch.cat(kept, dim=1) if kept else out
+        return torch.cat(kept, dim=1) if len(kept) > 1 else out
 
     def _generate_chunked(self, prompt, max_returned_tokens, temperature, top_k, top_p, *, timing=None):
         """litgpt's generate for a prompt prefilled in chunks (_forward): the same tokens, the prompt included and

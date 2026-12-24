@@ -55,17 +55,25 @@ def _cpu_window(q, k, v, recent):
 
 class Cache:
     def __init__(self, weight, groups, dim, slots, recent):
-        self.k = weight.new_empty(1, groups, slots, dim)
-        self.v = weight.new_empty(self.k.shape)
-        self.allocated_bytes = self.k.untyped_storage().nbytes() + self.v.untyped_storage().nbytes()
+        self._keys = weight.new_empty(1, groups, slots, dim)
+        self._values = weight.new_empty(self._keys.shape)
+        self.allocated_bytes = self._keys.untyped_storage().nbytes() + self._values.untyped_storage().nbytes()
         self.recent = recent
         self.window_capacity = SINKS + recent
         self.reset()
 
     def reset(self):
+        self.k, self.v = self._keys, self._values
         self.length = 0
 
-    def prefill(self, q, k, v, causal):
+    def freeze(self):
+        # Return the borrowed suffix space to the interaction before the first question.
+        if self.k is not self._keys:
+            for storage, view in ((self._keys, self.k), (self._values, self.v)):
+                storage[:, :, :self.length].copy_(view[:, :, :self.length].clone())
+            self.k, self.v = self._keys, self._values
+
+    def prefill(self, q, k, v, causal, *, need_output=True):
         import torch
 
         end = self.length + q.size(2)
@@ -74,22 +82,37 @@ class Cache:
             self.k[:, :, self.length:end].copy_(k)
             self.v[:, :, self.length:end].copy_(v)
             self.length = end
-            return causal(q, self.k[:, :, :end], self.v[:, :, :end])
+            return causal(q, self.k[:, :, :end], self.v[:, :, :end]) if need_output else None
+
+        # Slide a chronological view through unused suffix space. Only the sinks move.
+        drop = end - capacity
+        if self.length >= SINKS and end <= self.k.size(2) and drop >= SINKS:
+            self.k[:, :, self.length:end].copy_(k)
+            self.v[:, :, self.length:end].copy_(v)
+            attend = _flash_window if q.is_cuda else _cpu_window
+            output = attend(q, self.k[:, :, :end], self.v[:, :, :end], self.recent) if need_output else None
+            self.k[:, :, drop:drop + SINKS].copy_(self.k[:, :, :SINKS])
+            self.v[:, :, drop:drop + SINKS].copy_(self.v[:, :, :SINKS])
+            self.k, self.v = self.k[:, :, drop:], self.v[:, :, drop:]
+            self.length = capacity
+            return output
 
         # Only the active layer needs a temporary chronological view. Keep the
         # previous window intact until even the earliest query has attended.
         keys = torch.cat((self.k[:, :, :self.length], k), dim=2)
         values = torch.cat((self.v[:, :, :self.length], v), dim=2)
+        self.k, self.v = self._keys, self._values
         prefix = None
         if self.length < SINKS:
             # A first chunk larger than the whole cache still has causal sink rows.
             n = SINKS - self.length
-            prefix = causal(q[:, :, :n], keys[:, :, :SINKS], values[:, :, :SINKS])
+            if need_output:
+                prefix = causal(q[:, :, :n], keys[:, :, :SINKS], values[:, :, :SINKS])
             self.k[:, :, :SINKS].copy_(keys[:, :, :SINKS])
             self.v[:, :, :SINKS].copy_(values[:, :, :SINKS])
             q = q[:, :, n:]
         attend = _flash_window if q.is_cuda else _cpu_window
-        output = attend(q, keys, values, self.recent)
+        output = attend(q, keys, values, self.recent) if need_output else None
         self.k[:, :, SINKS:capacity].copy_(keys[:, :, -self.recent:])
         self.v[:, :, SINKS:capacity].copy_(values[:, :, -self.recent:])
         self.length = capacity

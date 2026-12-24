@@ -76,3 +76,57 @@ def test_remote_arrays_free_during_dispatch_without_changing_balance(monkeypatch
         remote.clear()
         assert sent() is None
     assert next(stream, None) is None
+
+
+def test_interior_chunks_can_skip_offsets_without_changing_boundaries(tokenizer):
+    start = "prefix 问题"
+    body = "left <|endoftext|> 123 中 a\u0301 word " * 15
+    text = start + body + " trailing query"
+    edges = len(start), len(start + body)
+    expected = tokenizer.encode_document(text, *edges)
+    tokenizer._qwen3 = True
+    encoder = tokenizer.processor
+    fast = []
+
+    def encode_batch(parts):
+        fast.extend(parts)
+        return encoder.encode_batch_fast(parts)
+
+    tokenizer.processor = SimpleNamespace(encode=encoder.encode, encode_batch_fast=encode_batch)
+    assert tokenizer.encode_document(text, *edges) == expected
+    assert fast and all(part in body for part in fast)
+
+
+def test_prefetch_preserves_order_frees_remote_and_reports_failure(monkeypatch):
+    import threading
+    from kvbench._vendor.niahlogkv import eval as ev
+
+    ready = threading.Event()
+    sent = []
+    lm = SimpleNamespace(process_group=None)
+
+    def stream(*_):
+        remote = [1]
+        yield [[0], remote]
+        assert not remote
+        ready.set()
+        yield [[2], [3]]
+        raise ValueError("bad row")
+
+    monkeypatch.setattr(ev, "_world_size", lambda: 2)
+    monkeypatch.setattr(ev, "_dist_ready", lambda: True)
+    monkeypatch.setattr(ev, "_broadcast_obj", lambda *a, **kw: None)
+    monkeypatch.setattr(ev, "request_batches", stream)
+    monkeypatch.setattr(ev.dist, "send_object_list", lambda packet, **kw: sent.append(packet[0][:]))
+    batches_ = ev.LogKVLM._local_batches(lm, "loglikelihood", [])
+    assert next(batches_) == [0]
+    assert ready.wait(5)
+    assert next(batches_) == [2]
+    with pytest.raises(ValueError, match="bad row"):
+        next(batches_)
+    assert sent[:2] == [[1], [3]] and "bad row" in sent[2]
+    monkeypatch.setattr(ev.dist, "recv_object_list", lambda packet, **kw: packet.__setitem__(0, sent.pop(0)))
+    worker = ev.LogKVLM._local_batches(lm, "loglikelihood", None)
+    assert next(worker) == [1] and next(worker) == [3]
+    with pytest.raises(RuntimeError, match="bad row"):
+        next(worker)

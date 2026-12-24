@@ -20,6 +20,12 @@ bash majob.sh configs/streamingllm_8b.yaml
 
 日志中的 `[host-memory]` 会列出进程当前与历史峰值 RSS、容器当前与峰值字节及内存事件。容器峰值包含其他进程及可回收的文件页，跨阶段可能累积。若发生超时，结合缺席 rank 的日志与 OOM 事件定位。
 
+### 长评加速
+
+多卡评测由 rank 0 在发送并释放远端分片后，预取一批请求，与当前批推理重叠。原始分片、样本顺序及随机流保持不变。长文档按原来的 2,048 token 分块处理，无需 logits 的块仍更新最后一层缓存，跳过该层不用的输出投影和 MLP。
+
+文档阶段在预留区足够时滑动按时间排列的视图，只搬移四个 sink。预留区不足时使用原来的完整窗口拼接。冻结时恢复全部交互空间，保留原始绝对位置和窗口边界。
+
 ### 缓存与评分
 
 使用 4 个固定起始位置和按预算计算的近期窗口。参考 [LogKV/swa 的 SinkWindow](https://github.com/HourunLi/LogKV/blob/e17a5bcf6e13027cea989bfb5a5f1366b9c137e7/litgpt/sinkwindow_cache.py) 逐行限制文档注意力，沿用真实位置写入 post-RoPE K。此处是 StreamingLLM 风格的 SinkWindow 变体，未做原论文的缓存位置重映射。1.7B 训练配置中的 16 个起始位置不适用于此实验。

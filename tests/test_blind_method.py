@@ -90,3 +90,36 @@ def test_flash_partition_merge(monkeypatch, device):
         q, k, v = [torch.randn(1, n, heads, 128, device=device, dtype=dtype, generator=generator).transpose(1, 2)
                    for n, heads in ((rows, 8), (keys, 2), (keys, 2))]
         torch.testing.assert_close(_flash_window(q, k, v, recent), oracle(q, k, v, recent), **tol)
+
+
+@torch.inference_mode()
+def test_sliding_view_across_rebases_and_full_suffix():
+    from kvbench.adapter import LayerCache
+    generator = torch.Generator().manual_seed(775)
+    cache, = build(model(1, 2, 16, "cpu"), plan(128, 2 * 16 * 4 * 33, 1, 2, 16, 13), 13)
+    layer = LayerCache(cache)
+    q, k, v = [torch.randn(1, 84, h, 16, dtype=torch.bfloat16, generator=generator).transpose(1, 2)
+               for h in (8, 2, 2)]
+    original = cache.k.data_ptr(), cache.v.data_ptr()
+    for need_output in (True, False):
+        for chunks in ((20, 6, 6), (17, 8, 7, 6, 6), (20, 6, 1), (32, 8)):
+            layer.reset()
+            start = 0
+            for n in chunks:
+                end = start + n
+                out = layer(q[:, :, start:end], k[:, :, start:end], v[:, :, start:end], need_output=need_output)
+                if need_output:
+                    expected = oracle(q[:, :, start:end], k[:, :, :end], v[:, :, :end], 16)
+                    torch.testing.assert_close(out, expected)
+                else:
+                    assert out is None
+                start = end
+            if chunks == (20, 6, 6):
+                assert cache.k.storage_offset() == 12 * 16
+            layer.freeze()
+            assert (cache.k.data_ptr(), cache.v.data_ptr()) == original
+            layer(q[:, :, end:end+13], k[:, :, end:end+13], v[:, :, end:end+13])
+            kept = [*range(4), *range(end - 16, end + 13)]
+            assert cache.length == 33
+            assert torch.equal(cache.k, k[:, :, kept])
+            assert torch.equal(cache.v, v[:, :, kept])

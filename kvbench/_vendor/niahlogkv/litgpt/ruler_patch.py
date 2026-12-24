@@ -64,22 +64,50 @@ def _essay_file() -> Path:
                 Path(_get_ruler_cache_dir()) / "paul_graham_essays.txt").expanduser()
 
 
+def _token_count(tokenizer, text, *, add_special_tokens=True):
+    """Size a single raw prompt. Qwen's native fast encoder can omit offsets and Python ID lists."""
+    from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, processors
+    import transformers
+
+    native = tokenizer
+    if type(native) is partial and not native.args and native.keywords == {"verbose": False}:
+        native = native.func
+    if (type(native) is getattr(transformers, "Qwen2TokenizerFast", None)
+            and getattr(native, "split_special_tokens", None) is False
+            and getattr(native, "add_prefix_space", None) is False
+            and getattr(native, "_in_target_context_manager", None) is False
+            and not vars(native).keys() & {"_call_one", "encode_plus", "_encode_plus", "_batch_encode_plus",
+                                           "_switch_to_input_mode", "_convert_encoding"}):
+        backend = native.backend_tokenizer
+        if (type(backend) is Tokenizer and callable(getattr(backend, "encode_batch_fast", None))
+                and backend.padding is None and backend.truncation is None
+                and getattr(backend, "encode_special_tokens", None) is False
+                and type(backend.model) is models.BPE and backend.model.dropout is None
+                and type(backend.normalizer) is normalizers.NFC
+                and type(backend.pre_tokenizer) is pre_tokenizers.Sequence
+                and type(backend.post_processor) is processors.ByteLevel):
+            return len(backend.encode_batch_fast([text], add_special_tokens=add_special_tokens)[0])
+    if add_special_tokens:
+        return len(tokenizer(text, truncation=False).input_ids)
+    return len(tokenizer(text, add_special_tokens=False, truncation=False, verbose=False)["input_ids"])
+
+
 def _expand_essay(haystack, tokenizer, target: int):
     """Cyclically repeat only the distractor background; the upstream generator inserts each needle once."""
     if not isinstance(haystack, list) or not haystack:
         raise ValueError("RULER essay background is empty")
-    count_tokens = partial(tokenizer, add_special_tokens=False, truncation=False, verbose=False)
-    tokens = len(count_tokens(" ".join(haystack))["input_ids"])
+    count_tokens = partial(_token_count, tokenizer, add_special_tokens=False)
+    tokens = count_tokens(" ".join(haystack))
     if not tokens:
         raise ValueError("RULER essay background tokenizes to zero tokens")
     repeats = max(1, math.ceil((target + 2048) / tokens))
     expanded = haystack if repeats == 1 else haystack * repeats
     if repeats > 1:
-        tokens = len(count_tokens(" ".join(expanded))["input_ids"])
+        tokens = count_tokens(" ".join(expanded))
     while tokens < target + 1024:
         repeats += 1
         expanded = haystack * repeats
-        tokens = len(count_tokens(" ".join(expanded))["input_ids"])
+        tokens = count_tokens(" ".join(expanded))
     return expanded, repeats, tokens
 
 
@@ -91,7 +119,7 @@ def _fit_ruler_prompt(render, tokenizer, target, estimate, low, high, suffix, re
         if high is not None and low > high:
             break
         prompt, outputs = render(count)
-        length = len(tokenizer(prompt + suffix, truncation=False).input_ids) + reserve
+        length = _token_count(tokenizer, prompt + suffix) + reserve
         if length <= target:
             if best is None or length > best[2]:
                 best = prompt, outputs, length, count
@@ -136,7 +164,7 @@ def _generate_sized_ruler_rows(namespace, render, *, tokenizer, target, reserve,
             if estimate is None:
                 probe = max(low, 512)
                 text, _ = make_prompt(probe)
-                length = len(tokenizer(text, truncation=False).input_ids)
+                length = _token_count(tokenizer, text)
                 estimate = round(probe * (target - reserve) / max(1, length))
             _, (prompt, answers, prefix), length, estimate = _fit_ruler_prompt(
                 make_prompt, tokenizer, target, estimate, low, high, "", reserve, f"{task} sample {index}",
@@ -231,8 +259,7 @@ def _generate_long_qa(namespace, *, tokenizer, docs, qas, max_seq_length, num_sa
     if num_samples == 0:
         return
     probe = random.Random(seed).sample(range(len(docs)), min(128, len(docs)))
-    probe_length = len(tokenizer(make_input(qas[pre_samples]["query"], probe) + suffix,
-                                 truncation=False).input_ids) + tokens_to_generate
+    probe_length = _token_count(tokenizer, make_input(qas[pre_samples]["query"], probe) + suffix) + tokens_to_generate
     estimate = round(len(probe) * max_seq_length / probe_length)
 
     for index in namespace["tqdm"](range(num_samples), desc=f"Generating QA Samples | {max_seq_length}"):
@@ -281,7 +308,7 @@ def _generate_long_cwe(namespace, *, num_samples, max_seq_length, tokenizer,
         return " ".join(prompt.split()) if remove_newline_tab else prompt
 
     probe = rng.sample(vocab, 4096)
-    probe_length = len(tokenizer(make_input(probe, 30, 3, 42) + suffix, truncation=False).input_ids)
+    probe_length = _token_count(tokenizer, make_input(probe, 30, 3, 42) + suffix)
     estimate = round(len(probe) * max_seq_length / probe_length)
     for index in namespace["tqdm"](range(num_samples), desc=f"Generating CWE Samples | {max_seq_length}"):
         seed = rng.getrandbits(64)

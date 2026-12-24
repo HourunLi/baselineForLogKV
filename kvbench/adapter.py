@@ -28,10 +28,12 @@ class LayerCache:
         self.isolate_prefix = False
 
     def freeze(self):
+        if hasattr(self.cache, "freeze"):
+            self.cache.freeze()
         self.document_tokens = self.processed_tokens
         self.document_kept = self.cache.length
 
-    def __call__(self, q, k, v):
+    def __call__(self, q, k, v, *, need_output=True):
         cache = self.cache
         if not self.isolate_prefix and self.first_compressed_read is None and self.processed_tokens > cache.length:
             self.first_compressed_read = self.processed_tokens
@@ -41,7 +43,7 @@ class LayerCache:
             if (self.first_compressed_read is None and hasattr(cache, "window_capacity")
                     and self.processed_tokens > cache.window_capacity):
                 self.first_compressed_read = cache.window_capacity
-            return cache.prefill(q, k, v, causal)
+            return cache.prefill(q, k, v, causal, need_output=need_output)
 
         # The document is immutable. Questions, answers and turns share the exact append area.
         start = cache.length
@@ -51,6 +53,8 @@ class LayerCache:
         cache.k[:, :, start:end].copy_(k)
         cache.v[:, :, start:end].copy_(v)
         cache.length = end
+        if not need_output:
+            return None
         begin = self.document_kept if self.isolate_prefix else 0
         return causal(q, cache.k[:, :, begin:end], cache.v[:, :, begin:end])
 
