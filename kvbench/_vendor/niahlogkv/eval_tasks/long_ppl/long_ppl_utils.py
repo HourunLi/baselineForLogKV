@@ -39,7 +39,8 @@ import zipfile
 from pathlib import Path
 
 import datasets
-import pyarrow as pa
+
+from kvbench._vendor.niahlogkv.eval_tasks.long_ppl.mapped_rows import mapped_rows
 
 LONGEST = 131072
 LONGEST_256K = 262144
@@ -279,21 +280,19 @@ def _documents(kwargs, longest: int | None = None, env: str = "LONG_PPL_DATA", p
     return [ids.tolist() for ids in _rows(_source(env), *_tokenizer(kwargs), longest, longest, progress)]
 
 
-def build(length: int, kwargs, longest: int | None = None, env: str = "LONG_PPL_DATA") -> dict:
+def _decoded_rows(length, kwargs, longest, env):
     name, tokenizer = _tokenizer(kwargs)
-    # datasets 4.8 otherwise pickles the entire in-memory table for its fingerprint.
-    fingerprint = datasets.fingerprint.Hasher()
-    batches = []
     for ids in _rows(_source(env), name, tokenizer, longest or LONGEST, length):
         context, tail = ids[:length - TAIL], ids[length - TAIL:length]
         continuation = tokenizer.decode(tail.tolist())
         # eval.py encodes the continuation on its own: count the tokens it scores.
         scored = len(tokenizer(continuation, add_special_tokens=False)["input_ids"])
-        row = dict(context=tokenizer.decode(context.tolist()), continuation=continuation, length=length,
+        yield dict(context=tokenizer.decode(context.tolist()), continuation=continuation, length=length,
                    tail_tokens=scored, tail_bytes=len(continuation.encode("utf-8")))
-        fingerprint.update(row)
-        batches.append(pa.RecordBatch.from_pylist([row]))
-    return {"test": datasets.Dataset(pa.Table.from_batches(batches), fingerprint=fingerprint.hexdigest())}
+
+
+def build(length: int, kwargs, longest: int | None = None, env: str = "LONG_PPL_DATA") -> dict:
+    return {"test": mapped_rows(_decoded_rows(length, kwargs, longest, env))}
 
 
 def long_ppl_32k(**kwargs):
