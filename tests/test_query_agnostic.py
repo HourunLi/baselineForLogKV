@@ -80,3 +80,34 @@ def test_split_keeps_dense_causal_logits_before_eviction():
     assert not any(layer.first_compressed_read is not None for layer in lm.layers)
     with pytest.raises(ValueError, match="exceeds"):
         lm._forward(torch.ones(2200, dtype=torch.long), len(tokens), 2199)
+
+
+@torch.inference_mode()
+def test_cache_only_chunks_match_full_last_layer():
+    torch.manual_seed(173)
+    lm = tiny_lm()
+    last = lm.model.transformer.h[-1]
+    tokens = torch.randint(3, 63, (337,))
+    calls = []
+    hook = last.mlp.register_forward_hook(lambda *args: calls.append(1))
+
+    def run(all_logits):
+        lm._set_eval_cache()
+        for start in range(0, 320, 96):
+            end = min(start + 96, 320)
+            pred = lm.model(tokens[None, start:end], input_pos=torch.arange(start, end),
+                            input_pos_maxp1=end, lm_head_start=0 if all_logits else end - start)
+            assert pred.size(1) == (end - start if all_logits else 0)
+        for layer in lm.layers:
+            layer.freeze()
+        logits = lm._forward(tokens[320:], 320, 0)
+        return [logits, *document(lm)], adapter.snapshot(lm.model, len(tokens))
+
+    full, stats = run(True)
+    assert len(calls) == 5
+    calls.clear()
+    fast, fast_stats = run(False)
+    hook.remove()
+    assert len(calls) == 1
+    assert stats == fast_stats
+    assert all(torch.equal(a, b) for a, b in zip(full, fast, strict=True))

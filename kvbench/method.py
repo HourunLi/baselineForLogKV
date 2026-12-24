@@ -42,22 +42,32 @@ class Cache:
     def reset(self):
         self.length = 0
 
-    def prefill(self, q, k, v, causal):
+    def prefill(self, q, k, v, causal, *, need_output=True):
+        import torch
+
         end = self.length + k.size(2)
-        if end <= self.k.size(2):
+        buffered = end <= self.k.size(2)
+        if buffered:
             # Until freeze, the unused suffix can hold the current document block.
             self.k[:, :, self.length:end].copy_(k)
             self.v[:, :, self.length:end].copy_(v)
             k, v = self.k[:, :, :end], self.v[:, :, :end]
         elif self.length:
-            import torch
             k = torch.cat((self.k[:, :, :self.length], k), dim=2)
             v = torch.cat((self.v[:, :, :self.length], v), dim=2)
 
-        output = causal(q, k, v)
+        output = causal(q, k, v) if need_output else None
         if end > self.capacity:
-            kept_k, kept_v = self.selector.stream_evict(self.layer, q, k, v)
-            self.k[:, :, :self.capacity].copy_(kept_k)
-            self.v[:, :, :self.capacity].copy_(kept_v)
+            keep = self.selector.stream_indices(self.layer, q, k)
+            if buffered and self.k.size(2) > 2 * self.capacity:
+                # Narrow top layers: one temporary selection is cheaper than a full buffer.
+                self.k[:, :, :self.capacity].copy_(k.gather(2, keep))
+                self.v[:, :, :self.capacity].copy_(v.gather(2, keep))
+            else:
+                if buffered:
+                    # Gather K first. Its old storage is then safe to reuse for V on this stream.
+                    self.k, self.v = torch.empty_like(self.k), self.k
+                torch.gather(k, 2, keep, out=self.k[:, :, :self.capacity])
+                torch.gather(v, 2, keep, out=self.v[:, :, :self.capacity])
         self.length = min(self.capacity, end)
         return output

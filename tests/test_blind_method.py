@@ -57,3 +57,35 @@ def test_document_prefill_matches_existing_streaming_method():
         storage = cache.k.data_ptr()
         cache.reset()
         assert cache.length == 0 and cache.k.data_ptr() == storage
+
+
+@pytest.mark.parametrize("reserve", [32, 96, 256])
+@torch.inference_mode()
+def test_direct_gather_and_skipped_attention_preserve_tied_selection(reserve):
+    # Exercise separate concat storage, overlapping K/V buffers and narrow top layers.
+    groups, dim, capacity = 2, 16, 128
+    target = (capacity + reserve) * groups * dim * 4
+    spec = plan(1024, target, 1, groups, dim, reserve)
+    cache, = build(_model(1, groups, dim), spec, reserve)
+    rng = torch.Generator().manual_seed(9)
+    key, value = cache.k[:, :, :0], cache.v[:, :, :0]
+    for step, n in enumerate((128, 80, 80, 1, 9)):
+        q = torch.randn(1, 8, n, dim, generator=rng, dtype=torch.bfloat16)
+        if step == 1:
+            q.zero_()  # Ties must keep exactly the same token positions.
+        k, v = torch.randn(2, 1, groups, n, dim, generator=rng, dtype=q.dtype)
+        key = torch.cat((key, k), dim=2)
+        value = torch.cat((value, v), dim=2)
+        need = step == 4
+        expected = causal_attention(q, key, value) if need else None
+        key, value = cache.selector.stream_evict(0, q, key, value) or (key, value)
+        output = cache.prefill(q, k, v, causal_attention if need else None, need_output=need)
+        if need:
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        else:
+            assert output is None
+        assert cache.length == capacity
+        assert torch.equal(cache.k[:, :, :capacity], key)
+        assert torch.equal(cache.v[:, :, :capacity], value)
+        assert cache.k.data_ptr() != cache.v.data_ptr()
+        assert cache.k.untyped_storage().nbytes() + cache.v.untyped_storage().nbytes() == target
