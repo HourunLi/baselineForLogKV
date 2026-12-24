@@ -44,7 +44,7 @@ def reduce_group_scores(scores: torch.Tensor, groups: int, agg: str) -> torch.Te
 
 
 def observation_window_scores(query_states: torch.Tensor, key_states: torch.Tensor, window_size: int,
-                              kernel_size: int, pooling: str, agg: str) -> torch.Tensor:
+                              kernel_size: int, pooling: str, agg: str, *, mask=None) -> torch.Tensor:
     """Scores for the ``L - window_size`` older keys at the cache's head granularity.
 
     Grouped queries are matched to their KV head by reshaping, which equals
@@ -56,8 +56,10 @@ def observation_window_scores(query_states: torch.Tensor, key_states: torch.Tens
     # During decode the current block can supply fewer queries than the protected window.
     n = min(query_states.size(2), window_size)
     queries = query_states[:, :, -n:].reshape(B, H_kv, groups * n, D)
-    attn = (queries @ key_states.transpose(-2, -1)).reshape(B, H, n, L) / math.sqrt(D)
-    mask = torch.ones(n, n, dtype=torch.bool, device=attn.device).triu(1)
+    attn = (queries @ key_states.transpose(-2, -1)).reshape(B, H, n, L)
+    attn.div_(math.sqrt(D))
+    if mask is None:
+        mask = torch.ones(n, n, dtype=torch.bool, device=attn.device).triu_(1)
     attn[..., -n:].masked_fill_(mask, torch.finfo(attn.dtype).min)
     attn = F.softmax(attn, dim=-1, dtype=torch.float32).to(query_states.dtype)
     scores = reduce_group_scores(attn[..., :-window_size].sum(dim=-2), groups, agg)
@@ -68,14 +70,18 @@ def observation_window_scores(query_states: torch.Tensor, key_states: torch.Tens
     raise ValueError(f"pooling must be one of {POOLINGS}, got {pooling!r}")
 
 
+def _keep_indices(scores, capacity, window_size, dim):
+    """Preserve topk's tie selection, then gather in chronological order."""
+    indices = scores.topk(capacity, dim=-1).indices.sort(dim=-1).values
+    older = scores.size(-1)
+    recent = torch.arange(older, older + window_size, device=indices.device).expand(*indices.shape[:-1], -1)
+    return torch.cat((indices, recent), dim=-1).unsqueeze(-1).expand(-1, -1, -1, dim)
+
+
 def keep_topk(key_states: torch.Tensor, value_states: torch.Tensor, scores: torch.Tensor,
               capacity: int, window_size: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather the top-``capacity`` older entries per head (position order) plus the window."""
-    indices = scores.topk(capacity, dim=-1).indices.sort(dim=-1).values
-    # Append the window to the indices to avoid copying both selected K/V tensors twice.
-    length = key_states.size(2)
-    recent = torch.arange(length - window_size, length, device=indices.device).expand(*indices.shape[:-1], -1)
-    keep = torch.cat((indices, recent), dim=-1).unsqueeze(-1).expand(-1, -1, -1, key_states.size(-1))
+    keep = _keep_indices(scores, capacity, window_size, key_states.size(-1))
     return key_states.gather(2, keep), value_states.gather(2, keep)
 
 
@@ -100,14 +106,20 @@ class StreamingSnapKV(SnapKVCompressor):
 
     streaming = True
 
-    def stream_evict(self, layer_idx, q, k, v):
+    def stream_indices(self, layer_idx, q, k):
         # Split independent KV heads to bound the transient FP32 softmax workspace.
         groups = q.size(1) // k.size(1)
-        elements = q.size(0) * groups * min(q.size(2), self.window_size) * k.size(2)
+        n = min(q.size(2), self.window_size)
+        elements = q.size(0) * groups * n * k.size(2)
         heads = max(1, (8 * 1024**2) // elements)
+        mask = torch.ones(n, n, dtype=torch.bool, device=q.device).triu_(1)
         scores = [observation_window_scores(q[:, start * groups:(start + heads) * groups],
                                             k[:, start:start + heads], self.window_size,
-                                            self.kernel_size, self.pooling, self.gqa_score_agg)
+                                            self.kernel_size, self.pooling, self.gqa_score_agg, mask=mask)
                   for start in range(0, k.size(1), heads)]
-        return keep_topk(k, v, torch.cat(scores, dim=1), self.max_capacity_prompt - self.window_size,
-                         self.window_size)
+        scores = scores[0] if len(scores) == 1 else torch.cat(scores, dim=1)
+        return _keep_indices(scores, self.max_capacity_prompt - self.window_size, self.window_size, k.size(-1))
+
+    def stream_evict(self, layer_idx, q, k, v):
+        keep = self.stream_indices(layer_idx, q, k)
+        return k.gather(2, keep), v.gather(2, keep)

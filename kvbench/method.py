@@ -3,7 +3,7 @@
 from snapkv.options import SnapKVSettings
 
 NAME = "SnapKV"
-SOURCE_FILES = ["snapkv/compressor.py", "snapkv/options.py"]
+SOURCE_FILES = ["kvbench/method.py", "snapkv/compressor.py", "snapkv/options.py"]
 
 
 def plan(window, target_bytes, layers, groups, dim, reserve):
@@ -29,24 +29,35 @@ class Cache:
     def reset(self):
         self.length = 0
 
-    def prefill(self, q, k, v, causal):
+    def prefill(self, q, k, v, causal, *, need_output=True):
         import torch
 
+        capacity = self.method.max_capacity_prompt
         end = self.length + k.size(2)
         # Before the query, spare suffix slots can hold a temporary block.
-        if end <= self.k.size(2):
+        in_cache = end <= self.k.size(2)
+        if in_cache:
             self.k[:, :, self.length:end].copy_(k)
             self.v[:, :, self.length:end].copy_(v)
             k, v = self.k[:, :, :end], self.v[:, :, :end]
         elif self.length:
             k = torch.cat((self.k[:, :, :self.length], k), dim=2)
             v = torch.cat((self.v[:, :, :self.length], v), dim=2)
-        output = causal(q, k, v)
-        if end > self.method.max_capacity_prompt:
-            k, v = self.method.stream_evict(self.layer, q, k, v)
-            self.k[:, :, :k.size(2)].copy_(k)
-            self.v[:, :, :v.size(2)].copy_(v)
-        self.length = k.size(2)
+        output = causal(q, k, v) if need_output else None
+        if end > capacity:
+            keep = self.method.stream_indices(self.layer, q, k)
+            if in_cache and self.k.size(2) > 2 * capacity:
+                # For an oversized suffix, one compact temporary at a time is cheaper.
+                self.k[:, :, :capacity].copy_(k.gather(2, keep))
+                self.v[:, :, :capacity].copy_(v.gather(2, keep))
+            else:
+                if in_cache:
+                    # Read old K into a fresh buffer before reusing its storage for V.
+                    # With concatenated inputs both original buffers are already free.
+                    self.k, self.v = torch.empty_like(self.k), self.k
+                torch.gather(k, 2, keep, out=self.k[:, :, :capacity])
+                torch.gather(v, 2, keep, out=self.v[:, :, :capacity])
+        self.length = min(end, capacity)
         return output
 
 

@@ -55,3 +55,39 @@ def test_documents_match_streaming_snapkv_and_preserve_append_space(reserve):
 def test_reserve_cannot_squeeze_out_the_observation_window():
     with pytest.raises(ValueError, match="window_size"):
         plan(128, 16 * 2 * 16 * 4, 1, 2, 16, 8)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("reserve", [4, 16, 32])
+def test_skipped_attention_still_compacts_tied_scores_and_preserves_suffix(reserve):
+    # Exercise separate sources, rotation of the previous K and an oversized suffix.
+    capacity, block, window = 19, 8, 8
+    row = plan(128, (capacity + reserve) * 2 * 16 * 4, 1, 2, 16, reserve)
+    cache, = build(model(1, 2, 16, "cpu"), row, reserve)
+
+    def unused(*args):
+        pytest.fail("unused final layer attention must not be computed")
+
+    tags = torch.arange(capacity + 3 * block, dtype=torch.bfloat16)
+    tags = tags.view(1, 1, -1, 1).expand(1, 2, -1, 16)
+    retained = tags[:, :, :capacity]
+    q = torch.zeros(1, 6, capacity, 16, dtype=torch.bfloat16)
+    assert cache.prefill(q, retained, -retained, unused, need_output=False) is None
+    # All older entries tie. Use the original sorted topk before chronological sorting.
+    scores = torch.ones(1, 2, capacity + block - window, dtype=q.dtype)
+    indices = scores.topk(capacity - window).indices.sort().values
+    indices = indices.unsqueeze(-1).expand(-1, -1, -1, 16)
+    for start in range(capacity, tags.size(2), block):
+        incoming = tags[:, :, start:start + block]
+        both = torch.cat((retained, incoming), dim=2)
+        retained = torch.cat((both.gather(2, indices), incoming), dim=2)
+        assert cache.prefill(q[:, :, :block], incoming, -incoming, unused, need_output=False) is None
+        assert cache.length == capacity
+        assert torch.equal(cache.k[:, :, :capacity], retained)
+        assert torch.equal(cache.v[:, :, :capacity], -retained)
+        assert cache.k.data_ptr() != cache.v.data_ptr()
+        assert cache.k.untyped_storage().nbytes() + cache.v.untyped_storage().nbytes() == row["allocated_bytes"]
+    cache.k[:, :, capacity:].fill_(1)
+    cache.v[:, :, capacity:].fill_(2)
+    assert torch.equal(cache.k[:, :, :capacity], retained)
+    assert torch.equal(cache.v[:, :, :capacity], -retained)
