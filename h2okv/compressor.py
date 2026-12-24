@@ -92,18 +92,20 @@ def accumulated_attention(query_states: torch.Tensor, key_states: torch.Tensor, 
 
 
 def attention_with_scores(query_states: torch.Tensor, key_states: torch.Tensor, value_states: torch.Tensor,
-                          agg: str, chunk_size: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+                          agg: str, chunk_size: int | None = None, *,
+                          need_output: bool = True) -> tuple[torch.Tensor | None, torch.Tensor]:
     """Explicit attention of the last ``T`` positions over the cache, also returning Σ_queries probabilities.
 
     Queries are taken ``chunk_size`` at a time (all at once when None), so a long prompt chunk never
-    materialises its whole T x L probability matrix; the result does not depend on the chunking.
+    materialises its whole T x L probability matrix. For unused final-layer rows, only the
+    column sums are needed to keep the exact same H2O history.
     """
     B, H, T, D = query_states.shape
     H_kv, L = key_states.size(1), key_states.size(2)
     groups = H // H_kv
     # Fold grouped heads into the query dimension. Never broadcast/copy the cache per query head.
     keys_t = key_states.flatten(0, 1).transpose(1, 2)
-    values = value_states.flatten(0, 1)
+    values = value_states.flatten(0, 1) if need_output else None
     fused = (_fused_scores(query_states.device)
              if D == 128 and query_states.dtype == torch.bfloat16 and not query_states.requires_grad
              and not key_states.requires_grad else None)
@@ -119,26 +121,37 @@ def attention_with_scores(query_states: torch.Tensor, key_states: torch.Tensor, 
             summed = fused(scores, offset)  # overwrites BF16 logits with BF16 probabilities
         else:
             scores.div_(math.sqrt(D))
-            if T > 1:
-                future = torch.ones(rows, L, dtype=torch.bool, device=scores.device).triu_(offset + 1)
-                scores.masked_fill_(future, torch.finfo(scores.dtype).min)
+            # All cached columns and the first new key are visible to every row.
+            if offset + 1 < L:
+                tail = scores[..., offset + 1:]
+                future = torch.ones(rows, tail.size(-1), dtype=torch.bool, device=scores.device).triu_()
+                tail.masked_fill_(future, torch.finfo(scores.dtype).min)
+                del tail, future
             probs = F.softmax(scores, dim=-1, dtype=torch.float32)
             summed = probs.sum(dim=-2)
-            scores = probs.to(value_states.dtype)
+            if need_output:
+                scores = probs.to(value_states.dtype)
             del probs
-        output = torch.bmm(scores.view(B * H_kv, groups * rows, L), values)
-        outputs.append(output.view(B, H, rows, D))
+        if need_output:
+            output = torch.bmm(scores.view(B * H_kv, groups * rows, L), values)
+            outputs.append(output.view(B, H, rows, D))
         del scores
-        total = summed if total is None else total + summed
-    output = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=2)
+        total = summed if total is None else total.add_(summed)
+    output = None
+    if need_output:
+        output = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=2)
     return output, reduce_group_scores(total.view(B, H_kv, groups, L), groups, agg)
+
+
+def heavy_indices(scores: torch.Tensor, capacity: int, window_size: int) -> torch.Tensor:
+    older = scores[..., :scores.size(-1) - window_size]
+    return older.topk(capacity, dim=-1).indices.sort(dim=-1).values
 
 
 def keep_heavy_hitters(scores: torch.Tensor, capacity: int, window_size: int, *tensors: torch.Tensor):
     """Keep the top-``capacity`` older entries per head (position order) plus the last ``window_size``."""
     length = scores.size(-1)
-    older = scores[..., :length - window_size]
-    indices = older.topk(capacity, dim=-1).indices.sort(dim=-1).values
+    indices = heavy_indices(scores, capacity, window_size)
     recent = torch.arange(length - window_size, length, device=scores.device).expand(*indices.shape[:-1], -1)
     keep = torch.cat((indices, recent), dim=-1)
     out = []

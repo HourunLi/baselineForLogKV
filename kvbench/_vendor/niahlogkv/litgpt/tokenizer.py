@@ -217,10 +217,16 @@ class Tokenizer:
                     return index
             raise ValueError("No mapped token on query side of document boundary")
 
+        # Batch APIs release the GIL while rank zero runs the previous inference batch.
+        batch = getattr(self.processor, "encode_batch", None)
+        fast = getattr(self.processor, "encode_batch_fast", None)
         offset = prefix = 0
         while True:
             cut = _WORD_BREAK.search(text, max(start + 1, offset + _CHARS), end) if self._qwen3 else None
-            encoding = self.processor.encode(text[offset:cut.start() if cut else len(text)])
+            part = text[offset:cut.start() if cut else len(text)]
+            # Only chunks that touch a query boundary need the character-to-token map.
+            encode = fast if (offset or not start) and (cut or end == len(text)) else batch
+            encoding = encode([part])[0] if self._qwen3 and encode and len(text) >= _CHARS else self.processor.encode(part)
             if not offset:
                 raw = encoding.ids
                 if start:

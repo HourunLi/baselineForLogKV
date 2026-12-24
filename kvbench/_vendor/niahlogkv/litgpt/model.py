@@ -220,6 +220,13 @@ class GPT(nn.Module):
             x = x * torch.tensor(self.config.n_embd**0.5, dtype=x.dtype)
 
         for block_idx, block in enumerate(self.transformer.h):
+            # Cache-only chunks still need the last layer's exact Q/K/V and eviction scores.
+            # Its output projection and MLP cannot affect any later layer or requested logit.
+            if (block_idx == self.config.n_layer - 1 and lm_head_start == T and not lm_head_chunk_size
+                    and input_pos is not None and self.config.rope_indices is None
+                    and hasattr(block.attn, "method_cache") and not self.training and not torch.is_grad_enabled()):
+                block.attn(block.norm_1(x), cos, sin, mask, input_pos, input_pos_maxp1, cache_only=True)
+                return x.new_empty((idx.size(0), 0, self.lm_head.out_features))
             if self.config.rope_indices is not None:
                 x = block(
                     x,
@@ -1081,7 +1088,9 @@ class CausalSelfAttention(nn.Module):
         input_pos: torch.Tensor | None = None,
         input_pos_maxp1: int | None = None,
         span_ends: list[list[bool]] | None = None,
-    ) -> torch.Tensor:
+        *,
+        cache_only: bool = False,
+    ) -> torch.Tensor | None:
         # Notation:
         # - B          | batch size
         # - T          | time-step (sequence length)
@@ -1171,6 +1180,8 @@ class CausalSelfAttention(nn.Module):
             k = torch.cat((k_roped, k[..., rope_n_elem:]), dim=-1)
 
         if input_pos is not None and hasattr(self, "method_cache"):
+            if cache_only:
+                return self.method_cache(q, k, v, need_output=False)
             y = self.method_cache(q, k, v)
             return self.proj(y.transpose(1, 2).reshape(B, T, -1))
 

@@ -57,3 +57,69 @@ def test_document_matches_streaming_h2o_before_freeze_and_after_reset():
             assert torch.equal(cache.v[:, :, :cache.length], reference.v)
             assert torch.equal(cache.scores[:, :, :cache.length], reference.scores)
         assert pointers == [t.data_ptr() for t in (cache.k, cache.v, cache.scores)]
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+@torch.inference_mode()
+def test_one_buffer_compaction_keeps_exact_old_topk_ties_and_recent_rows(device, monkeypatch):
+    target = 2 * (17 * 516 + 4352 * 512)
+    p = plan(33792, target, 1, 2, 128, 4352)
+    cache, = build(model(1, 2, 128, device), p, 4352)
+    generator = torch.Generator(device=device).manual_seed(27)
+    gather = torch.gather
+    sizes = []
+
+    def track(src, dim, index, *, out):
+        sizes.append(out.size(2))
+        return gather(src, dim, index, out=out)
+
+    monkeypatch.setattr(torch, "gather", track)
+    for extra in (1, 257, 2048):
+        end = 17 + extra
+        for x in (cache.k, cache.v):
+            x[:, :, :end].normal_(generator=generator)
+        scores = torch.randint(0, 3, (1, 2, end), generator=generator, device=device).float()
+        indices = scores[..., :-8].topk(9).indices.sort().values
+        keep = torch.cat((indices, torch.arange(end - 8, end, device=device).expand(1, 2, -1)), dim=2)
+        rows = keep.unsqueeze(-1).expand(-1, -1, -1, 128)
+        expected = cache.k.gather(2, rows), cache.v.gather(2, rows), scores.gather(2, keep)
+        old_key, old_scores = cache.k.data_ptr(), cache.scores.data_ptr()
+        cache._compact(scores)
+        assert cache.length == 17
+        assert cache.v.data_ptr() == old_key and cache.scores.data_ptr() == old_scores
+        assert sizes == [9, 9, 9]  # only heavy rows use indexed reads
+        sizes.clear()
+        buffers = cache.k, cache.v, cache.scores
+        assert sum(x.untyped_storage().nbytes() for x in buffers) == p["allocated_bytes"]
+        for x, y in zip(buffers, expected):
+            assert torch.equal(x[:, :, :17], y)
+
+
+@torch.inference_mode()
+def test_score_only_prefill_skips_pv_but_preserves_every_cache_update(monkeypatch):
+    target = 2 * (17 * 516 + 2048 * 512)
+    p = plan(33792, target, 1, 2, 128, 1024)
+    full, lean = [build(model(1, 2, 128, "cpu"), p, 1024)[0] for _ in range(2)]
+    generator = torch.Generator().manual_seed(83)
+    calls = []
+    bmm = torch.bmm
+
+    def track(lhs, rhs):
+        calls.append(rhs.data_ptr())
+        return bmm(lhs, rhs)
+
+    monkeypatch.setattr(torch, "bmm", track)
+    for n in (7, 263, 1):
+        q, k, v = [torch.randn(1, n, h, 128, dtype=torch.bfloat16, generator=generator).transpose(1, 2)
+                   for h in (8, 2, 2)]
+        blocks = (n + 255) // 256
+        assert full.prefill(q, k, v, None).shape == q.shape
+        assert calls == [full.k.data_ptr(), full.v.data_ptr()] * blocks
+        calls.clear()
+        assert lean.prefill(q, k, v, None, need_output=False) is None
+        assert calls == [lean.k.data_ptr()] * blocks
+        calls.clear()
+        assert full.length == lean.length
+        for field in ("k", "v", "scores"):
+            assert torch.equal(getattr(full, field)[:, :, :full.length], getattr(lean, field)[:, :, :lean.length])

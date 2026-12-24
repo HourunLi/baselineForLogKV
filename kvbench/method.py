@@ -3,8 +3,8 @@
 from h2okv.logkv_budget import streaming_budget
 
 NAME = "H2O"
-SOURCE_FILES = ["h2okv/__init__.py", "h2okv/logkv_budget.py", "h2okv/compressor.py",
-                "h2okv/options.py", "h2okv/fused_scores.py"]
+SOURCE_FILES = ["kvbench/method.py", "h2okv/__init__.py", "h2okv/logkv_budget.py",
+                "h2okv/compressor.py", "h2okv/options.py", "h2okv/fused_scores.py"]
 CHUNK = 2048
 
 
@@ -32,7 +32,25 @@ class Cache:
     def reset(self):
         self.length = 0
 
-    def prefill(self, q, k, v, causal):
+    def _compact(self, mass):
+        """Gather heavy rows once, then copy the contiguous recent window. Inference only."""
+        import torch
+        from h2okv.compressor import heavy_indices
+
+        recent = self.compressor.window_size
+        heavy = self.compressor.max_capacity_prompt - recent
+        idx = heavy_indices(mass, heavy, recent)
+        rows = idx.unsqueeze(-1).expand(-1, -1, -1, self.k.size(-1))
+        end = mass.size(-1)
+        # Read K first. Its old storage can now receive V on the same stream.
+        new_k = torch.empty_like(self.k)
+        for src, dst, index in ((self.k, new_k, rows), (self.v, self.k, rows), (mass, self.scores, idx)):
+            torch.gather(src, 2, index, out=dst[:, :, :heavy])
+            dst[:, :, heavy:heavy + recent].copy_(src[:, :, end - recent:end])
+        self.k, self.v = new_k, self.k
+        self.length = heavy + recent
+
+    def prefill(self, q, k, v, causal, *, need_output=True):
         from h2okv.compressor import attention_with_scores
 
         if q.size(2) > CHUNK:
@@ -42,9 +60,13 @@ class Cache:
         self.v[:, :, self.length:end].copy_(v)
         keys, values = self.k[:, :, :end], self.v[:, :, :end]
         output, mass = attention_with_scores(q, keys, values, self.compressor.gqa_score_agg,
-                                             self.compressor.score_chunk_size)
+                                             self.compressor.score_chunk_size, need_output=need_output)
         if self.length:
             mass[..., :self.length].add_(self.scores[..., :self.length])
+        if (mass.is_cuda and end > self.compressor.max_capacity_prompt
+                and not (mass.requires_grad or values.requires_grad)):
+            self._compact(mass)
+            return output
         kept = self.compressor.evict(mass, keys, values)
         if kept is not None:
             keys, values, mass = kept
