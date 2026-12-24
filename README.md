@@ -4,9 +4,12 @@
 
 ## Qwen3-8B 学生模型按 Ulysses 预算评测
 
-在 ModelArts 仓库根目录分别提交以下两个作业，每个节点各执行一次。两条命令只评测已有的 32K CPT 学生，启动时检查训练阶段、文件 SHA-256、模型结构和离线 NLTK 数据。默认读取 `/home/ma-user/work/bucket-pangu-green/lihourun/baselineForLogKV/checkpoints/qwen8b-hattention/cpt`。可用 `LLA_STUDENT_ROOT` 指定其父目录，或用 `LLA_CHECKPOINT_DIR` 直接指定 CPT 目录，后者优先。
+在 ModelArts 仓库根目录任选一条命令，每个节点执行一次。各命令只评测已有的 32K CPT 学生，启动时检查训练阶段、文件 SHA-256、模型结构和离线 NLTK 数据。默认读取 `/home/ma-user/work/bucket-pangu-green/lihourun/baselineForLogKV/checkpoints/qwen8b-hattention/cpt`。可用 `LLA_STUDENT_ROOT` 指定其父目录，或用 `LLA_CHECKPOINT_DIR` 直接指定 CPT 目录，后者优先。
 
 ```bash
+# 只跑 32K、256K、1M 长评，每任务最多 100 条，6 个阶段共 54 个入口
+bash majob.sh configs/lla_3.yaml
+
 # 六档独立长评，每任务最多 100 条，12 个阶段共 109 个入口
 bash majob.sh eval --ulysses long
 
@@ -14,9 +17,9 @@ bash majob.sh eval --ulysses long
 bash majob.sh eval --ulysses main
 ```
 
-长评覆盖 BABILong、文档 PPL、Books PPL 曲线、多轮 NIAH、LongBench v2、InfiniteBench（至 256K）和 RULER（SQuAD 至 128K）。主评测的 NIAH 使用 1K、2K、4K、8K、16K、32K。同一长度先运行 main 再运行 NIAH，缺失必需数据或任一阶段失败即停止。两条命令均可追加 `--print-config` 预览，无需权重。使用 `--preflight` 检查权重和启动环境，评测数据在实际任务加载时检查。
+长评覆盖 BABILong、文档 PPL、Books PPL 曲线、多轮 NIAH、LongBench v2、InfiniteBench（至 256K）和 RULER（SQuAD 至 128K）。主评测的 NIAH 使用 1K、2K、4K、8K、16K、32K。同一长度先运行 main 再运行 NIAH，缺失必需数据或任一阶段失败即停止。三条命令均可追加 `--print-config` 预览，无需权重。使用 `--preflight` 检查权重和启动环境，评测数据在实际任务加载时检查。
 
-文档 PPL 和 Books 分别默认读取 `$HF_HOME/long_ppl_data/emozilla--pg19-test` 和 `$HF_HOME/long_ppl_books_1m/emozilla--pg19`，可用 `LONG_PPL_DATA` 和 `LONG_PPL_BOOKS` 覆盖。512K、1M 优先读取对应的 `_1M` 覆盖值。输出位于 `${LLA_OUTPUT_DIR:-results/qwen8b-hattention}/ulysses-k48-p1024-hybrid/`，长评写入 `long<长度>/{main,niah}`，主评测写入 `main` 和 `niah`。长评使用从 `MAIN_EVAL_MASTER_PORT`（默认取 `MASTER_PORT` 或 6000）起的连续 12 个端口，主评测使用两个。
+文档 PPL 和 Books 分别默认读取 `$HF_HOME/long_ppl_data/emozilla--pg19-test` 和 `$HF_HOME/long_ppl_books_1m/emozilla--pg19`，可用 `LONG_PPL_DATA` 和 `LONG_PPL_BOOKS` 覆盖。512K、1M 优先读取对应的 `_1M` 覆盖值。输出位于 `${LLA_OUTPUT_DIR:-results/qwen8b-hattention}/ulysses-k48-p1024-hybrid/`，长评写入 `long<长度>/{main,niah}`，主评测写入 `main` 和 `niah`。从 `MAIN_EVAL_MASTER_PORT`（默认取 `MASTER_PORT` 或 6000）起，三档长评使用连续 6 个端口，六档长评使用 12 个，主评测使用 2 个。
 
 ### 常驻状态预算
 

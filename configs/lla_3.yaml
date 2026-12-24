@@ -1,0 +1,3 @@
+config: qwen8b_hattention_eval.yaml
+eval_main: false
+eval_lengths: [32k, 256k, 1m]

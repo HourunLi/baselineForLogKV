@@ -65,14 +65,14 @@ def test_ulysses_launch_previews(tmp_path):
                EVAL_LENGTHS="512K", LIMIT="1", NIAH_ONLY="1", EVAL_SUITES="ppl")
     env.pop("LLA_CHECKPOINT_DIR", None)
 
-    def preview(mode):
-        result = subprocess.check_output(["bash", "majob.sh", "eval", "--ulysses", mode, "--print-config"],
+    def preview(*args):
+        result = subprocess.check_output(["bash", "majob.sh", *args, "--print-config"],
                                          cwd=Path(__file__).resolve().parents[1], env=env, text=True)
         assert f"Checkpoint: {tmp_path}/cpt" in result
         assert "main limit: all; long limit: 100" in result
         return result.splitlines()
 
-    lines = preview("long")
+    lines = preview("eval", "--ulysses", "long")
     assert not any(line.startswith("Main: ") for line in lines)
     passes = [line.split("|") for line in lines if "|" in line]
     assert len(passes) == 6
@@ -83,7 +83,13 @@ def test_ulysses_launch_previews(tmp_path):
         assert len(tasks.split(",")) == (6 if i < 4 else 5)
         assert len(ruler.split(",")) == (13 if i < 3 else 12)
         assert "long_ppl_books_" in tasks and "babilong_" in tasks and "niah_turns_" in tasks
-    lines = preview("main")
+    subset = preview("configs/lla_3.yaml")
+    assert not any(line.startswith("Main: ") for line in subset)
+    assert [line.split("|") for line in subset if "|" in line] == [passes[i] for i in (0, 3, 5)]
+    budgets = [json.loads(line) for line in subset if line.startswith("{")]
+    assert budgets == [budget.ulysses_budget(window) for window in (33792, 263168, 1049600)]
+
+    lines = preview("eval", "--ulysses", "main")
     assert not any("|" in line for line in lines)
     assert len(next(line for line in lines if line.startswith("Main: ")).split(",")) == 49
     niah, lengths = next(line for line in lines if line.startswith("NIAH: ")).split(" at ")

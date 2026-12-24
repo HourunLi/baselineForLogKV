@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -e
 cd "$(dirname "$0")" || exit 1
+config=configs/qwen8b_hattention_eval.yaml
+if [[ ${1:-} -ef configs/lla_3.yaml ]]; then
+    config=$1
+    shift
+    set -- eval --ulysses long "$@"
+fi
 case ${1:-} in
     eval)
         if [[ ${2:-} != --ulysses || ( ${3:-} != long && ${3:-} != main ) || $# -gt 4 ||
@@ -19,7 +25,7 @@ case ${1:-} in
         if [[ $LLA_ULYSSES == main ]]; then
             export EVAL_MAIN=1 EVAL_LENGTHS=none
         fi
-        exec bash eval.sh "$@" configs/qwen8b_hattention_eval.yaml ;;
+        exec bash eval.sh "$@" "$config" ;;
     --eval-student)
         [[ $# == 1 ]] || exit 2
         export LLA_PIPELINE_EVAL_ONLY=1
