@@ -95,6 +95,9 @@ def _balance(jobs, world, kind):
         rank = job.index % world if sampled(job) else min(range(world), key=loads.__getitem__)
         shards[rank].append(job)
         loads[rank] += job.cost
+    # Transfer ownership to the shards. A suspended batch generator must not
+    # keep sent jobs alive after the driver releases the remote shard.
+    jobs.clear()
     for shard in shards:
         shard.sort(key=lambda job: job.index)
     return shards
@@ -107,8 +110,9 @@ def request_batches(lm, kind, requests, world):
     for job, nbytes in _jobs(lm, kind, requests):
         if jobs and (size + nbytes > world * (8 << 20) or len(jobs) >= world * 512):
             yield _balance(jobs, world, kind)
-            jobs, size = [], 0
+            size = 0
         jobs.append(job)
         size += nbytes
+        del job
     if jobs:
         yield _balance(jobs, world, kind)

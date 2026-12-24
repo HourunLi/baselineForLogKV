@@ -17,7 +17,8 @@
     "Initialize H2O weights on meta, rebuild the original CPU RoPE, skip unused prefix logits and share causal next-token scores for identical single-token choice contexts.",
     "Repackage the above H2O evaluator as kvbench. Replace H2O with the local frozen attention adapter. Record request input digests, live slots, peak memory and reserved cache bytes. Expose context-only compression before multi-turn questions and teacher-forced continuations.",
     "Pin Base model and tokenizer per Ulysses A6@2f81f4bc. Reuse adjacent tokenized prompts, skip unscored single-label decode after dense prefill, record per-option digests and actual compressed reads, reuse device position IDs and avoid empty RoPE concatenations.",
-    "Reuse the CentroidKV long-only launch path and private evaluator. Send document boundaries through rank-zero dispatch, keep whole-prompt token IDs, and freeze document KV before scoring or generation."
+    "Reuse the CentroidKV long-only launch path and private evaluator. Send document boundaries through rank-zero dispatch, keep whole-prompt token IDs, and freeze document KV before scoring or generation.",
+    "Bound rank-zero request construction, Arrow materialization, tokenization and sample logging. Keep lm-eval 0.4.11 renderers, scoring and original JSON schemas. The 512K/1M RULER renderer streams equivalent rows under the original cache identity."
   ],
   "long_evaluation_reference": {
     "branch": "Ulysses",
@@ -28,11 +29,11 @@
   "generator_sources": {
     "ruler_patch.py": {
       "upstream": "07a13cfb66e15b50a6fbaad631972f2e336cd413d98559e7c8b712d6812e061e",
-      "bundled": "daf113a80c4c99bf3596ee942ea8ad783bd461ddd58015c1ae17b85ed1c08633"
+      "bundled": "8231eb6b775696c640decdc5a0ea2c1136a9a36cd9c46f71d08d32748f1dc7a9"
     },
     "ruler_dataset_cache.py": {
       "upstream": "23039e42bb98be62d71704b9aeea1a99bf42bdad216e3e6e3b05337e09a75328",
-      "bundled": "7235b98c94f63000326531d74de9c02b79244fbaa6659ab4e114c9e6405a3e2a"
+      "bundled": "892e19eb0f6c96f59489f717ec4d0dfc3fffdc3777c24cb1a672bbee78377e15"
     }
   },
   "packaging_source": "https://github.com/HourunLi/baselineForLogKV/tree/dbaedbf9b30159daa95449479d7d3e084be8d197",
