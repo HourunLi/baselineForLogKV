@@ -3,6 +3,9 @@
 # a failed stage stops the job.
 set -eo pipefail
 cd "$(dirname "$0")"
+if [[ -f "${1:-}" ]] && grep -Eq '^protocol:[[:space:]]+query_agnostic' "$1"; then
+    exec bash kvbench/launch.sh "$@"
+fi
 
 usage="Usage: bash majob.sh [configs/qwen3_1.7b_32k_snapkv.yaml] [evaluation options, e.g. --limit 4 --output DIR]"
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
