@@ -43,6 +43,7 @@ from typing import Any
 import tqdm
 
 from kvbench._vendor.niahlogkv.utils import *
+from kvbench._vendor.niahlogkv.host_memory import bounded_harness
 from kvbench._vendor.niahlogkv.request_batches import encode_prompt, request_batches
 
 
@@ -131,12 +132,14 @@ def _host_memory(stage):
 
     status = read("/proc/self/status")
     rss = next((s.split(":", 1)[1].strip() for s in status.splitlines() if s.startswith("VmRSS:")), "n/a")
+    peak = next((s.split(":", 1)[1].strip() for s in status.splitlines() if s.startswith("VmHWM:")), "n/a")
     cg = "/sys/fs/cgroup/"
     current = read(cg + "memory.current", cg + "memory/memory.usage_in_bytes")
     maximum = read(cg + "memory.max", cg + "memory/memory.limit_in_bytes")
+    group_peak = read(cg + "memory.peak", cg + "memory/memory.max_usage_in_bytes")
     events = read(cg + "memory.events", cg + "memory/memory.failcnt").replace("\n", ", ")
     print(f"[host-memory][{_rank_label()}] {stage} rss={rss} cgroup_bytes={current}/{maximum} "
-          f"events_or_failcnt=[{events}]", flush=True)
+          f"peak_rss={peak} cgroup_peak_bytes={group_peak} events_or_failcnt=[{events}]", flush=True)
 
 
 @contextlib.contextmanager
@@ -1581,6 +1584,7 @@ class LogKVLM(LM):
                                                                global_request_index=job.index, rank=rank)
                     if rank:
                         dist.send_object_list([shard], dst=rank, group=self.process_group)
+                        shard.clear()  # send_object_list is blocking. Release remote tokens before local inference.
                 yield shards[0]
             for rank in range(1, world):
                 dist.send_object_list([None], dst=rank, group=self.process_group)
@@ -2188,6 +2192,7 @@ def _resolve_checkpoint_dir(checkpoint_dir: str, group=None) -> str:
 
 
 @auto_expand_env_vars
+@bounded_harness()
 def main(
     checkpoint_dir: str = "checkpoints/Qwen/Qwen3-0.6B-Base",
     benchmark: str = "debug",
@@ -2823,6 +2828,7 @@ def main(
 
                 # 🌟 第五步：生成 CSV 结果文件
                 extract_results_to_csv(results, benchmark, output_file)
+                _host_memory("after result serialization")
 
         eval_done = True
     finally:

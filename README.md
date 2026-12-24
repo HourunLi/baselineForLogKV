@@ -12,6 +12,14 @@ bash majob.sh configs/h2o_8b.yaml
 
 只跑 32K、64K、128K、256K、512K、1M 的长评。每档的 `long*/main` 包含 BABILong、长文 PPL、Books 各曲线点、四轮 NIAH、LongBench v2 和支持到 256K 的 InfiniteBench。`long*/niah` 跑 RULER，SQuAD 至 128K，后续各档 12 项。共 12 个阶段，独立 main 主评测关闭。
 
+### 长评的主机内存
+
+在 torch218 的 lm-eval 0.4.11 中，rank 0 按小批构造请求，评分与输出按需从原数据读取文档。零样本任务不再提前复制示例集，BABILong 的两个固定示例保留。完整样本、输入哈希、指标和两份 JSON 都保留。只对核验过的 Qwen3 tokenizer 在独立单词边界分段，其他词表或无安全分界的文本沿用整段编码。
+
+512K/1M RULER 冷缓存逐条写入，已有缓存可复用。PPL、Books 和手工 JSON 版 BABILong 使用本地临时 Arrow 文件，InfiniteBench 的渲染文本按需暂存。请为节点临时目录留出磁盘空间，内存文件系统会占用主机内存。原始数据与共享缓存无需清理。
+
+日志中的 `[host-memory]` 会列出进程当前与历史峰值 RSS、容器当前与峰值字节及内存事件。容器峰值包含其他进程及可回收的文件页，跨阶段可能累积。若发生超时，结合缺席 rank 的日志与 OOM 事件定位。
+
 ### 缓存与评分
 
 沿用本分支 H2O 的累计注意力质量与近期窗口各半的保留规则。FP32 累计分数计入常驻开销。2,048 个预填写入槽与后缀共用，按两者较大值计费。
