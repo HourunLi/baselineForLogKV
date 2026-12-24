@@ -338,6 +338,29 @@ def test_ulysses_plans_preserve_native_v4_and_match_reference_limits(monkeypatch
         cache_plan(33792)
 
 
+def test_ulysses_explicit_lengths(monkeypatch, capsys):
+    import json
+    import sys
+    from pathlib import Path
+    import pytest
+    from deepseek4.evaluate import main
+
+    def preview(*args):
+        monkeypatch.setattr(sys, "argv", ["evaluate", "--ulysses", "long", *args, "--print-config"])
+        main()
+        return json.loads(capsys.readouterr().out)
+
+    monkeypatch.setenv("EVAL_LENGTHS", "512k")
+    original = preview()
+    assert len(original["stages"]) == 12
+    three = preview("--lengths", "32k,256k,1m")
+    assert three["stages"] == [original["stages"][i] for i in (0, 1, 6, 7, 10, 11)]
+    assert Path(three["output"]) == Path(original["output"]) / "32k-256k-1m"
+    assert preview("--lengths", "1M")["stages"] == original["stages"][-2:]
+    with pytest.raises(SystemExit, match="2"):
+        preview("--lengths", "32k,typo")
+
+
 def test_platform_rendezvous(monkeypatch):
     from deepseek4.evaluate import launch_args
 

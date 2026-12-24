@@ -6,11 +6,14 @@
 
 ## 复用 DeepSeek4 CPT 权重评测
 
-在 ModelArts 的项目根目录，每节点执行所选命令一次。两条命令都只评测，沿用 `DEEPSEEK4_OUTPUT_DIR` 或 [8B 配置](configs/deepseek4/qwen8b.yaml) 的 `output_dir`。该目录需有完整导出的 `training.json`、`lit_model.pth`、`model_config.yaml`。加载时校验权重、架构与 Base tokenizer。
+在 ModelArts 的项目根目录，每节点执行所选命令一次。以下命令只评测，沿用 `DEEPSEEK4_OUTPUT_DIR` 或 [8B 配置](configs/deepseek4/qwen8b.yaml) 的 `output_dir`。该目录需有完整导出的 `training.json`、`lit_model.pth`、`model_config.yaml`。加载时校验权重、架构与 Base tokenizer。
 
 ```bash
 # 32K、64K、128K、256K、512K、1M，每档 main 和 RULER，每任务最多 100 条
 bash majob.sh eval --ulysses long
+
+# 只跑 32K、256K、1M 的全部长评任务，6 个阶段共 54 个入口
+bash majob.sh eval --ulysses long --lengths 32k,256k,1m
 
 # 原生 32K 主评测，49 个 main 入口和 20 个 NIAH 入口，默认不限样本
 bash majob.sh eval --ulysses main
@@ -20,7 +23,7 @@ bash majob.sh eval --ulysses main
 
 在 A800（SM80）上自动检测 Triton 注意力和 CSA 打分，无需安装 FlashMLA。在 Hopper（SM90）上保留官方 FlashMLA 预填充和 Triton 打分。查看启动日志的 `V4 inference` 可确认[实际后端和自检结果](docs/DEEPSEEK4.md#推理加速)。自检未通过时告警，相关运算走 BF16 PyTorch。启动器不安装依赖。
 
-结果写到 CPT 目录的 `evaluation/ulysses-k48-p1024-hybrid/`。长评写入 `long<长度>/{main,niah}/`，主评测写入 `main/` 和 `niah/`。已有阶段目录受保护，复跑可用 `--output` 指定新的输出根目录。
+结果写到 CPT 目录的 `evaluation/ulysses-k48-p1024-hybrid/`。长评写入 `long<长度>/{main,niah}/`，主评测写入 `main/` 和 `niah/`。显式选择三档时，默认在 `32k-256k-1m/` 子目录下保存各档结果，避免与六档任务冲突。已有阶段目录受保护，复跑可用 `--output` 指定新的输出根目录。
 
 ## 训练与原始评测流程
 

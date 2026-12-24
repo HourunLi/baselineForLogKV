@@ -148,7 +148,7 @@ def main():
     p.add_argument("--config", default=DEFAULT)
     plans = p.add_mutually_exclusive_group()
     plans.add_argument("--ulysses", choices=("long", "main"),
-                       help="Run the six full length passes or the native main + NIAH with Ulysses byte limits")
+                       help="Run long passes (all six by default) or native main + NIAH with Ulysses byte limits")
     plans.add_argument(
         "--full",
         action="store_true",
@@ -156,7 +156,7 @@ def main():
     )
     p.add_argument("--checkpoint", type=Path)
     p.add_argument("--output", type=Path)
-    p.add_argument("--lengths", default=os.getenv("EVAL_LENGTHS"))
+    p.add_argument("--lengths", help="Comma-separated lengths, e.g. --ulysses long --lengths 32k,256k,1m")
     p.add_argument("--suites", default=os.getenv("EVAL_SUITES", ""))
     p.add_argument("--main", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--yarn-mode", choices=("per_length", "fixed"), default=os.getenv("YARN_MODE", "per_length"))
@@ -167,7 +167,7 @@ def main():
     p.add_argument("--print-config", action="store_true")
     args = p.parse_args()
     cfg = config(args.config)
-    lengths = args.lengths or ",".join(cfg["eval_lengths"])
+    lengths = args.lengths or os.getenv("EVAL_LENGTHS") or ",".join(cfg["eval_lengths"])
     ultra = set(lengths.lower().split(",")) <= {"512k", "1m"}
     main_stage = args.main if args.main is not None else os.getenv("EVAL_MAIN", str(int(not ultra))) == "1"
     suites = args.suites or ("ruler,babilong,books,longbench2" if ultra else "")
@@ -186,6 +186,16 @@ def main():
     output = (args.output or model / "evaluation").resolve()
     if args.ulysses:
         output = output / ULYSSES
+    if args.ulysses == "long" and args.lengths is not None:
+        # Filter the fixed plan so each length retains its required tasks and cache budget.
+        try:
+            names = reference.parse_list(args.lengths, reference.LENGTHS, "--lengths")
+        except ValueError as exc:
+            p.error(str(exc))
+        selected = {reference.LENGTHS[name] for name in names}
+        rows = [row for row in rows if row["lengths"][0] in selected]
+        if args.output is None:
+            output = output / "-".join(names)
     if args.print_config:
         preview = dict(checkpoint=str(model), tokenizer=str(tokenizer), layout=LAYOUT, stages=rows)
         if args.ulysses:

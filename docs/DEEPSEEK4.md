@@ -34,16 +34,17 @@ bash majob.sh all
 
 ### Ulysses 预算对照
 
-[两条评测命令](../README.md#复用-deepseek4-cpt-权重评测)从现有 DeepSeek4 CPT 导出读取权重。默认目录为 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/deepseek4/cpt-32k-b128-2k`，可通过 `DEEPSEEK4_OUTPUT_DIR` 或 `--checkpoint` 覆盖。缺少最终导出或指纹不符时停止。训练分片不能替代最终权重。
+[评测命令](../README.md#复用-deepseek4-cpt-权重评测)从现有 DeepSeek4 CPT 导出读取权重。默认目录为 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/deepseek4/cpt-32k-b128-2k`，可通过 `DEEPSEEK4_OUTPUT_DIR` 或 `--checkpoint` 覆盖。缺少最终导出或指纹不符时停止。训练分片不能替代最终权重。
 
-- `--ulysses long` 独立跑六档共 12 个阶段，每档包括 RULER、BABILong QA1–5、LongBench v2、多轮 NIAH、单点 PPL、Books PPL 的各个曲线点。InfiniteBench 到 256K，RULER SQuAD 到 128K。每任务上限按配置为 100 条。32K 关闭 RoPE 缩放，后续各档的 YaRN 因子依次为 2、4、8、16、32。
+- `--ulysses long` 默认跑六档共 12 个阶段，每档包括 RULER、BABILong QA1–5、LongBench v2、多轮 NIAH、单点 PPL、Books PPL 的各个曲线点。InfiniteBench 到 256K，RULER SQuAD 到 128K。每任务上限按配置为 100 条。32K 关闭 RoPE 缩放，后续各档的 YaRN 因子依次为 2、4、8、16、32。
+- 追加 `--lengths 32k,256k,1m` 可从上述计划中选择三档，保留每档的完整任务和预算校验。Ulysses 模式忽略环境变量 `EVAL_LENGTHS`，只接受显式的长度参数。默认按所选长度创建子目录，指定 `--output` 时沿用原有输出规则。
 - `--ulysses main` 单独跑原生 32K 的 49 个 main 入口及 20 个 NIAH 入口，NIAH 使用 1K、2K、4K、8K、16K 和 32K，默认不限制样本。两组评测互不去重，所有选中任务都必跑。
 - 两组命令的总 PPL 默认读取 `$HF_HOME/long_ppl_data/emozilla--pg19-test`，Books 各档共用 `$HF_HOME/long_ppl_books_1m/emozilla--pg19`。可用 `LONG_PPL_DATA` 和 `LONG_PPL_BOOKS` 覆盖。512K/1M 优先采用对应的 `_1M` 环境变量。离线环境需准备 `$HF_HOME/nltk_data/tokenizers/punkt_tab/english/`。
 - 每阶段的 `protocol.json` 记录任务、数据、训练来源和预计缓存。评测前按底层 storage 去重统计实际分配，若与计划不符或超出 Ulysses 上限则停止。结果 JSON 的 `cache_budget` 包含 `target_cache_bytes`、`persistent_cache_bytes`、`unused_reference_bytes`，以及参考和实际的 `reference_kv_byte_compression_factor`、`kv_byte_compression_factor`。
 
 ### 推理加速
 
-两条命令都默认每次预填充 2048 个 token，保留 `DEEPSEEK4_PREFILL_CHUNK` 覆盖方式。每层的 Q 和分组 O 投影按整块运行。相同 theta 和 YaRN 参数的层共享按需计算的 RoPE 表，重置后按位置复用。只计算生成或评分所需的词表输出。
+各档评测默认每次预填充 2048 个 token，保留 `DEEPSEEK4_PREFILL_CHUNK` 覆盖方式。每层的 Q 和分组 O 投影按整块运行。相同 theta 和 YaRN 参数的层共享按需计算的 RoPE 表，重置后按位置复用。只计算生成或评分所需的词表输出。
 
 - 在 A800（SM80）上使用本项目的 Triton BF16 内核。每个查询从滑窗和共享压缩池直接读取 K=V。CSA 按选中索引读取，HCA 顺序读取已闭合的块。在线 Softmax 合并两者和每头的 sink。单 token 解码将历史分成最多 32 份，按各段的最大值、归一化分母和加权和合并，sink 仅计一次。整个过程无需复制完整压缩池或按查询展开历史 KV，临时分段归约空间不进入常驻缓存。
 - A800 首次设置缓存时独立验证注意力和 CSA 打分。注意力自检包含滑窗、CSA、HCA 和单步解码，逐查询逐头对照 FP32 参考，要求相对 L2 误差不超过 3%。成功时 `prefill` 和 `decode_attention` 都为 `triton_sm80`，`index_score` 为 `triton-<版本>`。无需 FlashMLA。可在仓库根目录用评测解释器执行 `python -m pytest -q -rs tests/deepseek4/test_index_score.py tests/deepseek4/test_sparse_attention.py` 做独立数值对照，不加载 CPT。
