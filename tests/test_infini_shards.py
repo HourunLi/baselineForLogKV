@@ -34,7 +34,7 @@ def _exercise_shards(rank, url):
             assert rank == 0 and log_samples
             # A scoring-only document must never be pickled for another rank.
             doc = {"local": lambda: True}
-            requests = [Instance("generate_until", doc, (str(i) + "x" * (4 << 20 if i == 1 else 0),
+            requests = [Instance("generate_until", doc, (str(i) + "x" * (9 << 20 if i == 1 else 0),
                                  {"turn_separator": "|"}), 0, ("test", i, 1)) for i in range(5)]
             assert model.generate_until(requests) == list("01234")
             assert all(req.doc is doc for req in requests)

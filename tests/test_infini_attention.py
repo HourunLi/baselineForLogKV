@@ -74,6 +74,12 @@ def test_transfer_causality_and_memory(base, pre_rope):
     torch.testing.assert_close(torch.cat(outputs, dim=1), full)
     model.reset_cache()
     torch.testing.assert_close(model(ids[:, :3], torch.arange(3)), full[:, :3])
+    model.reset_cache()
+    with pytest.raises(ValueError, match="contiguous"):
+        model(ids[:, :2], range(1, 3))
+    for output, (a, b) in zip(outputs, ((0, 2), (2, 3), (3, 4), (4, 11), (11, 16), (16, 17))):
+        actual = model(ids[:, a:b], range(a, b), lm_head_start=b-a if b < 17 else 0)
+        torch.testing.assert_close(actual, output[:, :0] if b < 17 else output, rtol=0, atol=0)
 
 
 def test_pre_rope_reads_and_backpropagate_across_segments(base):

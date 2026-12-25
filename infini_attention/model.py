@@ -230,11 +230,14 @@ class InfiniLM(Qwen3ForCausalLM):
                 raise ValueError("streaming requires an evaluation cache")
             start = cache.count
             end = start + idx.size(1)
-            if end > self.max_seq_length or not torch.equal(input_pos, torch.arange(start, end, device=idx.device)):
+            compact = isinstance(input_pos, range)
+            valid = input_pos == range(start, end) if compact else torch.equal(
+                input_pos, torch.arange(start, end, device=idx.device))
+            if end > self.max_seq_length or not valid:
                 raise ValueError("expected contiguous positions inside the configured window")
-            offset = start % self.config.infini_segment_length
-            if offset and getattr(self.config, "infini_pre_rope", False):
-                input_pos = torch.arange(start - offset, end, device=idx.device)
+            prefix = start % self.config.infini_segment_length if getattr(self.config, "infini_pre_rope", False) else 0
+            if compact or prefix:
+                input_pos = torch.arange(start - prefix, end, device=idx.device)
         else:
             if idx.size(1) > self.max_seq_length or getattr(self.model.layers[0], "cache", None) is not None:
                 raise ValueError("invalid uncached input")

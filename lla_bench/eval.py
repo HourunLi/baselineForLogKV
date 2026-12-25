@@ -44,6 +44,8 @@ import numpy as np
 from typing import Any
 
 import tqdm
+from types import SimpleNamespace
+from lla_bench.host_memory import WorkerShard, bounded_harness
 
 from lla_bench.utils import *
 
@@ -155,10 +157,7 @@ def _eval_progress(items, desc: str):
     leader = _is_main()
     if not leader or _eval_verbose():
         stream = tqdm.tqdm(items, desc=f"{desc} {_rank_label()}", position=_global_rank()) if _eval_verbose() else items
-        for i, item in enumerate(stream):
-            if INFINI_ULYSSES and not leader:
-                items[i] = None  # Release consumed worker prompts. Rank 0 keeps originals for scoring.
-            yield item
+        yield from stream
         return
     total = len(items)
     label = f"{desc} [{_rank_label()} 分片]"
@@ -1162,13 +1161,8 @@ class NativeLM(LM):
             return requests
         group = self.process_group
         if not _is_main():
-            shard = []
-            packet = [None]
-            while True:
-                dist.recv_object_list(packet, src=0, group=group)
-                if packet[0] is None:
-                    return shard
-                shard.extend(packet[0])
+            return WorkerShard(group)
+        _log_memory(f"{kind}: dispatch {len(requests)} requests")
 
         _broadcast_obj(kind, group=group)
         world = _world_size()
@@ -1177,8 +1171,10 @@ class NativeLM(LM):
             for i in range(rank, len(requests), world):
                 req = requests[i]
                 # A document can contain a second copy of a 1M prompt. Only the scorer needs it.
-                batch.append(dataclasses.replace(req, doc=None))
-                size += sum(sys.getsizeof(arg) for arg in req.args)
+                args = req.args
+                batch.append(SimpleNamespace(args=args, task_name=req.task_name, doc_id=req.doc_id,
+                                             idx=req.idx, metadata=req.metadata))
+                size += sum(sys.getsizeof(arg) for arg in args)
                 if size >= 1 << 20 or len(batch) == 512:
                     dist.send_object_list([batch], dst=rank, group=group)
                     batch, size = [], 0
@@ -1240,22 +1236,28 @@ class NativeLM(LM):
             raise ValueError("LOGKV_EVAL_PREFILL_CHUNK must be nonnegative")
         return chunk
 
+    def _positions(self, start, end):
+        # The driver knows both bounds. Validate them without a CUDA equality/sync per chunk.
+        if self.infini:
+            return range(start, end)
+        return torch.arange(start, end, device=self._device)
+
     def _forward(self, tokens, start, lm_head_start):
         """``self.model`` on ``tokens`` at positions start..start+T-1, logits from ``lm_head_start`` on, in chunks
         of ``_prefill_chunk()`` tokens when the input is longer."""
         T, chunk = int(tokens.numel()), self._prefill_chunk()
         if not chunk or T <= chunk:
-            return self.model(tokens[None], input_pos=torch.arange(start, start + T, device=self._device),
+            return self.model(tokens[None], input_pos=self._positions(start, start + T),
                               input_pos_maxp1=start + T, lm_head_start=lm_head_start)
         kept = []
         for a in range(0, T, chunk):
             b = min(a + chunk, T)
-            first = min(max(lm_head_start - a, 0), b - a - 1)  # a chunk before the scored span keeps one row
-            out = self.model(tokens[None, a:b], input_pos=torch.arange(start + a, start + b, device=self._device),
+            first = min(max(lm_head_start - a, 0), b - a)
+            out = self.model(tokens[None, a:b], input_pos=self._positions(start + a, start + b),
                              input_pos_maxp1=start + b, lm_head_start=first)
             if b > lm_head_start:
-                kept.append(out[:, max(lm_head_start - a, 0) - first:])
-        return torch.cat(kept, dim=1)
+                kept.append(out)
+        return torch.cat(kept, dim=1) if len(kept) > 1 else out
 
     def _generate_chunked(self, prompt, max_returned_tokens, temperature, top_k, top_p, *, timing=None):
         """litgpt's generate for a prompt prefilled in chunks (_forward): the same tokens, the prompt included and
@@ -1270,7 +1272,7 @@ class NativeLM(LM):
         logits, pos = self._forward(prompt, 0, prompt.numel() - 1), int(prompt.numel())
         for step in range(max_returned_tokens - pos):
             if step:
-                logits = self.model(token.view(1, 1), input_pos=torch.tensor([pos], device=self._device),
+                logits = self.model(token.view(1, 1), input_pos=self._positions(pos, pos + 1),
                                     input_pos_maxp1=pos + 1, lm_head_start=0)
                 pos += 1
             token = sample(logits, temperature=temperature, top_k=top_k, top_p=top_p).to(dtype=torch.int64)
@@ -1291,7 +1293,7 @@ class NativeLM(LM):
         return torch.cat(out)
 
     def _score_tokens(
-        self, ctx_enc: list[int], cont_enc: list[int], *, request_type: str = "loglikelihood", sample_id=None
+        self, ctx_enc: list[int] | torch.Tensor, cont_enc: list[int] | torch.Tensor, *, request_type: str = "loglikelihood", sample_id=None
     ) -> tuple[float, bool]:
         """Forward (context + continuation) and return
         ``(sum log p(continuation | context), is_greedy)``.
@@ -1315,7 +1317,8 @@ class NativeLM(LM):
         if len(ctx_enc) == 0:
             ctx_enc = [self.tokenizer.bos_id]
 
-        cpu_ids = torch.tensor([ctx_enc + cont_enc], dtype=torch.long)
+        cpu_ids = torch.cat((torch.as_tensor(ctx_enc, dtype=torch.long),
+                             torch.as_tensor(cont_enc, dtype=torch.long)))[None]
         input_hash = hashlib.sha256(cpu_ids.numpy().astype("<i8", copy=False)).hexdigest()
         inps = cpu_ids.to(self._device)
         seq_len = inps.size(1)
@@ -1334,10 +1337,9 @@ class NativeLM(LM):
                     score, is_greedy, forward_time = self._score_chunks(inps[0], ctx_len)
                 else:
                     t0 = time.perf_counter()
-                    input_pos = torch.arange(seq_len, device=self._device, dtype=torch.int64)
                     # Only the scoring span needs logits.
                     logits = self._forward(inps[0], 0, ctx_len - 1) if self._prefill_chunk() \
-                        else self.model(inps, input_pos=input_pos, lm_head_start=ctx_len - 1)
+                        else self.model(inps, input_pos=self._positions(0, seq_len), lm_head_start=ctx_len - 1)
                     _synchronize_inference_device(self._device)
                     forward_time = time.perf_counter() - t0
                 peak_memory = _inference_peak_memory(self._device)
@@ -1369,7 +1371,7 @@ class NativeLM(LM):
         # len(cont_enc) rows are the positions [ctx_len-1, seq_len-2] that
         # predict the continuation tokens.
         cont_logits = logits[0, : len(cont_enc)]
-        cont_targets = torch.tensor(cont_enc, dtype=torch.long, device=self._device)
+        cont_targets = inps[0, ctx_len:]
 
         return _score_continuation_logits(cont_logits, cont_targets)
 
@@ -1403,12 +1405,12 @@ class NativeLM(LM):
         results = []
 
         for i, req in enumerate(_eval_progress(local_requests, "loglikelihood")):
-            context, continuation = req.args[0], req.args[1]
+            context, continuation = req.args
 
-            ctx_enc = self.tokenizer.encode(context).tolist()
+            ctx_enc = self.tokenizer.encode(context)
             # Llama 3 等 use_bos=True：若对 continuation 再 encode 一次会多一个 BOS，拼接后破坏
             # loglikelihood 对齐；Qwen 通常无 BOS，bos=False 与默认行为一致。
-            cont_enc = self.tokenizer.encode(continuation, bos=False).tolist()
+            cont_enc = self.tokenizer.encode(continuation, bos=False)
 
             sample_id = _request_sample_id(req, global_request_index=i * dp_size + dp_rank, rank=dp_rank)
             results.append(self._score_tokens(ctx_enc, cont_enc, sample_id=sample_id))
@@ -1626,7 +1628,7 @@ class NativeLM(LM):
         for i, req in enumerate(_eval_progress(local_requests, "loglikelihood_rolling")):
             sample_id = _request_sample_id(req, global_request_index=i * dp_size + dp_rank, rank=dp_rank)
             (text,) = req.args
-            tokens = self.tokenizer.encode(text, bos=False).tolist()
+            tokens = self.tokenizer.encode(text, bos=False)
 
             total_logprob = 0.0
             # Non-overlapping windows; window size max_len - 1 leaves room for
@@ -1637,7 +1639,7 @@ class NativeLM(LM):
                 if start == 0:
                     ctx = [self.tokenizer.bos_id]
                 else:
-                    ctx = [tokens[start - 1]]
+                    ctx = tokens[start - 1:start]
                 logprob, _ = self._score_tokens(ctx, chunk, request_type="loglikelihood_rolling", sample_id=sample_id)
                 total_logprob += logprob
 
@@ -1757,6 +1759,7 @@ def main(
     eval_done = False
     eval_group = None
     eval_group_owned_here = False
+    harness = contextlib.ExitStack()
     try:
         if world_size > 1 and not dist.is_initialized():
             dist.init_process_group(backend="gloo", timeout=timedelta(hours=12))
@@ -1788,6 +1791,10 @@ def main(
             _check_task_lengths(benchmark.split(","), lm_model.max_length)
             _check_task_data(benchmark.split(","))
 
+        if os.getenv("INFINI_ULYSSES") in ("pre-rope", "long") and _is_main():
+            # Keep the scratch file alive until both complete sample logs have been written.
+            harness.enter_context(bounded_harness())
+            _log_memory("before simple_evaluate")
         with (
             _harness_logging(),
             _trace_hf_cache_resolution(),
@@ -1937,8 +1944,11 @@ def main(
                 # 🌟 第五步：生成 CSV 结果文件
                 extract_results_to_csv(results, benchmark, output_file)
 
+        if INFINI_ULYSSES and _is_main():
+            _log_memory("results saved")
         eval_done = True
     finally:
+        harness.close()
         try:
             if _dist_ready():
                 if eval_done:
