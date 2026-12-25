@@ -17,7 +17,8 @@ def ssd_scan(x, b, c, dt, a, state, tile=64):
         keys = b[:, :, 0].float().repeat_interleave(heads_per_group, dim=1)
         reads = c[:, :, 0].float().repeat_interleave(heads_per_group, dim=1)
         step = dt[:, :, 0, None, None].float()
-        state = (step * a[None, :, None, None]).exp() * state + step * keys.unsqueeze(-1) * x.float()
+        state = (step * a[None, :, None, None]).exp() * state
+        state.add_(step * keys.unsqueeze(-1) * x.float())
         return (reads.unsqueeze(-2) @ state).to(x.dtype), state
 
     # SSD within each tile, followed by SSD over the tile boundaries. Cap both
@@ -31,31 +32,42 @@ def ssd_scan(x, b, c, dt, a, state, tile=64):
         pad = -length % tile
 
         def blocks(t):
-            return F.pad(t[:, :, sl].float(), (0, 0, 0, pad)).unflatten(2, (-1, tile))
+            t = t[:, :, sl].float()
+            if pad:
+                t = F.pad(t, (0, 0, 0, pad))
+            return t.unflatten(2, (-1, tile))
 
         inputs, keys, reads = blocks(x), blocks(b), blocks(c)
         step = blocks(dt.unsqueeze(-1)).squeeze(-1)
         prefix = (step * a[None, :, None, None]).cumsum(-1)
         scaled = inputs * step.unsqueeze(-1)
-        decay = (prefix.unsqueeze(-1) - prefix.unsqueeze(-2)).clamp_max(0).exp().tril()
-        cb = (reads @ keys.transpose(-2, -1)).repeat_interleave(heads_per_group, dim=1)
-        within = (cb * decay) @ scaled
+        decay = (prefix.unsqueeze(-1) - prefix.unsqueeze(-2)).clamp_max_(0).exp_()
+        # Broadcast group scores over heads. Only inference can reuse tensors saved for backward.
+        decay = decay.unflatten(1, (b.size(1), heads_per_group))
+        cb = (reads @ keys.transpose(-2, -1)).unsqueeze(2)
+        if torch.is_grad_enabled():
+            decay = decay.tril() * cb
+        else:
+            decay.tril_().mul_(cb)
+        within = decay.flatten(1, 2) @ scaled
         end = prefix[..., -1]
         tail = (end.unsqueeze(-1) - prefix).exp().unsqueeze(-1)
         keys = keys.repeat_interleave(heads_per_group, dim=1)
-        delta = keys.transpose(-2, -1) @ (tail * scaled)
+        weighted = tail * scaled if torch.is_grad_enabled() else scaled.mul_(tail)
+        delta = keys.transpose(-2, -1) @ weighted
+        del keys, weighted, scaled, decay
 
         # Carry s_before[i] = A[i-1] s_before[i-1] + delta[i-1].
         ends = end.cumsum(-1)
         begins = F.pad(ends[..., :-1], (1, 0))
         cross = (begins.unsqueeze(-1) - ends.unsqueeze(-2)).clamp_max(0).exp().tril(-1)
         before = (cross @ delta.flatten(-2)).reshape_as(delta)
-        before = before + begins.exp()[..., None, None] * state.unsqueeze(2)
+        before.add_(begins.exp()[..., None, None] * state.unsqueeze(2))
         reads = reads.repeat_interleave(heads_per_group, dim=1)
-        y = within + (reads @ before) * prefix.exp().unsqueeze(-1)
+        y = within.add_((reads @ before).mul_(prefix.exp().unsqueeze(-1)))
         outputs.append(y.flatten(2, 3)[:, :, :length].to(x.dtype))
         state = before[:, :, -1] * end[:, :, -1, None, None].exp() + delta[:, :, -1]
-    return torch.cat(outputs, dim=2), state
+    return (outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=2)), state
 
 
 class Mamba2Mixer(nn.Module):

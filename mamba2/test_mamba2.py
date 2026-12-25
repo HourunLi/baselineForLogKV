@@ -42,6 +42,13 @@ def test_ssd_against_token_recurrence(length):
     torch.testing.assert_close(actual, ref, atol=8e-5, rtol=2e-5)
     torch.testing.assert_close(final, state, atol=2e-5, rtol=2e-5)
     args = (x, b, c, dt, a, initial)
+    with torch.no_grad():
+        # Scratch storage may be reused in inference but never alias the inputs.
+        snapshots = [t.clone() for t in args]
+        output, carry = ssd_scan(*args)
+        assert all(torch.equal(t, original) for t, original in zip(args, snapshots))
+        assert torch.equal(output, actual) and torch.equal(carry, final)
+
     def gradients(out, carry):
         return torch.autograd.grad(out.square().mean() + carry.mean(), args)
     for got, want in zip(gradients(actual, final), gradients(ref, state)):
