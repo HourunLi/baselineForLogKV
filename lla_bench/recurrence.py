@@ -37,8 +37,9 @@ def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128):
     """q/k [B,Q/KG,T,K], v [B,G,T,V], log_decay [B,G,T], positive weights [B,H,T,L].
 
     FP32 states and sums. Tiles are aligned powers of two so outside prefix
-    blocks stay at the same read level throughout a tile. The only pairwise
-    workspace is bounded by tile x tile. With cache=None this is differentiable.
+    blocks stay at the same read level throughout a tile. Pairwise operations
+    cover at most four independent tiles at a time. With cache=None this is
+    differentiable.
     """
     batch, query_heads, length, key_dim = q.shape
     heads, groups, value_dim = weights.size(1), v.size(1), v.size(-1)
@@ -49,6 +50,8 @@ def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128):
         raise ValueError("invalid sequence length, GQA shape, tile size or number of read levels")
     if cache is not None and end > cache.window:
         raise ValueError("recurrent cache window exceeded")
+    if cache is not None and torch.is_grad_enabled():
+        raise ValueError("a persistent inference cache requires no_grad")
     live = {j: cache.states[j] for j in range(start.bit_length()) if start & (1 << j)}
     outputs = []
     tile_indices = {}
@@ -57,54 +60,86 @@ def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128):
         limit = min(tile, end - pos, (pos & -pos) if pos else end)
         j = limit.bit_length() - 1
         width = 1 << j
-        span = slice(pos - start, pos - start + width)
-        q_tile, k_tile = q[:, :, span].float(), k[:, :, span].float()
-        query = _tile_heads(q_tile, heads).reshape(batch, groups, heads // groups, width, key_dim)
-        key, value = _tile_heads(k_tile, groups), v[:, :, span].float()
-        lam = weights[:, :, span].float().reshape(batch, groups, heads // groups, width, -1)
-        decay = log_decay[:, :, span].float().cumsum(-1)
+        # Aligned full tiles have independent local terms. Bound their temporary
+        # workspaces and retain the original order for all inter-tile operations.
+        n = min(4, (end - pos) // width) if width == tile and cache is not None else 1
+        span = slice(pos - start, pos - start + n * width)
 
-        # For a local causal pair (t,s), the most significant differing bit
-        # selects the left sibling of t's path. Diagonal pairs read level 0.
-        if width not in tile_indices:
-            ids = torch.arange(width, device=q.device)
-            xor = ids[:, None] ^ ids
-            levels = torch.bucketize(xor.contiguous(), 2 ** torch.arange(j + 1, device=q.device), right=True)
-            tile_indices[width] = levels, ids[:, None] < ids
-        levels, future = tile_indices[width]
-        factor = lam.gather(-1, levels.expand(*lam.shape[:-2], width, width))
-        delta = decay.unsqueeze(-1) - decay.unsqueeze(-2)
-        gate = delta.masked_fill(future, -torch.inf).exp()
+        def tiles(x):
+            x = x[:, :, span]
+            if n > 1:
+                x = x.unflatten(2, (n, width)).movedim(2, 0).flatten(0, 1)
+            return x.float()
+
+        q_tile, k_tile = tiles(q), tiles(k)
+        query = _tile_heads(q_tile, heads).reshape(n * batch, groups, heads // groups, width, key_dim)
+        key, value = _tile_heads(k_tile, groups), tiles(v)
+        lam = tiles(weights).reshape(n * batch, groups, heads // groups, width, -1)
+        decay = tiles(log_decay).cumsum(-1)
+
         if query_heads == k.size(1):
             # Mamba-2 shares B and C within a projection group. QK is identical
             # for its heads, while decays, values and level weights remain head-specific.
             shared_scores = q_tile @ k_tile.transpose(-2, -1)
-            scores = _tile_heads(shared_scores, heads).reshape(batch, groups, heads // groups, width, width)
+            scores = _tile_heads(shared_scores, heads).reshape(n * batch, groups, heads // groups, width, width)
         else:
             scores = query @ key.unsqueeze(2).transpose(-2, -1)
-        y = (scores * factor * gate.unsqueeze(2)) @ value.unsqueeze(2)
+        if width == 1 and cache is not None:
+            # The lone diagonal pair has level 0 and unit decay.
+            y = (scores * lam[..., :1]) @ value.unsqueeze(2)
+        else:
+            # For a local causal pair (t,s), the most significant differing bit
+            # selects the left sibling of t's path. Diagonal pairs read level 0.
+            if width not in tile_indices:
+                ids = torch.arange(width, device=q.device)
+                xor = ids[:, None] ^ ids
+                levels = torch.bucketize(xor.contiguous(), 2 ** torch.arange(j + 1, device=q.device), right=True)
+                tile_indices[width] = levels, ids[:, None] < ids
+            levels, future = tile_indices[width]
+            factor = lam.gather(-1, levels.expand(*lam.shape[:-2], width, width))
+            delta = decay.unsqueeze(-1) - decay.unsqueeze(-2)
+            gate = delta.masked_fill_(future, -torch.inf).exp_()
+            if cache is None:
+                factor = scores * factor * gate.unsqueeze(2)
+            else:
+                factor.mul_(scores).mul_(gate.unsqueeze(2))
+            y = factor @ value.unsqueeze(2)
 
         last = decay[..., -1:]
-        if live:
-            read_decay = decay.exp().unsqueeze(2)
-            carry_decay = last.exp().unsqueeze(-1)
-            for level, state in live.items():
-                read = query @ state.unsqueeze(2)
-                y = y + read * (read_decay * lam[..., level + 1]).unsqueeze(-1)
-                live[level] = state * carry_decay
-        outputs.append(y.reshape(batch, heads, width, value_dim).to(v.dtype))
+        read_decay = decay.exp().unsqueeze(2)
+        if cache is None:
+            # Preserve separate read and carry gradient paths during training.
+            carry = last.exp().unsqueeze(-1)
+            scales = lam[..., 1:]
+        else:
+            carry = read_decay[..., -1:]
+            scales = read_decay.unsqueeze(-1) * lam[..., 1:]
+        if width > 1 or cache is None:
+            key = key * (last - decay).exp().unsqueeze(-1)
+        states = key.transpose(-2, -1) @ value
+        parts = (states, query, scales, carry, y)
+        for state, query_i, scales_i, carry_decay, y_i in zip(*(x.split(batch) for x in parts)):
+            for level, prev in live.items():
+                read = query_i @ prev.unsqueeze(2)
+                scale = scales_i[..., level, None]
+                if cache is None:
+                    y_i = y_i + read * (read_decay.unsqueeze(-1) * scale)
+                    live[level] = prev * carry_decay
+                else:
+                    # Only active states are read. Update them in place after this read.
+                    y_i.add_(read.mul_(scale))
+                    prev.mul_(carry_decay)
+            outputs.append(y_i.reshape(batch, heads, width, value_dim).to(v.dtype))
 
-        # Advance all old states to the end of the tile and insert its summary.
-        state = (key * (last - decay).exp().unsqueeze(-1)).transpose(-2, -1) @ value
-        while j in live:
-            state = live.pop(j) + state
-            j += 1
-        live[j] = state
-        pos += width
+            # Advance the binary carry one tile at a time, exactly as at decode.
+            level = j
+            while level in live:
+                state = live.pop(level) + state
+                level += 1
+            live[level] = state
+            pos += width
 
     if cache is not None:
-        if torch.is_grad_enabled():
-            raise ValueError("a persistent inference cache requires no_grad")
         for level, state in live.items():
             cache.states[level].copy_(state)
         cache.count = end

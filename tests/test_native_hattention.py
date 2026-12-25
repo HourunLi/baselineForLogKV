@@ -50,3 +50,27 @@ def test_native_model_streaming_and_legacy_level_extension():
         summary = summarize_compression([row, second])
         assert summary["live_state_byte_ratio"] == ((row["live_state_bytes"] + second["live_state_bytes"])
                                                     / (row["dense_kv_bytes"] + second["dense_kv_bytes"]))
+
+
+@torch.no_grad()
+def test_batched_tiles_preserve_live_states_across_million_token_carry():
+    torch.manual_seed(37)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    count, length, heads = (1 << 20) - 1024, 1025, 4
+    cached, serial = [MatrixCache(1, heads, 128, 64, count + length, device) for _ in range(2)]
+    cached.count = serial.count = count
+    serial.states.copy_(cached.states.normal_())
+    q, k = (torch.randn(1, 1, length, 128, device=device) for _ in range(2))
+    v = torch.randn(1, heads, length, 64, device=device)
+    decay = -torch.rand(1, heads, length, device=device) * .01
+    weights = torch.rand(1, heads, length, 22, device=device)
+
+    actual = weak_attention(q, k, v, decay, weights, cached)
+    expected = torch.cat([
+        weak_attention(*(x[:, :, i:i + 128] for x in (q, k, v, decay, weights)), serial)
+        for i in range(0, length, 128)
+    ], dim=2)
+    # Separate calls visit the live levels in ascending order after every tile.
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-5)
+    assert cached.count == serial.count == (1 << 20) + 1
+    torch.testing.assert_close(cached.states[[0, 20]], serial.states[[0, 20]])

@@ -149,8 +149,9 @@ class Block(nn.Module):
     def _forward(self, hidden, chunk):
         # Only the mixer carries state. Split the tokenwise MLP at the same budget as LogKV.
         hidden = hidden + self.mixer(self.mixer_norm(hidden))
-        size = chunk or hidden.size(1)
-        return torch.cat([x + self.mlp(self.mlp_norm(x)) for x in hidden.split(size, dim=1)], dim=1)
+        if not chunk or hidden.size(1) <= chunk:
+            return hidden + self.mlp(self.mlp_norm(hidden))
+        return torch.cat([x + self.mlp(self.mlp_norm(x)) for x in hidden.split(chunk, dim=1)], dim=1)
 
 
 class HAttentionLM(nn.Module):
