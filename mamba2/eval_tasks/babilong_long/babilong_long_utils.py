@@ -13,6 +13,8 @@ from pathlib import Path
 
 import datasets
 
+from eval_tasks.long_ppl.mapped_rows import mapped_rows
+
 
 def process_results(doc, results):
     """Same case-insensitive substring metric as lm-eval's babilong/common_utils.py."""
@@ -31,6 +33,44 @@ def plain_paths(length, split):
     return base.with_suffix(".arrow"), base.with_suffix(".json")
 
 
+def _json_rows(stream):
+    """Read a JSON array of objects, including pretty printing and escaped brackets."""
+    decoder = json.JSONDecoder()
+
+    def advance(buf):
+        while not (buf := buf.lstrip()):
+            buf = stream.read(1 << 20)
+            if not buf:
+                raise ValueError("Unexpected end of BABILong array")
+        return buf
+
+    buf = advance("")
+    if not buf.startswith("["):
+        raise ValueError("Expected a BABILong JSON array")
+    buf = advance(buf[1:])
+    while True:
+        try:
+            row, end = decoder.raw_decode(buf)
+        except json.JSONDecodeError:
+            # Grow geometrically for a single long document that spans many chunks.
+            more = stream.read(max(len(buf), 1 << 20))
+            if not more:
+                raise
+            buf += more
+            continue
+        if not isinstance(row, dict):
+            raise ValueError("Expected a BABILong object")
+        yield row
+        buf = advance(buf[end:])
+        if buf.startswith("]"):
+            if buf[1:].strip() or any(chunk.strip() for chunk in iter(lambda: stream.read(1 << 20), "")):
+                raise ValueError("Trailing data after BABILong array")
+            return
+        if not buf.startswith(","):
+            raise ValueError("Missing separator between BABILong objects")
+        buf = advance(buf[1:])
+
+
 def load_plain(length, split):
     """Memory-map prepared ordinary Arrow files; manual ordinary JSON copies also work without a builder."""
     arrow, source = plain_paths(length, split)
@@ -47,7 +87,7 @@ def load_plain(length, split):
             data = datasets.Dataset.from_file(str(path), split=split, in_memory=False)
         else:
             with path.open(encoding="utf-8") as stream:
-                data = datasets.Dataset.from_list(json.load(stream), split=split)
+                data = mapped_rows(_json_rows(stream), split=split)
         if not len(data) or not {"input", "question", "target"} <= set(data.column_names):
             raise ValueError("empty data or missing input/question/target columns")
         return data

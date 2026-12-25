@@ -445,25 +445,25 @@ def cache_ppl(data: str, tokenizer: str, lines: list[str], lengths=None) -> None
     os.environ["LONG_PPL_DATA"] = data
     want = int(os.environ.get("LONG_PPL_DOCS", "100"))
     if lengths and any(n in ("512k", "1m") for n in lengths):
-        docs = utils._documents({"pretrained": tokenizer}, utils.LONGEST_1M, progress=_progress(lines))
-        lines.append(f"long_ppl_512k/1m: {len(docs)} shared documents of >= {utils.LONGEST_1M} tokens "
+        found_docs = utils.prepare_selection({"pretrained": tokenizer}, utils.LONGEST_1M, progress=_progress(lines))
+        lines.append(f"long_ppl_512k/1m: {found_docs} shared documents of >= {utils.LONGEST_1M} tokens "
                      f"from {data} (want {want}); cache {utils.cache_dir()}")
         if all(n in ("512k", "1m") for n in lengths):
             return
     try:
-        docs = utils._documents({"pretrained": tokenizer}, progress=_progress(lines))
+        found_docs = utils.prepare_selection({"pretrained": tokenizer}, progress=_progress(lines))
     except ValueError:
         ppl_data_stats(data, tokenizer, utils, lines)
         raise
-    lines.append(f"long_ppl: {len(docs)} documents of >= {utils.LONGEST} tokens from {data} (want {want}); "
+    lines.append(f"long_ppl: {found_docs} documents of >= {utils.LONGEST} tokens from {data} (want {want}); "
                  f"cache {utils.cache_dir()}")
     try:
-        found = len(utils._documents({"pretrained": tokenizer}, utils.LONGEST_256K, progress=_progress(lines)))
+        found = utils.prepare_selection({"pretrained": tokenizer}, utils.LONGEST_256K, progress=_progress(lines))
     except ValueError:
         found = 0
     lines.append(f"long_ppl_256k: {found} documents of >= {utils.LONGEST_256K} tokens from {data} (want {want})"
                  + ("" if found else "; long_ppl_256k cannot run on this data"))
-    if min(len(docs), found) < want:
+    if min(found_docs, found) < want:
         ppl_data_stats(data, tokenizer, utils, lines)
         lines.append("  fewer than wanted: point --ppl-data at more shards, or if the rows are pieces of longer "
                      "texts, rerun with LONG_PPL_CONCAT=1 (and run eval.sh with it too)")
@@ -540,9 +540,9 @@ def cache_ppl_books(data: str, tokenizer: str, lines: list[str], longest: int | 
     longest = longest or utils.LONGEST_256K
     os.environ["LONG_PPL_BOOKS"] = data
     want = int(os.environ.get("LONG_PPL_DOCS", "100"))
-    docs = utils._documents({"pretrained": tokenizer}, longest, env="LONG_PPL_BOOKS", progress=_progress(lines))
-    lines.append(f"long_ppl_books: {len(docs)} books of >= {longest} tokens from {data} (want {want}); "
-                 f"cache {utils.cache_dir()}" + ("" if len(docs) >= want else "; fewer than wanted: give more data"))
+    found_docs = utils.prepare_selection({"pretrained": tokenizer}, longest, env="LONG_PPL_BOOKS", progress=_progress(lines))
+    lines.append(f"long_ppl_books: {found_docs} books of >= {longest} tokens from {data} (want {want}); "
+                 f"cache {utils.cache_dir()}" + ("" if found_docs >= want else "; fewer than wanted: give more data"))
 
 
 def ppl_data_stats(data: str, tokenizer: str, utils, lines: list[str], files: int = 2, show: int = 5) -> None:

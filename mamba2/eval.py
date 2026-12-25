@@ -23,6 +23,8 @@ import numpy as np
 from typing import Any
 
 import tqdm
+from types import SimpleNamespace
+from host_memory import WorkerShard, bounded_harness
 
 from utils import *
 from fetch_nvidia import REPO as NVIDIA_REPO
@@ -105,6 +107,34 @@ def _eval_verbose() -> bool:
 def _eval_print(*args, **kwargs) -> None:
     if _is_main() or _eval_verbose():
         print(*args, **kwargs)
+
+
+def _log_memory(tag: str) -> None:
+    if not (_is_main() or _eval_verbose()):
+        return
+    import resource
+
+    def cgroup_value(v2, v1):
+        for path in (Path("/sys/fs/cgroup") / v2, Path("/sys/fs/cgroup/memory") / v1):
+            try:
+                raw = path.read_text().strip()
+            except OSError:
+                continue
+            return f"{int(raw) / 2**30:.1f}" if raw.isdecimal() else raw
+        return "n/a"
+
+    rss = "n/a"
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                rss = f"{int(line.split()[1]) / 2**20:.1f}"
+                break
+    except OSError:
+        pass
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**30 if sys.platform == "darwin" else 2**20)
+    used = cgroup_value("memory.current", "memory.usage_in_bytes")
+    limit = cgroup_value("memory.max", "memory.limit_in_bytes")
+    print(f"[mem][{_rank_label()}] {tag}: rss={rss} peak={peak:.1f} cgroup={used}/{limit} GiB", flush=True)
 
 
 def _eval_progress(items, desc: str):
@@ -1204,6 +1234,7 @@ class MambaEval(LM):
 
         self._device = device
         self.process_group = process_group
+        self.single_driver = arch_name == NVIDIA_REPO
         self._truncation_counts = {}
         self.swa_window_size = None
         overrides = dict(config_overrides or {})
@@ -1271,6 +1302,36 @@ class MambaEval(LM):
             print(f"⚠️ [{_rank_label()}] {kind}: 触发截断，保留 context/prompt 长度 {kept}；"
                   "本轮截断总数将在汇总时报告", flush=True)
 
+    def _request_shard(self, kind, requests):
+        """Only rank 0 owns lm-eval's tasks. Keep the original rank::world assignment."""
+        if not self.single_driver:
+            return requests[_global_rank()::_world_size()]
+        if not _dist_ready():
+            return requests
+        group = self.process_group
+        if not _is_main():
+            return WorkerShard(group)
+        _log_memory(f"{kind}: dispatch {len(requests)} requests")
+
+        _broadcast_obj(kind, group=group)
+        world = _world_size()
+        for rank in range(1, world):
+            batch, size = [], 0
+            for i in range(rank, len(requests), world):
+                req = requests[i]
+                # A document can contain a second copy of a 1M prompt. Only the scorer needs it.
+                args = req.args
+                batch.append(SimpleNamespace(args=args, task_name=req.task_name, doc_id=req.doc_id,
+                                             idx=req.idx, metadata=req.metadata))
+                size += sum(sys.getsizeof(arg) for arg in args)
+                if size >= 1 << 20 or len(batch) == 512:
+                    dist.send_object_list([batch], dst=rank, group=group)
+                    batch, size = [], 0
+            if batch:
+                dist.send_object_list([batch], dst=rank, group=group)
+            dist.send_object_list([None], dst=rank, group=group)
+        return requests[::world]
+
     def all_gather_results(self, local_result_list: list, tag: str = ""):
         for kind, count in self._truncation_counts.items():
             print(f"⚠️ [{_rank_label()}] {kind}: 本 rank 本轮共截断 {count} 次", flush=True)
@@ -1295,7 +1356,12 @@ class MambaEval(LM):
         dp_size = _world_size()
         all_results_list = [None for _ in range(dp_size)]
         t0 = time.perf_counter()
-        dist.all_gather_object(all_results_list, local_result_list, group=self.process_group)
+        if self.single_driver:
+            dist.gather_object(local_result_list, all_results_list if _is_main() else None, dst=0, group=self.process_group)
+            if not _is_main():
+                return []
+        else:
+            dist.all_gather_object(all_results_list, local_result_list, group=self.process_group)
 
         final_results = []
         max_load = max(len(r) for r in all_results_list)
@@ -1364,7 +1430,7 @@ class MambaEval(LM):
         return torch.cat(out)
 
     def _score_tokens(
-        self, ctx_enc: list[int], cont_enc: list[int], *, request_type: str = "loglikelihood"
+        self, ctx_enc: list[int] | torch.Tensor, cont_enc: list[int] | torch.Tensor, *, request_type: str = "loglikelihood"
     ) -> tuple[float, bool]:
         """Forward (context + continuation) and return
         ``(sum log p(continuation | context), is_greedy)``.
@@ -1388,7 +1454,8 @@ class MambaEval(LM):
         if len(ctx_enc) == 0:
             ctx_enc = [self.tokenizer.bos_id]
 
-        inps = torch.tensor([ctx_enc + cont_enc], dtype=torch.long, device=self._device)
+        inps = torch.cat((torch.as_tensor(ctx_enc, dtype=torch.long),
+                          torch.as_tensor(cont_enc, dtype=torch.long)))[None].to(self._device)
         seq_len = inps.size(1)
         ctx_len = len(ctx_enc)
 
@@ -1448,19 +1515,16 @@ class MambaEval(LM):
         return total_logprob, is_greedy, forward_time
 
     def loglikelihood(self, requests):
-        dp_rank = _global_rank()
-        dp_size = _world_size()
-
-        local_requests = requests[dp_rank::dp_size]
+        local_requests = self._request_shard("loglikelihood", requests)
         results = []
 
         for req in _eval_progress(local_requests, "loglikelihood"):
-            context, continuation = req.args[0], req.args[1]
+            context, continuation = req.args
 
-            ctx_enc = self.tokenizer.encode(context).tolist()
+            ctx_enc = self.tokenizer.encode(context)
             # Llama 3 等 use_bos=True：若对 continuation 再 encode 一次会多一个 BOS，拼接后破坏
             # loglikelihood 对齐；Qwen 通常无 BOS，bos=False 与默认行为一致。
-            cont_enc = self.tokenizer.encode(continuation, bos=False).tolist()
+            cont_enc = self.tokenizer.encode(continuation, bos=False)
 
             results.append(self._score_tokens(ctx_enc, cont_enc))
 
@@ -1546,7 +1610,7 @@ class MambaEval(LM):
         dp_rank = _global_rank()
         dp_size = _world_size()
 
-        local_requests = requests[dp_rank::dp_size]
+        local_requests = self._request_shard("generate_until", requests)
         results = []
 
         for local_i, req in enumerate(_eval_progress(local_requests, "generate_until")):
@@ -1647,16 +1711,13 @@ class MambaEval(LM):
         window starts from BOS). This matches lm-eval's standard rolling-window
         scoring; a ``pass`` stub would return None and break PPL tasks.
         """
-        dp_rank = _global_rank()
-        dp_size = _world_size()
-
-        local_requests = requests[dp_rank::dp_size]
+        local_requests = self._request_shard("loglikelihood_rolling", requests)
         results = []
 
         max_len = self.model.max_seq_length
         for req in _eval_progress(local_requests, "loglikelihood_rolling"):
             (text,) = req.args
-            tokens = self.tokenizer.encode(text, bos=False).tolist()
+            tokens = self.tokenizer.encode(text, bos=False)
 
             total_logprob = 0.0
             # Non-overlapping windows; window size max_len - 1 leaves room for
@@ -1667,7 +1728,7 @@ class MambaEval(LM):
                 if start == 0:
                     ctx = [self.tokenizer.bos_id]
                 else:
-                    ctx = [tokens[start - 1]]
+                    ctx = tokens[start - 1:start]
                 logprob, _ = self._score_tokens(ctx, chunk, request_type="loglikelihood_rolling")
                 total_logprob += logprob
 
@@ -1717,6 +1778,29 @@ def _resolve_checkpoint_dir(checkpoint_dir: str, group=None) -> str:
                 resolved = checkpoint_dir
 
     return _broadcast_obj(resolved, group=group)
+
+
+def _run_harness(lm, benchmark, metadata, limit):
+    """Construct, score and log every sample once. Workers only run their model calls."""
+    if lm.single_driver and _dist_ready() and not _is_main():
+        torch.manual_seed(evaluator.DEFAULT_OTHER_SEED)
+        while (kind := _broadcast_obj(None, group=lm.process_group)) is not None:
+            getattr(lm, kind)(None)
+        return None
+
+    results = evaluator.simple_evaluate(
+        model=lm,
+        tasks=["piqa"] if benchmark == "debug" else benchmark.split(","),
+        task_manager=_task_manager(metadata),
+        confirm_run_unsafe_code=True,
+        batch_size=1,
+        metadata=metadata,
+        limit=limit,
+        log_samples=True,
+    )
+    if lm.single_driver:
+        _broadcast_obj(None, group=lm.process_group)
+    return results
 
 
 @auto_expand_env_vars
@@ -1798,6 +1882,7 @@ def main(
     eval_done = False
     eval_group = None
     eval_group_owned_here = False
+    harness = contextlib.ExitStack()
     try:
         if world_size > 1 and not dist.is_initialized():
             dist.init_process_group(backend="gloo", timeout=timedelta(hours=12))
@@ -1831,21 +1916,18 @@ def main(
             _check_task_lengths(benchmark.split(","), lm_model.max_length)
             _check_task_data(benchmark.split(","))
 
+        if lm_model.single_driver and _is_main():
+            # Keep the scratch file alive until both complete sample logs have been written.
+            harness.enter_context(bounded_harness())
+            _log_memory("before simple_evaluate")
         with (
             _harness_logging(),
             _trace_hf_cache_resolution(),
             evaluation_sample_limit(limit),
         ):
-            results = evaluator.simple_evaluate(
-                model=lm_model,
-                tasks=["piqa"] if benchmark == "debug" else benchmark.split(","),
-                task_manager=_task_manager(metadata),
-                confirm_run_unsafe_code=True,
-                batch_size=1,
-                metadata=metadata,
-                limit=limit,
-                log_samples=True,
-            )
+            results = _run_harness(lm_model, benchmark, metadata, limit)
+        if lm_model.single_driver:
+            _log_memory("after simple_evaluate")
         _hb("simple_evaluate 已返回")
         if results:
             _drop_empty_lengths(results)
@@ -1896,6 +1978,8 @@ def main(
                     json.dump(results, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
                 print(f"💾 原始 results 已缓存到: {results_cache_file}")
             except Exception as e:
+                if lm_model.single_driver:
+                    raise
                 print(f"❌ 缓存 results 失败: {e}")
                 print(f"⚠️ 尝试使用备用方案...")
                 try:
@@ -1962,6 +2046,8 @@ def main(
                         json.dump(json_output, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
                     print(f"✅ 完整结果已保存到: {output_file}")
                 except Exception as e:
+                    if lm_model.single_driver:
+                        raise
                     print(f"❌ 保存完整结果失败: {e}")
                     print(f"⚠️ 尝试备用方案...")
                     try:
@@ -2007,8 +2093,11 @@ def main(
                 # 🌟 第五步：生成 CSV 结果文件
                 extract_results_to_csv(results, benchmark, output_file)
 
+        if lm_model.single_driver and _is_main():
+            _log_memory("results saved")
         eval_done = True
     finally:
+        harness.close()
         try:
             if _dist_ready():
                 if eval_done:
