@@ -69,7 +69,7 @@ def load_model(folder, device, options, *, ulysses=False):
     pre_rope = os.getenv("INFINI_ULYSSES") == "pre-rope"
     segment = ulysses_budget(window, pre_rope=pre_rope)["segment_length"] if ulysses else None
     model = InfiniLM.load_local(folder, segment=segment, window=window, yarn=yarn,
-                                pre_rope=pre_rope if ulysses else None).to(device).eval()
+                                pre_rope=pre_rope if ulysses else None, device=device).eval()
     c = model.config
     geometry = (c.num_hidden_layers, c.num_key_value_heads, c.head_dim)
     return model, EvalConfig(window, c.infini_segment_length, geometry, yarn), manifest

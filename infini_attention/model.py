@@ -8,7 +8,7 @@ from torch.nn import functional as F
 from torch.nn.attention.bias import causal_lower_right
 from torch.utils.checkpoint import checkpoint
 from transformers import Qwen3Config, Qwen3ForCausalLM
-from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb, rotate_half
+from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding, apply_rotary_pos_emb, rotate_half
 
 from lla_bench.litgpt.chunked_loss import chunked_linear_cross_entropy
 
@@ -87,13 +87,21 @@ class SegmentLayer(nn.Module):
             memory = ((query @ m) / (query @ z).clamp_min(1e-8)).reshape_as(q)
             if end == self.segment:
                 key = F.elu(k.float()) + 1
-                m = m + key.transpose(-1, -2) @ v.float()
-                z = z + key.sum(dim=-2).unsqueeze(-1)
+                update = key.transpose(-1, -2) @ v.float()
+                norm = key.sum(dim=-2).unsqueeze(-1)
+                if self.cache is not None and not torch.is_grad_enabled():
+                    m.add_(update)
+                    z.add_(norm)
+                else:
+                    m = m + update
+                    z = z + norm
         gate = (self.memory_gate.float() - 2.0).sigmoid()[None, :, None, None]
         out = torch.lerp(local.float(), memory, gate).to(x.dtype)
         x = x + attn.o_proj(out.transpose(1, 2).reshape(batch, length, -1))
+        if not mlp_chunk or length <= mlp_chunk:
+            return x + self.mlp(self.post_attention_layernorm(x)), m, z
         pieces = [part + self.mlp(self.post_attention_layernorm(part))
-                  for part in x.split(mlp_chunk or length, dim=1)]
+                  for part in x.split(mlp_chunk, dim=1)]
         return torch.cat(pieces, dim=1), m, z
 
     def forward(self, x, cos, sin, mlp_chunk):
@@ -125,7 +133,7 @@ class SegmentLayer(nn.Module):
                 cache.m.copy_(m)
                 cache.z.copy_(z)
             cache.count += x.size(1)
-        return torch.cat(parts, dim=1)
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
 
 
 class InfiniLM(Qwen3ForCausalLM):
@@ -139,7 +147,7 @@ class InfiniLM(Qwen3ForCausalLM):
 
     @classmethod
     def load_local(cls, folder, *, base=False, segment=None, window=None, yarn=None, dtype=torch.bfloat16,
-                   pre_rope=None):
+                   pre_rope=None, device="cpu"):
         cfg = Qwen3Config.from_pretrained(folder, local_files_only=True)
         raw = json.loads((Path(folder) / "config.json").read_text())
         if base == hasattr(cfg, "infini_segment_length") or raw.get("model_type") != "qwen3":
@@ -155,6 +163,10 @@ class InfiniLM(Qwen3ForCausalLM):
                 raise ValueError("YaRN original context must match the Qwen base")
             cfg.rope_scaling = {"rope_type": "yarn", "factor": float(yarn["factor"]),
                                 "beta_fast": yarn["beta_fast"], "beta_slow": yarn["beta_slow"]}
+        if not base and getattr(cfg, "infini_pre_rope", False) and dtype != torch.float32:
+            model = cls._load_mixed_cpt(Path(folder), cfg, dtype, device)
+            model.max_seq_length = window or cfg.max_position_embeddings
+            return model
         model, info = cls.from_pretrained(Path(folder), config=cfg, output_loading_info=True,
                                           torch_dtype=dtype, local_files_only=True, attn_implementation="sdpa")
         expected = {f"model.layers.{i}.memory_gate" for i in range(cfg.num_hidden_layers)} if base else set()
@@ -166,22 +178,40 @@ class InfiniLM(Qwen3ForCausalLM):
                     layer.memory_gate = nn.Parameter(torch.zeros_like(layer.memory_gate, dtype=torch.float32))
                 else:
                     nn.init.zeros_(layer.memory_gate)
-        elif getattr(cfg, "infini_pre_rope", False) and dtype is not torch.float32:
-            # HF 4.51 casts every tensor to the requested BF16 dtype. Read only
-            # the small FP32 gates from the export to retain the trained mixing.
-            from safetensors import safe_open
-            index = Path(folder) / "model.safetensors.index.json"
-            shards = json.loads(index.read_text())["weight_map"] if index.is_file() else None
-            for i, layer in enumerate(model.model.layers):
-                name = f"model.layers.{i}.memory_gate"
-                filename = shards[name] if shards else "model.safetensors"
-                with safe_open(Path(folder) / filename, framework="pt", device="cpu") as weights:
-                    gate = weights.get_tensor(name)
-                    if gate.dtype != torch.float32 or gate.shape != layer.memory_gate.shape:
-                        raise ValueError(f"expected FP32 Infini memory gate {name}")
-                    layer.memory_gate = nn.Parameter(gate.clone())
         model.max_seq_length = window or cfg.max_position_embeddings
-        return model
+        return model.to(device)
+
+    @classmethod
+    def _load_mixed_cpt(cls, folder, cfg, dtype, device):
+        """Stream the FP32 export to the evaluation device, retaining FP32 gates."""
+        from safetensors import safe_open
+
+        with torch.device("meta"):
+            model = cls(cfg)
+        # RoPE frequencies are computed on CPU by HF and are absent from the state dict.
+        model.model.rotary_emb = Qwen3RotaryEmbedding(cfg).to(device)
+        index = folder / "model.safetensors.index.json"
+        shards = json.loads(index.read_text())["weight_map"] if index.is_file() else None
+        files = sorted(set(shards.values())) if shards is not None else ["model.safetensors"]
+        state = {}
+        for filename in files:
+            if Path(filename).name != filename:
+                raise ValueError(f"invalid checkpoint asset name: {filename}")
+            with safe_open(folder / filename, framework="pt", device="cpu") as weights:
+                for name in weights.keys():
+                    if name in state or (shards is not None and shards.get(name) != filename):
+                        raise ValueError(f"incorrect Infini shard for {name}")
+                    tensor = weights.get_tensor(name)
+                    if name.endswith(".memory_gate"):
+                        if tensor.dtype != torch.float32:
+                            raise ValueError(f"expected FP32 Infini memory gate {name}")
+                    else:
+                        tensor = tensor.to(dtype)
+                    state[name] = tensor.to(device)
+        if shards is not None and state.keys() != shards.keys():
+            raise ValueError("incomplete Infini shard index")
+        model.load_state_dict(state, strict=True, assign=True)
+        return model.eval()
 
     def set_cache(self, batch=1):
         if self.training:

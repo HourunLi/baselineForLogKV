@@ -207,3 +207,35 @@ def test_needle_depth_counts_actual_tokens(base):
     buckets = report["by_task"][task]
     assert buckets["first_10_pct"] == buckets["first_third"] == {"n": 1, "correct": 1}
     assert buckets["needle_truncated"] == {"n": 1, "correct": 0}
+
+
+@torch.no_grad()
+def test_streamed_cpt_matches_hf_cast_with_fp32_gates_and_yarn(base, tmp_path):
+    folder = tmp_path / "pre-rope"
+    original = InfiniLM.load_local(base, base=True, segment=4, dtype=torch.float32, pre_rope=True)
+    for layer in original.model.layers:
+        layer.memory_gate.fill_(0.0123456)
+    original.save_pretrained(folder, max_shard_size="18KB")
+    yarn = dict(original_max_seq_len=32, factor=32, beta_fast=32, beta_slow=1)
+    streamed = InfiniLM.load_local(folder, window=1024, yarn=yarn)
+    reference = InfiniLM.from_pretrained(folder, config=streamed.config, local_files_only=True,
+                                         torch_dtype=torch.bfloat16, attn_implementation="sdpa")
+    for dst, src in zip(reference.model.layers, original.model.layers, strict=True):
+        dst.memory_gate = src.memory_gate
+    for name, param in reference.named_parameters():
+        torch.testing.assert_close(streamed.get_parameter(name), param, rtol=0, atol=0)
+    torch.testing.assert_close(streamed.model.rotary_emb.inv_freq, reference.model.rotary_emb.inv_freq,
+                               rtol=0, atol=0)
+    ids = torch.randint(32, (1, 16))
+    expected = reference(ids)
+    streamed.set_cache()
+    assert streamed(ids[:, :4], torch.arange(4), lm_head_start=4).shape == (1, 0, 32)
+    actual = streamed(ids[:, 4:], torch.arange(4, 16))
+    torch.testing.assert_close(actual, expected[:, 4:], rtol=0, atol=0)
+
+    path = folder / "model.safetensors.index.json"
+    index = json.loads(path.read_text())
+    index["weight_map"]["missing"] = next(iter(index["weight_map"].values()))
+    path.write_text(json.dumps(index))
+    with pytest.raises(ValueError, match="incomplete Infini shard"):
+        InfiniLM.load_local(folder)
