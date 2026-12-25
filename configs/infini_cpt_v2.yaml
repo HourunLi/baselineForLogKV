@@ -1,0 +1,17 @@
+base: /home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-8B-Base
+prolong: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/data
+output_root: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/Infini-Attention/pre-rope
+pre_rope: true
+context_length: 32768
+segment_length: 2048
+seed: 42
+num_workers: 2
+steps: 4000
+global_batch_size: 64
+micro_batch_size: 1
+lr: 5.0e-6
+min_lr: 3.0e-6
+gate_lr: 1.0e-3
+warmup_steps: 200
+weight_decay: 0.1
+save_interval: 800

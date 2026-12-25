@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 set -eu
 cd "$(dirname "$0")"
+if [[ ${1:-} == configs/infini_cpt_v2.yaml ]]; then
+    shift
+    set +u
+    source scripts/hattention_env.sh
+    exec "${PYTHON_BIN}" -m infini_attention.pipeline --train-only "$@"
+fi
+if [[ ${1:-} == configs/infini_3.yaml ]]; then
+    config=$1
+    shift
+    exec bash eval.sh "$@" "$config"
+fi
 if [[ ${1:-} == eval ]]; then
     if [[ ${2:-} != --ulysses || ( ${3:-} != long && ${3:-} != main ) || $# -gt 4 ||
           ( $# == 4 && $4 != --print-config && $4 != --preflight ) ]]; then

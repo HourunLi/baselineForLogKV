@@ -50,6 +50,36 @@ def learning_rate(step, cfg):
     return cfg["min_lr"] + (cfg["lr"] - cfg["min_lr"]) * (1 + math.cos(math.pi * progress)) / 2
 
 
+def make_optimizer(model, cfg):
+    decay, no_decay, gates = [], [], []
+    for name, p in model.named_parameters():
+        if cfg.get("pre_rope") and name.endswith(".memory_gate"):
+            gates.append(p)
+        elif any(k in name.lower() for k in ("bias", "norm", "ln_")):
+            no_decay.append(p)
+        else:
+            decay.append(p)
+    groups = [{"params": decay, "weight_decay": cfg["weight_decay"]},
+              {"params": no_decay, "weight_decay": 0.0}]
+    if cfg.get("pre_rope"):
+        if not gates or any(p.dtype != torch.float32 for p in gates) or not 0 < cfg["gate_lr"] < 1:
+            raise ValueError("expected FP32 memory gates and a positive gate learning rate below 1")
+        groups.append({"params": gates, "weight_decay": 0.0, "lr": cfg["gate_lr"]})
+    return torch.optim.AdamW(groups, lr=cfg["lr"], betas=(0.9, 0.95), eps=1e-8, foreach=False)
+
+
+@torch.no_grad()
+def gate_stats(params, expected):
+    # FSDP original parameters may have empty shards. Gather only the 1,152 scalars.
+    local = torch.cat([p.reshape(-1) for p in params]).cpu().tolist()
+    raw = torch.tensor([v for shard in gather(local) for v in shard])
+    if raw.numel() != expected or not torch.isfinite(raw).all():
+        raise RuntimeError("incomplete or non-finite memory gate parameters")
+    values = (raw - 2).sigmoid()
+    return dict(mean=values.mean().item(), std=values.std(unbiased=False).item(),
+                min=values.min().item(), max=values.max().item())
+
+
 def distributed():
     return dist.is_initialized() and dist.get_world_size() > 1
 
@@ -136,7 +166,8 @@ def train(cfg, base, cache, root, device, *, resume=None, stop_after=None, requi
     loader = prolong.loader(cache, length, cfg["seed"], cfg["num_workers"])
     torch.manual_seed(cfg["seed"])
     gpu = device.type == "cuda"
-    model = InfiniLM.load_local(base, base=True, segment=cfg["segment_length"],
+    pre_rope = cfg.get("pre_rope", False)
+    model = InfiniLM.load_local(base, base=True, segment=cfg["segment_length"], pre_rope=pre_rope,
                                 dtype=torch.bfloat16 if gpu else torch.float32)
     c = model.config
     if require_8b:
@@ -154,18 +185,15 @@ def train(cfg, base, cache, root, device, *, resume=None, stop_after=None, requi
     started = time.monotonic()
     if gpu:
         torch.cuda.reset_peak_memory_stats(device)
+    if pre_rope:
+        # Cast directly on device so each host process need not hold a full FP32 copy.
+        model.to(device=device, dtype=torch.float32)
     if distributed():
         model = FSDP(model, auto_wrap_policy=partial(transformer_auto_wrap_policy,
                      transformer_layer_cls={SegmentLayer}), use_orig_params=True, device_id=device)
     else:
         model.to(device)
-    groups = [[], []]
-    for name, p in model.named_parameters():
-        no_decay = any(k in name.lower() for k in ("bias", "norm", "ln_"))
-        groups[int(no_decay)].append(p)
-    optimizer = torch.optim.AdamW([{"params": groups[0], "weight_decay": cfg["weight_decay"]},
-                                   {"params": groups[1], "weight_decay": 0.0}],
-                                  lr=cfg["lr"], betas=(0.9, 0.95), eps=1e-8, foreach=False)
+    optimizer = make_optimizer(model, cfg)
     progress = dict(step=0, input_tokens=0, gpu_hours=0.0, identity=identity)
     if resume:
         progress = restore(resume, model, optimizer, loader, identity, rank)
@@ -183,8 +211,11 @@ def train(cfg, base, cache, root, device, *, resume=None, stop_after=None, requi
               flush=True)
     loop_start = time.monotonic()
     for step in range(begin, target):
+        lr = learning_rate(step, cfg)
         for group in optimizer.param_groups:
-            group["lr"] = learning_rate(step, cfg)
+            group["lr"] = lr
+        if pre_rope:
+            optimizer.param_groups[-1]["lr"] = lr * cfg["gate_lr"] / cfg["lr"]
         optimizer.zero_grad(set_to_none=True)
         loss_sum = torch.zeros((), device=device)
         step_tokens = 0
@@ -198,7 +229,10 @@ def train(cfg, base, cache, root, device, *, resume=None, stop_after=None, requi
                 raise ValueError(f"malformed packed ProLong block: {block.shape}")
             digest.update(block.contiguous().numpy().tobytes())
             block = block.to(device=device, dtype=torch.long)
-            loss = model(block[:, :-1], targets=block[:, 1:])
+            # FSDP shards and AdamW moments stay FP32, including the gate. Recasting on
+            # demand avoids caching unsharded copies across all transformer blocks.
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=gpu and pre_rope, cache_enabled=False):
+                loss = model(block[:, :-1], targets=block[:, 1:])
             (loss / (batch // world)).backward()
             loss_sum += loss.detach()
             step_tokens += block.size(1) - 1
@@ -214,6 +248,12 @@ def train(cfg, base, cache, root, device, *, resume=None, stop_after=None, requi
         progress.update(step=step + 1, input_tokens=progress["input_tokens"] + counts.item(),
                         last_loss=loss_sum.item() / batch,
                         gpu_hours=previous_hours + (time.monotonic() - started) * world / 3600 if gpu else 0.0)
+        save = (step + 1) % cfg["save_interval"] == 0 or step + 1 == target
+        if pre_rope and (save or step == begin or (step + 1) % 100 == 0):
+            gate_group = optimizer.param_groups[-1]
+            progress["gate_stats"] = gate_stats(gate_group["params"], c.num_hidden_layers * c.num_attention_heads)
+            if rank == 0:
+                print(f"[Infini gates] step={step+1} lr={gate_group['lr']:.3e} {progress['gate_stats']}", flush=True)
         if rank == 0:
             completed = step + 1
             seconds_per_step = (time.monotonic() - loop_start) / (completed - begin)
@@ -221,7 +261,7 @@ def train(cfg, base, cache, root, device, *, resume=None, stop_after=None, requi
             print(f"[Infini-Attention CPT] step={completed}/{target} ({completed / target:.2%}) "
                   f"loss={progress['last_loss']:.6f} lr={optimizer.param_groups[0]['lr']:.3e} "
                   f"avg_tokens/s={tokens_per_step / seconds_per_step:,.0f} ETA={eta}", flush=True)
-        if (step + 1) % cfg["save_interval"] == 0 or step + 1 == target:
+        if save:
             save_progress(root / f"step-{step+1}", model, optimizer, loader, progress, rank)
     ranks = gather(dict(rank=rank, input_sha256_since_resume=digest.hexdigest(),
                         wall_seconds=time.monotonic() - started,
@@ -234,7 +274,7 @@ def train(cfg, base, cache, root, device, *, resume=None, stop_after=None, requi
     if rank == 0:
         export(out, model.module if distributed() else model, state, base,
                dict(**progress, method="Infini-Attention", base=str(base), resume_step=begin, ranks=ranks,
-                    trainable_parameters=count, precision="bf16-true" if gpu else "float32",
+                    trainable_parameters=count, precision=("bf16-mixed" if pre_rope else "bf16-true") if gpu else "float32",
                     **code_identity(),
                     versions={k: version(k) for k in ("torch", "transformers", "litdata", "safetensors")}))
     return out

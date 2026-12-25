@@ -15,6 +15,12 @@ if [[ ${1:-} == --print-config ]]; then
     shift
 fi
 CONFIG_FILE=${1:-configs/infini_eval.yaml}
+if [[ ${CONFIG_FILE} == configs/infini_3.yaml ]]; then
+    export INFINI_ULYSSES=pre-rope
+    unset LIMIT LONG_EVAL_LIMIT EVAL_LENGTHS RULER_LONG_SAMPLES EVAL_MAIN EVAL_SUITES
+    export NIAH_ONLY=0 YARN_MODE=per_length RULER_SSL_NO_VERIFY=0
+    export LONG_PPL_DOCS=100 INFINI_LONG_PPL_DOCS_1M=100 DISABLE_MULTIPROC=1
+fi
 if [[ -n ${INFINI_ULYSSES:-} ]]; then
     export LONG_PPL_BOOKS=${LONG_PPL_BOOKS:-$HF_HOME/long_ppl_books_1m/emozilla--pg19}
     export INFINI_LONG_PPL_BOOKS_1M=${INFINI_LONG_PPL_BOOKS_1M:-${LONG_PPL_BOOKS_1M:-$LONG_PPL_BOOKS}}
@@ -37,23 +43,25 @@ def emit(name, value):
     print(name+'='+shlex.quote(str(value)))
 mode = os.getenv("INFINI_ULYSSES")
 if mode:
-    from infini_attention.budget import ULYSSES, ulysses_budget
+    from infini_attention.budget import P3, ULYSSES, ulysses_budget
     from infini_attention.evaluation import MODELARTS_ROOT, resolve_checkpoint
     from infini_attention.long_eval_plan import LENGTHS, MARGIN
+    pre_rope = mode == "pre-rope"
     if sys.argv[2] == "1":
-        root = Path(os.getenv("INFINI_OUTPUT_ROOT") or MODELARTS_ROOT / "*")
+        default_root = MODELARTS_ROOT / "pre-rope" if pre_rope else MODELARTS_ROOT
+        root = Path(os.getenv("INFINI_OUTPUT_ROOT") or default_root / "*")
         folder = Path(os.getenv("INFINI_CHECKPOINT_DIR") or root / "cpt")
     else:
         import nltk
-        folder = resolve_checkpoint()
+        folder = resolve_checkpoint(pre_rope=pre_rope)
         try:
             nltk.data.find("tokenizers/punkt_tab/english/")
         except LookupError:
             raise SystemExit("Offline RULER needs tokenizers/punkt_tab/english/ in NLTK_DATA") from None
     cfg["checkpoint_dir"] = folder
-    cfg["output_path"] = Path(os.getenv("INFINI_OUTPUT_DIR") or folder.parent / "evaluate") / ULYSSES
-    windows = [LENGTHS[name] + MARGIN for name in cfg["eval_lengths"]] if mode == "long" else [32768]
-    emit("BUDGET_PREVIEW", "\n".join(json.dumps(ulysses_budget(w)) for w in windows))
+    cfg["output_path"] = Path(os.getenv("INFINI_OUTPUT_DIR") or folder.parent / "evaluate") / (P3 if pre_rope else ULYSSES)
+    windows = [LENGTHS[name] + MARGIN for name in cfg["eval_lengths"]] if mode != "main" else [32768]
+    emit("BUDGET_PREVIEW", "\n".join(json.dumps(ulysses_budget(w, pre_rope=pre_rope)) for w in windows))
 emit("METHOD", cfg.get("method", "hattention"))
 emit("SAVE_DIR", cfg["checkpoint_dir"])
 emit("EVAL_OUTPUT_DIR", cfg["output_path"])

@@ -1,4 +1,6 @@
-if ! source /home/ma-user/anaconda3/bin/activate torch218; then
+if [[ ${1:-} == --print-config && ! -f /home/ma-user/anaconda3/bin/activate ]]; then
+    :  # Local preview uses the caller's Python. Real ModelArts jobs still require torch218.
+elif ! source /home/ma-user/anaconda3/bin/activate torch218; then
     echo "ERROR: failed to activate torch218."
     exit 1
 fi

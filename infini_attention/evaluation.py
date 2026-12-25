@@ -13,30 +13,34 @@ from .model import InfiniLM, check_base_config
 MODELARTS_ROOT = Path("/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/Infini-Attention")
 
 
-def verify_ulysses_checkpoint(folder):
+def verify_ulysses_checkpoint(folder, *, pre_rope=False):
     cfg = json.loads((folder / "config.json").read_text())
     check_base_config(cfg, folder)
+    if cfg.get("infini_pre_rope", False) is not pre_rope:
+        raise ValueError("wrong Infini memory position encoding for this evaluation")
     report = checkpoint_report(folder, verify_all=True)
     recipe = report["identity"]["recipe"]
+    batch, steps = (64, 4000) if pre_rope else (128, 2000)
     if (report["method"] != "Infini-Attention" or cfg["infini_segment_length"] != TRAINED_SEGMENT
+            or recipe.get("pre_rope", False) is not pre_rope
             or recipe["segment_length"] != TRAINED_SEGMENT or recipe["context_length"] != 32768
-            or recipe["global_batch_size"] != 128 or report["step"] != recipe["steps"] or report["step"] != 2000
-            or report["input_tokens"] != 2000 * 128 * 32768):
-        raise ValueError("expected the completed 32K Infini-Attention CPT (2000 steps, segment 2048)")
+            or recipe["global_batch_size"] != batch or report["step"] != recipe["steps"] or report["step"] != steps
+            or report["input_tokens"] != steps * batch * 32768):
+        raise ValueError(f"expected the completed 32K Infini-Attention CPT ({steps} steps, segment 2048)")
 
 
-def resolve_checkpoint():
+def resolve_checkpoint(*, pre_rope=False):
     """A new evaluation job has a different MA_VJ_NAME from its training job."""
     if path := os.getenv("INFINI_CHECKPOINT_DIR"):
         candidates = [Path(path)]
     elif root := os.getenv("INFINI_OUTPUT_ROOT"):
         candidates = [Path(root) / "cpt"]
     else:
-        candidates = sorted(MODELARTS_ROOT.glob("*/cpt"))
+        candidates = sorted(MODELARTS_ROOT.glob("pre-rope/*/cpt" if pre_rope else "*/cpt"))
     valid = []
     for folder in candidates:
         try:
-            verify_ulysses_checkpoint(folder)
+            verify_ulysses_checkpoint(folder, pre_rope=pre_rope)
         except (OSError, KeyError, ValueError, TypeError) as error:
             print(f"Invalid Infini CPT {folder}: {error}", file=sys.stderr)
         else:
@@ -62,8 +66,10 @@ def load_model(folder, device, options, *, ulysses=False):
     manifest = checkpoint_report(Path(folder))
     window = int(options.get("block_size", 32768))
     yarn = options.get("rope_adjustments")
-    segment = ulysses_budget(window)["segment_length"] if ulysses else None
-    model = InfiniLM.load_local(folder, segment=segment, window=window, yarn=yarn).to(device).eval()
+    pre_rope = os.getenv("INFINI_ULYSSES") == "pre-rope"
+    segment = ulysses_budget(window, pre_rope=pre_rope)["segment_length"] if ulysses else None
+    model = InfiniLM.load_local(folder, segment=segment, window=window, yarn=yarn,
+                                pre_rope=pre_rope if ulysses else None).to(device).eval()
     c = model.config
     geometry = (c.num_hidden_layers, c.num_key_value_heads, c.head_dim)
     return model, EvalConfig(window, c.infini_segment_length, geometry, yarn), manifest
@@ -86,7 +92,7 @@ def cache_budget(model, *, ulysses=False):
                     state_dtype="float32", local_dtype=str(caches[0].k.dtype), window=model.max_seq_length)
     if not ulysses:
         return measured
-    plan = ulysses_budget(model.max_seq_length)
+    plan = ulysses_budget(model.max_seq_length, pre_rope=getattr(model.config, "infini_pre_rope", False))
     if (local != plan["local_kv_bytes"] or memory != plan["memory_bytes"]
             or model.config.infini_segment_length != plan["segment_length"]):
         raise ValueError(f"Infini cache allocation mismatch: {measured}, expected {plan}")

@@ -9,10 +9,10 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize("mode", ["long", "main"])
+@pytest.mark.parametrize("mode", ["long", "main", "v2"])
 def test_ulysses_preview(tmp_path, mode):
     repo = Path(__file__).resolve().parents[1]
-    for name in ("majob.sh", "eval.sh", "configs/infini_eval.yaml"):
+    for name in ("majob.sh", "eval.sh", "configs/infini_eval.yaml", "configs/infini_3.yaml"):
         (tmp_path / name).parent.mkdir(exist_ok=True)
         shutil.copy(repo / name, tmp_path / name)
     (tmp_path / "scripts").mkdir()
@@ -20,15 +20,20 @@ def test_ulysses_preview(tmp_path, mode):
     env = dict(os.environ, PYTHONPATH=str(repo), TEST_PYTHON=sys.executable,
                EVAL_LENGTHS="512k", EVAL_SUITES="books", LIMIT="1", NIAH_ONLY="1",
                YARN_MODE="fixed", LONG_PPL_DOCS="1", INFINI_OUTPUT_DIR=str(tmp_path))
-    lines = subprocess.check_output(["bash", "majob.sh", "eval", "--ulysses", mode, "--print-config"],
+    args = ["configs/infini_3.yaml"] if mode == "v2" else ["eval", "--ulysses", mode]
+    lines = subprocess.check_output(["bash", "majob.sh", *args, "--print-config"],
                                     cwd=tmp_path, env=env, text=True).splitlines()
     budgets = [json.loads(row) for row in lines if row.startswith('{"budget_source"')]
     assert "Main limit: all | long limit: 100 | PPL documents: 100" in lines
     passes = [row.split("|") for row in lines if row.startswith("  ") and "|{" in row]
-    if mode == "long":
-        assert len(passes) == len(budgets) == 6
+    if mode != "main":
+        assert len(passes) == len(budgets) == (3 if mode == "v2" else 6)
         assert not any(row.startswith("Main: ") for row in lines)
-        assert sum(len(row[3].split(",")) + len(row[4].split(",")) for row in passes) == 109
+        assert sum(len(row[3].split(",")) + len(row[4].split(",")) for row in passes) == (54 if mode == "v2" else 109)
+        if mode == "v2":
+            assert [json.loads(row[2])[0] for row in passes] == [32768, 262144, 1048576]
+            assert [b["reference_logkv_bytes"] for b in budgets] == [3233008512, 5474874240, 6222144384]
+            assert all(b["segment_length"] == 2048 and b["persistent_cache_bytes"] == 321011712 for b in budgets)
         for row, budget in zip(passes, budgets):
             assert json.loads(row[1])["block_size"] == budget["dense_reference_window_tokens"]
             assert row[5] == ""
@@ -41,12 +46,14 @@ def test_ulysses_preview(tmp_path, mode):
         assert json.loads(niah.split(" at ")[1]) == [1024, 2048, 4096, 8192, 16384, 32768]
 
 
-@pytest.mark.parametrize("mode,fail", [("--pipeline", ""), ("--check", ""), ("--pipeline", "cpt:1")])
+@pytest.mark.parametrize("mode,fail", [("--pipeline", ""), ("--check", ""), ("--pipeline", "cpt:1"),
+                                       ("configs/infini_cpt_v2.yaml", "")])
 def test_modelarts_entrypoint(tmp_path, mode, fail):
     repo = Path(__file__).resolve().parents[1]
     (tmp_path / "scripts").mkdir()
     (tmp_path / "configs").mkdir()
     shutil.copy(repo / "configs/infini_cpt.yaml", tmp_path / "configs")
+    shutil.copy(repo / "configs/infini_cpt_v2.yaml", tmp_path / "configs")
     shutil.copy(repo / "majob.sh", tmp_path)
     (tmp_path / "scripts/hattention_env.sh").write_text('PYTHON_BIN="$TEST_PYTHON"\n')
     (tmp_path / "scripts/train_infini.sh").write_text(
@@ -71,13 +78,14 @@ def test_modelarts_entrypoint(tmp_path, mode, fail):
             worker.kill()
             worker.wait()
     for rank in range(2):
-        expected = ["check", "--check-runtime"]
-        if rank == 0:
+        v2 = mode.endswith(".yaml")
+        expected = ["check"] if v2 else ["check", "--check-runtime"]
+        if rank == 0 and not v2:
             expected.append("--check-data")
-        if mode == "--pipeline":
+        if mode == "--pipeline" or v2:
             if rank == 0:
                 expected.append("prepare")
             expected.append("cpt")
-            if not fail:
+            if not fail and not v2:
                 expected.append("eval")
         assert (tmp_path / f"stages.{rank}").read_text().splitlines() == expected

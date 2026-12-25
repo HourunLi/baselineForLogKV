@@ -1,6 +1,52 @@
 # Infini-Attention × Qwen3-8B-Base
 
-本分支实现基于原始 Qwen3-8B-Base 的 GQA Infini-Attention。训练与 LogKV 8B 使用相同起点、32K ProLong 语言建模目标和 **8,388,608,000 个输入 token**。评测对齐固定版本的 niahLogKV，包括 32K 主线和 32K、64K、128K、256K、512K、1M 长测。[8B 对照配置](https://github.com/HourunLi/LogKV/tree/a126a1b3a11262a5dea85c0416b57753a44e9c6f/exp/qwen8b-32k)
+本分支在原始 Qwen3-8B-Base 上训练 GQA Infini-Attention。新版修正压缩记忆的位置编码，使用独立的训练目录和三档长测入口。旧命令和旧 CPT 保持原有计算。
+
+## 新版训练和 32K、256K、1M 长测
+
+已有原始 Hugging Face 模型、ProLong 和评测数据时，在 ModelArts 的 torch218 环境分两个作业执行，每节点一次。第一个作业预检、准备数据、训练并导出。等它成功后再提交第二个纯评测作业。
+
+```bash
+bash majob.sh configs/infini_cpt_v2.yaml
+```
+
+```bash
+bash majob.sh configs/infini_3.yaml
+```
+
+仅缺底模时可在联网准备机下载 [Qwen 官方 HF 原始权重](https://huggingface.co/Qwen/Qwen3-8B-Base/tree/49e3418fbbbca6ecbdf9608b4d22e5a407081db4)，把完整目录上传到 `/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-8B-Base` 或指定 `INFINI_QWEN_BASE`。保留 safetensors 分片、索引和原始 tokenizer。训练与评测作业均离线。
+
+```bash
+hf download Qwen/Qwen3-8B-Base --revision 49e3418fbbbca6ecbdf9608b4d22e5a407081db4 --local-dir Qwen3-8B-Base
+```
+
+新版按[原论文位置编码说明](https://arxiv.org/pdf/2404.07143#page=7)在 Q/K 归一化后、RoPE 之前读写 Linear 记忆。局部因果 SDPA 使用 RoPE。跨预填块时仅保存未旋转的 K，在局部计算时临时旋转，避免额外一份持久缓存。每 2,048 token 才向记忆提交一段。各组共享 M、z，门控按查询头学习。
+
+训练使用原有 32K ProLong 数据，不加合成检索问答或 passkey 微调。全局 batch 64，每卡 batch 1，总卡数须整除 64。4,000 步共 8,388,608,000 个输入 token。FP32 主权重和 AdamW 状态配合 BF16 混合计算。门控使用 FP32 参数和独立的 1e-3 峰值学习率，不施加权重衰减。主干峰值 5e-6。两组都预热 200 步再按相同比例余弦衰减。逐步打印损失，首步和每 100 步记录门控分布。此配方需在验证集核验，不代表已经复现论文指标或与 LogKV P3 使用同一训练数据。
+
+作业默认输出到 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/Infini-Attention/pre-rope/${MA_VJ_NAME}`，每 800 步及结束时保存分片、优化器和数据进度。完整训练计划包含五份分片断点和一份模型导出，按 FP32 参数与两份 Adam 动量粗估需 525 GB，另留存储余量和数据准备空间。可先加 `--print-config` 预览，或用 `--steps 1` 做一个实际更新。恢复时在相同卡数的新作业中用 `--resume` 指向原作业已写完 `progress.json` 的 `step-N` 目录。例如使用固定试跑目录后换到正式作业输出。
+
+```bash
+INFINI_OUTPUT_ROOT=/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/Infini-Attention/pre-rope/probe bash majob.sh configs/infini_cpt_v2.yaml --steps 1
+```
+
+```bash
+bash majob.sh configs/infini_cpt_v2.yaml --resume /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/Infini-Attention/pre-rope/probe/smoke/steps-1/step-1
+```
+
+评测只自动选择 `pre-rope/*/cpt` 中唯一完整的新版正式导出。多个候选时用 `INFINI_CHECKPOINT_DIR` 指定完整的 `cpt` 目录。旧 CPT、试跑、半程分片或文件哈希不匹配均不能用作新正式导出。三档长测沿用七个套件及各自长度范围、每任务上限 100、六个阶段共 54 个入口，不执行独立主线。普通 PPL 和书籍 PPL 路径同下方 Ulysses 长测。可加 `--print-config` 或 `--preflight` 检查。
+
+推理保留训练时的 2,048-token 分段。按 [Ulysses P3](https://github.com/HourunLi/LogKV/tree/37df00c50e0e1e0a1cf651f889c20cdbd7e11210) 的单序列常驻字节作上限。每档报告实际分配和峰值，单独给出满窗口 BF16 KV 压缩倍数。原生缓存低于上限。
+
+| 长度 | P3 上限（B） | Infini 常驻（B） | 满窗口压缩率 |
+|---|---:|---:|---:|
+| 32K + 1,024 | 3,233,008,512 | 321,011,712 | 15.52× |
+| 256K + 1,024 | 5,474,874,240 | 321,011,712 | 120.89× |
+| 1M + 1,024 | 6,222,144,384 | 321,011,712 | 482.13× |
+
+## 旧版训练与评测入口
+
+下列命令保留旧版 post-RoPE 记忆、2,000 步训练和旧权重。[旧版 8B 对照配置](https://github.com/HourunLi/LogKV/tree/a126a1b3a11262a5dea85c0416b57753a44e9c6f/exp/qwen8b-32k)
 
 ## ModelArts 使用现有 CPT 对齐 Ulysses 预算
 

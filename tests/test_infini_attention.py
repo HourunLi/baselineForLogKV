@@ -11,7 +11,7 @@ from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
 from infini_attention.evaluation import cache_budget, snapshot
 from infini_attention.model import InfiniLM
-from infini_attention.train import train
+from infini_attention.train import make_optimizer, train
 
 
 @pytest.fixture
@@ -31,9 +31,10 @@ def base(tmp_path):
 
 
 @torch.no_grad()
-def test_transfer_causality_and_memory(base):
+@pytest.mark.parametrize("pre_rope", [False, True])
+def test_transfer_causality_and_memory(base, pre_rope):
     dense = Qwen3ForCausalLM.from_pretrained(base).eval()
-    model = InfiniLM.load_local(base, base=True, segment=4, dtype=torch.float32).eval()
+    model = InfiniLM.load_local(base, base=True, segment=4, dtype=torch.float32, pre_rope=pre_rope).eval()
     ids = torch.randint(32, (2, 17))
     for name, param in dense.named_parameters():
         torch.testing.assert_close(param, model.get_parameter(name), rtol=0, atol=0)
@@ -60,15 +61,41 @@ def test_transfer_causality_and_memory(base):
             cos, sin = dense.model.rotary_emb(x, torch.arange(4)[None])
             k = layer.self_attn.k_norm(layer.self_attn.k_proj(x).view(2, 4, 1, 8).transpose(1, 2))
             a1, a2 = k.chunk(2, dim=-1)
-            k = k * cos[:, None] + torch.cat((-a2, a1), -1) * sin[:, None]
+            rotated = k * cos[:, None] + torch.cat((-a2, a1), -1) * sin[:, None]
+            if not pre_rope:
+                k = rotated
             v = layer.self_attn.v_proj(x).view(2, 4, 1, 8).transpose(1, 2)
             phi = torch.nn.functional.elu(k) + 1
             cache = model.model.layers[0].cache
             torch.testing.assert_close(cache.m, torch.einsum("bhtk,bhtv->bhkv", phi, v))
             torch.testing.assert_close(cache.z[..., 0], phi.sum(2))
+            if pre_rope:
+                assert not torch.allclose(cache.m, (torch.nn.functional.elu(rotated) + 1).transpose(-1, -2) @ v)
     torch.testing.assert_close(torch.cat(outputs, dim=1), full)
     model.reset_cache()
     torch.testing.assert_close(model(ids[:, :3], torch.arange(3)), full[:, :3])
+
+
+def test_pre_rope_reads_and_backpropagate_across_segments(base):
+    model = InfiniLM.load_local(base, base=True, segment=4, dtype=torch.float32, pre_rope=True).train()
+    layer = model.model.layers[0]
+    x = torch.randn(2, 8, 32, requires_grad=True)
+    cos, sin = torch.ones(1, 8, 8), torch.zeros(1, 8, 8)
+    # Uniform sign reversal preserves local QK^T. Memory Q and K must be
+    # independent of position even if just the second segment is rotated.
+    y = layer(x, cos, sin, 4)
+    cos2 = cos.clone()
+    cos2[:, 4:] *= -1
+    torch.testing.assert_close(layer(x, cos2, sin, 4), y)
+    y[:, 4:].sum().backward()
+    assert x.grad[:, :4].abs().sum() > 0 and layer.memory_gate.grad.abs().sum() > 0
+    ids = torch.randint(32, (1, 9))
+    model.zero_grad()
+    with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=False):
+        loss = model(ids[:, :-1], targets=ids[:, 1:])
+    loss.backward()
+    assert torch.isfinite(loss) and torch.isfinite(layer.memory_gate.grad).all()
+    assert layer.memory_gate.grad.dtype == torch.float32
 
 
 @torch.no_grad()
@@ -91,7 +118,8 @@ def test_eval_segment_override_preserves_checkpoint(base, tmp_path):
     torch.testing.assert_close(torch.cat(parts, dim=1), expected)
 
 
-def test_cpt_resume_export_and_harness(base, tmp_path):
+@pytest.mark.parametrize("pre_rope", [False, True])
+def test_cpt_resume_export_and_harness(base, tmp_path, pre_rope):
     from lla_bench.eval import NativeLM
     from lm_eval.api.instance import Instance
 
@@ -106,6 +134,8 @@ def test_cpt_resume_export_and_harness(base, tmp_path):
     cfg = dict(context_length=length, segment_length=4, seed=42, num_workers=0, steps=2,
                global_batch_size=2, micro_batch_size=1, lr=0.001, min_lr=0.0006,
                warmup_steps=1, weight_decay=0.1, save_interval=1)
+    if pre_rope:
+        cfg.update(pre_rope=True, gate_lr=0.01)
     def run(root, **kwargs):
         return train(cfg, base, data, root, torch.device("cpu"), require_8b=False, **kwargs)
 
@@ -119,6 +149,16 @@ def test_cpt_resume_export_and_harness(base, tmp_path):
     for (name, x), y in zip(a.named_parameters(), b.parameters()):
         torch.testing.assert_close(x, y, rtol=0, atol=0, msg=name)
     assert torch.count_nonzero(a.model.layers[0].memory_gate)
+    if pre_rope:
+        assert report["gate_stats"]["std"] > 0
+        gate_group = make_optimizer(a, cfg).param_groups[-1]
+        assert gate_group["lr"] == cfg["gate_lr"] and gate_group["weight_decay"] == 0
+        assert [id(p) for p in gate_group["params"]] == [id(l.memory_gate) for l in a.model.layers]
+        small = InfiniLM.load_local(final)
+        assert small.lm_head.weight.dtype == torch.bfloat16
+        torch.testing.assert_close(small.model.layers[0].memory_gate, a.model.layers[0].memory_gate, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="position encoding"):
+        InfiniLM.load_local(final, pre_rope=not pre_rope)
     assert not torch.equal(a.model.layers[0].self_attn.q_proj.weight,
                            Qwen3ForCausalLM.from_pretrained(base).model.layers[0].self_attn.q_proj.weight)
     harness = NativeLM(final, device="cpu", config_overrides={"block_size": 64, "rope_adjustments": {
@@ -138,6 +178,10 @@ def test_formal_recipe_and_passes():
     cfg = yaml.safe_load((Path(__file__).parents[1] / "configs/infini_cpt.yaml").read_text())
     assert cfg["steps"] * cfg["global_batch_size"] * cfg["context_length"] == 8388608000
     assert cfg["global_batch_size"] // (32 * cfg["micro_batch_size"]) == 4
+    v2 = yaml.safe_load((Path(__file__).parents[1] / "configs/infini_cpt_v2.yaml").read_text())
+    assert v2["pre_rope"] and v2["segment_length"] == 2048 and v2["steps"] == 4000
+    assert v2["global_batch_size"] == 64 and v2["context_length"] == 32768
+    assert v2["gate_lr"] > v2["lr"]
     passes = plan("32k,64k,128k,256k,512k,1m", ",".join(SUITES))
     for p in passes:
         assert p["config_overrides"]["block_size"] == p["length"] + 1024

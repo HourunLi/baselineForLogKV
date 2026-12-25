@@ -8,7 +8,7 @@ from torch.nn import functional as F
 from torch.nn.attention.bias import causal_lower_right
 from torch.utils.checkpoint import checkpoint
 from transformers import Qwen3Config, Qwen3ForCausalLM
-from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
+from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb, rotate_half
 
 from lla_bench.litgpt.chunked_loss import chunked_linear_cross_entropy
 
@@ -45,10 +45,11 @@ class SegmentLayer(nn.Module):
         self.post_attention_layernorm = original.post_attention_layernorm
         self.mlp = original.mlp
         self.segment = cfg.infini_segment_length
+        self.pre_rope = getattr(cfg, "infini_pre_rope", False)
         self.groups = cfg.num_key_value_heads
         self.heads = cfg.num_attention_heads
         self.dim = cfg.head_dim
-        # Learn a zero-origin offset so small BF16 updates are representable at initialization.
+        # Learned offsets are relative to the initial gate logit of -2.
         self.memory_gate = nn.Parameter(original.self_attn.q_proj.weight.new_zeros(self.heads))
         self.cache = None
 
@@ -61,16 +62,24 @@ class SegmentLayer(nn.Module):
         q = attn.q_norm(project(attn.q_proj, self.heads))
         k = attn.k_norm(project(attn.k_proj, self.groups))
         v = project(attn.v_proj, self.groups)
-        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        if not self.pre_rope:
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
         end = offset + length
         if self.cache is not None:
             self.cache.k[:, :, offset:end].copy_(k)
             self.cache.v[:, :, offset:end].copy_(v)
             k, v = self.cache.k[:, :, :end], self.cache.v[:, :, :end]
+        # The paper keeps position out of both memory reads and writes. Store
+        # only raw K, rotating the active segment temporarily for local SDPA.
+        local_q, local_k = q, k
+        if self.pre_rope:
+            cos, sin = cos[:, None], sin[:, None]
+            local_q = q * cos[:, :, offset:] + rotate_half(q) * sin[:, :, offset:]
+            local_k = k * cos + rotate_half(k) * sin
         # Align the queries with the cached suffix without a dense mask on Flash SDPA.
         mask = causal_lower_right(length, end) if offset and length > 1 else None
         local = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=mask, is_causal=offset == 0 and length > 1,
+            local_q, local_k, v, attn_mask=mask, is_causal=offset == 0 and length > 1,
             enable_gqa=self.heads != self.groups)
         with torch.autocast(device_type=x.device.type, enabled=False):
             # Flatten the four query heads in each group into the sequence dimension.
@@ -96,11 +105,14 @@ class SegmentLayer(nn.Module):
         else:
             m, z = cache.m, cache.z
             offset = cache.count % self.segment
+        prefix = offset if self.pre_rope else 0
         parts = []
         start = 0
         while start < x.size(1):
             end = min(x.size(1), start + self.segment - offset)
-            args = (x[:, start:end], cos[:, start:end], sin[:, start:end], m, z, offset, mlp_chunk)
+            # Only the first piece can have keys from an earlier call.
+            span = slice(0 if start == 0 else prefix + start, prefix + end)
+            args = (x[:, start:end], cos[:, span], sin[:, span], m, z, offset, mlp_chunk)
             if self.training:
                 y, m, z = checkpoint(self.piece, *args, use_reentrant=False, preserve_rng_state=False)
             else:
@@ -126,11 +138,16 @@ class InfiniLM(Qwen3ForCausalLM):
         self.mlp_chunk = 2048
 
     @classmethod
-    def load_local(cls, folder, *, base=False, segment=None, window=None, yarn=None, dtype=torch.bfloat16):
+    def load_local(cls, folder, *, base=False, segment=None, window=None, yarn=None, dtype=torch.bfloat16,
+                   pre_rope=None):
         cfg = Qwen3Config.from_pretrained(folder, local_files_only=True)
         raw = json.loads((Path(folder) / "config.json").read_text())
         if base == hasattr(cfg, "infini_segment_length") or raw.get("model_type") != "qwen3":
             raise ValueError(f"unexpected checkpoint type for {'base' if base else 'Infini'}: {folder}")
+        if base:
+            cfg.infini_pre_rope = bool(pre_rope)
+        elif pre_rope is not None and raw.get("infini_pre_rope", False) is not pre_rope:
+            raise ValueError("checkpoint memory position encoding does not match the selected protocol")
         if base or segment is not None:
             cfg.infini_segment_length = 2048 if segment is None else segment
         if yarn:
@@ -145,7 +162,24 @@ class InfiniLM(Qwen3ForCausalLM):
             raise ValueError(f"incomplete model transfer: {info}")
         if base:
             for layer in model.model.layers:
-                nn.init.zeros_(layer.memory_gate)
+                if pre_rope:
+                    layer.memory_gate = nn.Parameter(torch.zeros_like(layer.memory_gate, dtype=torch.float32))
+                else:
+                    nn.init.zeros_(layer.memory_gate)
+        elif getattr(cfg, "infini_pre_rope", False) and dtype is not torch.float32:
+            # HF 4.51 casts every tensor to the requested BF16 dtype. Read only
+            # the small FP32 gates from the export to retain the trained mixing.
+            from safetensors import safe_open
+            index = Path(folder) / "model.safetensors.index.json"
+            shards = json.loads(index.read_text())["weight_map"] if index.is_file() else None
+            for i, layer in enumerate(model.model.layers):
+                name = f"model.layers.{i}.memory_gate"
+                filename = shards[name] if shards else "model.safetensors"
+                with safe_open(Path(folder) / filename, framework="pt", device="cpu") as weights:
+                    gate = weights.get_tensor(name)
+                    if gate.dtype != torch.float32 or gate.shape != layer.memory_gate.shape:
+                        raise ValueError(f"expected FP32 Infini memory gate {name}")
+                    layer.memory_gate = nn.Parameter(gate.clone())
         model.max_seq_length = window or cfg.max_position_embeddings
         return model
 
@@ -168,11 +202,16 @@ class InfiniLM(Qwen3ForCausalLM):
             end = start + idx.size(1)
             if end > self.max_seq_length or not torch.equal(input_pos, torch.arange(start, end, device=idx.device)):
                 raise ValueError("expected contiguous positions inside the configured window")
+            offset = start % self.config.infini_segment_length
+            if offset and getattr(self.config, "infini_pre_rope", False):
+                input_pos = torch.arange(start - offset, end, device=idx.device)
         else:
             if idx.size(1) > self.max_seq_length or getattr(self.model.layers[0], "cache", None) is not None:
                 raise ValueError("invalid uncached input")
             input_pos = torch.arange(idx.size(1), device=idx.device)
         x = self.model.embed_tokens(idx)
+        if self.training and getattr(self.config, "infini_pre_rope", False) and torch.is_autocast_enabled(x.device.type):
+            x = x.to(torch.get_autocast_dtype(x.device.type))
         cos, sin = self.model.rotary_emb(x, input_pos.unsqueeze(0))
         for layer in self.model.layers:
             x = layer(x, cos, sin, self.mlp_chunk)

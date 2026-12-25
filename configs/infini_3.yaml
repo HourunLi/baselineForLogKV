@@ -1,0 +1,6 @@
+method: Infini-Attention
+eval_main: false
+eval_lengths: [32k, 256k, 1m]
+eval_suites: [ruler, babilong, ppl, books, turns, longbench2, infinitebench]
+eval_max_seq_lengths: [32768]
+long_limit: 100
