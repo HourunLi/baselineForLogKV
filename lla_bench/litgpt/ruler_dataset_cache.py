@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import cache, wraps
 from importlib.metadata import PackageNotFoundError, version
@@ -25,6 +25,7 @@ _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "special_tokens_m
                     "vocab.json", "merges.txt", "tokenizer.model", "spiece.model", "config.json")
 _ESSAY_TASKS = {"niah_single_2", "niah_single_3", "niah_multikey_1", "niah_multivalue", "niah_multiquery"}
 _EVAL_LIMIT = ContextVar("ruler_eval_limit", default=None)
+_CACHE_TARGET = ContextVar("ruler_cache_target", default=None)
 
 
 @contextmanager
@@ -57,6 +58,16 @@ def _digest(path):
     return _file_digest(path, stat.st_size, stat.st_mtime_ns)
 
 
+def generator_digest(path):
+    # Private imports and streamed serialization preserve the generated rows.
+    # Further edits invalidate the cache unless checked and pinned in the manifest.
+    if path.name in ("ruler_dataset_cache.py", "ruler_patch.py") and path.parent == Path(__file__).parent:
+        manifest = json.loads((_ROOT / "ruler_sources.json").read_text())["generator_sources"][path.name]
+        if _digest(path) == manifest["bundled"]:
+            return manifest["upstream"]
+    return _digest(path)
+
+
 @cache
 def _generator_version():
     import lm_eval
@@ -71,7 +82,7 @@ def _generator_version():
             versions[package] = version(package)
         except PackageNotFoundError:
             versions[package] = None
-    return [list(sys.version_info[:2]), versions, [_digest(p) for p in sources if p.is_file()]]
+    return [list(sys.version_info[:2]), versions, [generator_digest(p) for p in sources if p.is_file()]]
 
 
 def _entry_stem(task, length, count, kwargs):
@@ -127,11 +138,38 @@ def _read(path, expected):
     return None
 
 
-def _write(path, dataset):
+def collect_rows(rows):
+    """Consume long rows before lm-eval's list(chain(...)) and Dataset.from_list."""
+    target = _CACHE_TARGET.get()
+    if target is None:
+        return list(rows)
+
     import pyarrow as pa
 
-    with pa.OSFile(str(path), "wb") as stream, pa.ipc.new_file(stream, dataset.data.schema) as writer:
-        writer.write_table(dataset.data.table)
+    path, count, transform = target
+    written = 0
+    with ExitStack() as files:
+        stream = files.enter_context(pa.OSFile(str(path), "wb"))
+        for written, row in enumerate(rows, 1):
+            # Turns normally applies this exact conversion after building the entire list.
+            batch = pa.RecordBatch.from_pylist([transform(row) if transform else row])
+            if written == 1:
+                writer = files.enter_context(pa.ipc.new_file(stream, batch.schema))
+            writer.write_batch(batch)
+    if written != count:
+        raise ValueError(f"RULER generated {written} rows, expected {count}")
+    return []  # The caller reads the complete dataset back via memory mapping.
+
+
+def _build_file(path, builder, kwargs, count):
+    transform = builder.__globals__["turns_of"] if builder.__name__.startswith("niah_turns_") else None
+    token = _CACHE_TARGET.set((path, count, transform))
+    try:
+        remaining = _build(builder, kwargs, count)["test"]
+        if len(remaining) or not path.is_file():
+            raise RuntimeError(f"{builder.__name__}: expected the streaming RULER generator")
+    finally:
+        _CACHE_TARGET.reset(token)
 
 
 def _report(message):
@@ -213,14 +251,10 @@ def cached_builder(builder, filename):
             if data is None:
                 _report(f"building {task} {length} ({count} samples)")
                 start = time.monotonic()
-                generated = _build(builder, kwargs, count)["test"]
-                if len(generated) != count:
-                    raise ValueError(f"{task} returned {len(generated)} rows, expected {count}")
                 with tempfile.TemporaryDirectory(dir=local) as scratch:
                     staged = Path(scratch) / path.name
-                    _write(staged, generated)
+                    _build_file(staged, builder, kwargs, count)
                     os.replace(staged, path)
-                del generated
                 data = _read(path, count)
                 _report(f"built {task} {length} in {time.monotonic() - start:.1f}s")
             if data is None:

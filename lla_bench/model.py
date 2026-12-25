@@ -198,9 +198,9 @@ class HAttentionLM(nn.Module):
         cache = self.backbone.layers[0].mixer.cache
         if cache is not None:
             end = cache.count + idx.size(1)
-            if end > self.max_seq_length or input_pos is None or not torch.equal(
-                input_pos, torch.arange(cache.count, end, device=idx.device)
-            ):
+            valid = input_pos == range(cache.count, end) if isinstance(input_pos, range) else (
+                input_pos is not None and torch.equal(input_pos, torch.arange(cache.count, end, device=idx.device)))
+            if end > self.max_seq_length or not valid:
                 raise ValueError("native cache requires contiguous append-only positions within the model window")
         elif input_pos is not None:
             raise ValueError("initialize the recurrent cache before scoring or generating")

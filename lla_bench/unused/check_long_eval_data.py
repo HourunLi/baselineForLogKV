@@ -237,9 +237,9 @@ def check_ppl(report, tokenizer: str | None, lengths=None, suites=None) -> None:
             continue
         try:
             utils.validate_inputs(os.environ[env])
-            docs = utils._documents({"pretrained": tokenizer}, longest, env=env)
-            report(len(docs) >= need, f"{label}: {len(docs)} documents of >= {longest} tokens in {os.environ[env]}"
-                   + ("" if len(docs) >= want else f" (want {want})"))
+            found_docs = utils.prepare_selection({"pretrained": tokenizer}, longest, env=env)
+            report(found_docs >= need, f"{label}: {found_docs} documents of >= {longest} tokens in {os.environ[env]}"
+                   + ("" if found_docs >= want else f" (want {want})"))
         except Exception as error:  # noqa: BLE001
             report(False, f"{label}: {type(error).__name__}: {str(error)[:1500]}")
 

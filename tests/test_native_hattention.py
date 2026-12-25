@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from lla_bench.metrics import cache_compression_snapshot, summarize_compression
@@ -47,6 +48,12 @@ def test_native_model_streaming_and_legacy_level_extension():
         model.reset_cache()
         torch.testing.assert_close(model(tokens[:, :1], torch.tensor([0])), full[:, :1], atol=2e-5, rtol=1e-4)
         second = cache_compression_snapshot(model, 1)
+        model.reset_cache()
+        with pytest.raises(ValueError, match="contiguous"):
+            model(tokens[:, :1], range(1, 2))
+        for expected, (a, b) in zip(chunks, [(0, 1), (1, 18), (18, 63), (63, 66)]):
+            actual = model(tokens[:, a:b], range(a, b), lm_head_start=b-a if b < 66 else 0)
+            torch.testing.assert_close(actual, expected[:, :0] if b < 66 else expected, rtol=0, atol=0)
         summary = summarize_compression([row, second])
         assert summary["live_state_byte_ratio"] == ((row["live_state_bytes"] + second["live_state_bytes"])
                                                     / (row["dense_kv_bytes"] + second["dense_kv_bytes"]))

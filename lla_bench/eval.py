@@ -43,6 +43,8 @@ import numpy as np
 from typing import Any
 
 import tqdm
+from types import SimpleNamespace
+from lla_bench.host_memory import WorkerShard, bounded_harness
 
 from lla_bench.utils import *
 
@@ -118,6 +120,34 @@ def _eval_verbose() -> bool:
 def _eval_print(*args, **kwargs) -> None:
     if _is_main() or _eval_verbose():
         print(*args, **kwargs)
+
+
+def _log_memory(tag: str) -> None:
+    if not (_is_main() or _eval_verbose()):
+        return
+    import resource
+
+    def cgroup_value(v2, v1):
+        for path in (Path("/sys/fs/cgroup") / v2, Path("/sys/fs/cgroup/memory") / v1):
+            try:
+                raw = path.read_text().strip()
+            except OSError:
+                continue
+            return f"{int(raw) / 2**30:.1f}" if raw.isdecimal() else raw
+        return "n/a"
+
+    rss = "n/a"
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                rss = f"{int(line.split()[1]) / 2**20:.1f}"
+                break
+    except OSError:
+        pass
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**30 if sys.platform == "darwin" else 2**20)
+    used = cgroup_value("memory.current", "memory.usage_in_bytes")
+    limit = cgroup_value("memory.max", "memory.limit_in_bytes")
+    print(f"[mem][{_rank_label()}] {tag}: rss={rss} peak={peak:.1f} cgroup={used}/{limit} GiB", flush=True)
 
 
 def _eval_progress(items, desc: str):
@@ -974,6 +1004,7 @@ class NativeLM(LM):
     def __init__(self, checkpoint_dir, device="cuda", config_overrides=None, tokenizer_dir=None, process_group=None):
         super().__init__()
         self.process_group = process_group
+        self.single_driver = os.getenv("LLA_ULYSSES") == "native"
         self._device = device
         self.checkpoint_dir = checkpoint_dir
         self.cache_budget = {}
@@ -1060,6 +1091,36 @@ class NativeLM(LM):
             print(f"⚠️ [{_rank_label()}] {kind}: 触发截断，保留 context/prompt 长度 {kept}；"
                   "本轮截断总数将在汇总时报告", flush=True)
 
+    def _request_shard(self, kind, requests):
+        """Only rank 0 owns lm-eval's tasks. Keep the original rank::world assignment."""
+        if not self.single_driver:
+            return requests[_global_rank()::_world_size()]
+        if not _dist_ready():
+            return requests
+        group = self.process_group
+        if not _is_main():
+            return WorkerShard(group)
+        _log_memory(f"{kind}: dispatch {len(requests)} requests")
+
+        _broadcast_obj(kind, group=group)
+        world = _world_size()
+        for rank in range(1, world):
+            batch, size = [], 0
+            for i in range(rank, len(requests), world):
+                req = requests[i]
+                # A document can contain a second copy of a 1M prompt. Only the scorer needs it.
+                args = req.args
+                batch.append(SimpleNamespace(args=args, task_name=req.task_name, doc_id=req.doc_id,
+                                             idx=req.idx, metadata=req.metadata))
+                size += sum(sys.getsizeof(arg) for arg in args)
+                if size >= 1 << 20 or len(batch) == 512:
+                    dist.send_object_list([batch], dst=rank, group=group)
+                    batch, size = [], 0
+            if batch:
+                dist.send_object_list([batch], dst=rank, group=group)
+            dist.send_object_list([None], dst=rank, group=group)
+        return requests[::world]
+
     def all_gather_results(self, local_result_list: list, tag: str = ""):
         for kind, count in self._truncation_counts.items():
             print(f"⚠️ [{_rank_label()}] {kind}: 本 rank 本轮共截断 {count} 次", flush=True)
@@ -1084,7 +1145,12 @@ class NativeLM(LM):
         dp_size = _world_size()
         all_results_list = [None for _ in range(dp_size)]
         t0 = time.perf_counter()
-        dist.all_gather_object(all_results_list, local_result_list, group=self.process_group)
+        if self.single_driver:
+            dist.gather_object(local_result_list, all_results_list if _is_main() else None, dst=0, group=self.process_group)
+            if not _is_main():
+                return []
+        else:
+            dist.all_gather_object(all_results_list, local_result_list, group=self.process_group)
 
         final_results = []
         max_load = max(len(r) for r in all_results_list)
@@ -1108,22 +1174,28 @@ class NativeLM(LM):
             raise ValueError("LOGKV_EVAL_PREFILL_CHUNK must be nonnegative")
         return chunk
 
+    def _positions(self, start, end):
+        # The driver knows both bounds. Validate them without a CUDA equality/sync per chunk.
+        if self.single_driver:
+            return range(start, end)
+        return torch.arange(start, end, device=self._device)
+
     def _forward(self, tokens, start, lm_head_start):
         """``self.model`` on ``tokens`` at positions start..start+T-1, logits from ``lm_head_start`` on, in chunks
         of ``_prefill_chunk()`` tokens when the input is longer."""
         T, chunk = int(tokens.numel()), self._prefill_chunk()
         if not chunk or T <= chunk:
-            return self.model(tokens[None], input_pos=torch.arange(start, start + T, device=self._device),
+            return self.model(tokens[None], input_pos=self._positions(start, start + T),
                               input_pos_maxp1=start + T, lm_head_start=lm_head_start)
         kept = []
         for a in range(0, T, chunk):
             b = min(a + chunk, T)
-            first = min(max(lm_head_start - a, 0), b - a - 1)  # a chunk before the scored span keeps one row
-            out = self.model(tokens[None, a:b], input_pos=torch.arange(start + a, start + b, device=self._device),
+            first = min(max(lm_head_start - a, 0), b - a)
+            out = self.model(tokens[None, a:b], input_pos=self._positions(start + a, start + b),
                              input_pos_maxp1=start + b, lm_head_start=first)
             if b > lm_head_start:
-                kept.append(out[:, max(lm_head_start - a, 0) - first:])
-        return torch.cat(kept, dim=1)
+                kept.append(out)
+        return torch.cat(kept, dim=1) if len(kept) > 1 else out
 
     def _generate_chunked(self, prompt, max_returned_tokens, temperature, top_k, top_p, *, timing=None):
         """litgpt's generate for a prompt prefilled in chunks (_forward): the same tokens, the prompt included and
@@ -1138,7 +1210,7 @@ class NativeLM(LM):
         logits, pos = self._forward(prompt, 0, prompt.numel() - 1), int(prompt.numel())
         for step in range(max_returned_tokens - pos):
             if step:
-                logits = self.model(token.view(1, 1), input_pos=torch.tensor([pos], device=self._device),
+                logits = self.model(token.view(1, 1), input_pos=self._positions(pos, pos + 1),
                                     input_pos_maxp1=pos + 1, lm_head_start=0)
                 pos += 1
             token = sample(logits, temperature=temperature, top_k=top_k, top_p=top_p).to(dtype=torch.int64)
@@ -1159,7 +1231,7 @@ class NativeLM(LM):
         return torch.cat(out)
 
     def _score_tokens(
-        self, ctx_enc: list[int], cont_enc: list[int], *, request_type: str = "loglikelihood", sample_id=None
+        self, ctx_enc: list[int] | torch.Tensor, cont_enc: list[int] | torch.Tensor, *, request_type: str = "loglikelihood", sample_id=None
     ) -> tuple[float, bool]:
         """Forward (context + continuation) and return
         ``(sum log p(continuation | context), is_greedy)``.
@@ -1184,7 +1256,8 @@ class NativeLM(LM):
         if len(ctx_enc) == 0:
             ctx_enc = [self.tokenizer.bos_id]
 
-        inps = torch.tensor([ctx_enc + cont_enc], dtype=torch.long, device=self._device)
+        inps = torch.cat((torch.as_tensor(ctx_enc, dtype=torch.long),
+                          torch.as_tensor(cont_enc, dtype=torch.long)))[None].to(self._device)
         seq_len = inps.size(1)
         ctx_len = len(ctx_enc)
 
@@ -1201,10 +1274,9 @@ class NativeLM(LM):
                     score, is_greedy, forward_time = self._score_chunks(inps[0], ctx_len)
                 else:
                     t0 = time.perf_counter()
-                    input_pos = torch.arange(seq_len, device=self._device, dtype=torch.int64)
                     # Only the scoring span needs logits.
                     logits = self._forward(inps[0], 0, ctx_len - 1) if self._prefill_chunk() \
-                        else self.model(inps, input_pos=input_pos, lm_head_start=ctx_len - 1)
+                        else self.model(inps, input_pos=self._positions(0, seq_len), lm_head_start=ctx_len - 1)
                     _synchronize_inference_device(self._device)
                     forward_time = time.perf_counter() - t0
                 peak_memory = _inference_peak_memory(self._device)
@@ -1236,7 +1308,7 @@ class NativeLM(LM):
         # len(cont_enc) rows are the positions [ctx_len-1, seq_len-2] that
         # predict the continuation tokens.
         cont_logits = logits[0, : len(cont_enc)]
-        cont_targets = torch.tensor(cont_enc, dtype=torch.long, device=self._device)
+        cont_targets = inps[0, ctx_len:]
 
         return _score_continuation_logits(cont_logits, cont_targets)
 
@@ -1266,17 +1338,17 @@ class NativeLM(LM):
         dp_rank = _global_rank()
         dp_size = _world_size()
 
-        local_requests = requests[dp_rank::dp_size]
+        local_requests = self._request_shard("loglikelihood", requests)
         results = []
 
         for i, req in enumerate(_eval_progress(local_requests, "loglikelihood")):
             sample_id = _request_sample_id(req, global_request_index=i * dp_size + dp_rank, rank=dp_rank)
-            context, continuation = req.args[0], req.args[1]
+            context, continuation = req.args
 
-            ctx_enc = self.tokenizer.encode(context).tolist()
+            ctx_enc = self.tokenizer.encode(context)
             # Llama 3 等 use_bos=True：若对 continuation 再 encode 一次会多一个 BOS，拼接后破坏
             # loglikelihood 对齐；Qwen 通常无 BOS，bos=False 与默认行为一致。
-            cont_enc = self.tokenizer.encode(continuation, bos=False).tolist()
+            cont_enc = self.tokenizer.encode(continuation, bos=False)
 
             results.append(self._score_tokens(ctx_enc, cont_enc, sample_id=sample_id))
 
@@ -1363,7 +1435,7 @@ class NativeLM(LM):
         dp_rank = _global_rank()
         dp_size = _world_size()
 
-        local_requests = requests[dp_rank::dp_size]
+        local_requests = self._request_shard("generate_until", requests)
         results = []
 
         for local_i, req in enumerate(_eval_progress(local_requests, "generate_until")):
@@ -1479,14 +1551,14 @@ class NativeLM(LM):
         dp_rank = _global_rank()
         dp_size = _world_size()
 
-        local_requests = requests[dp_rank::dp_size]
+        local_requests = self._request_shard("loglikelihood_rolling", requests)
         results = []
 
         max_len = self.model.max_seq_length
         for i, req in enumerate(_eval_progress(local_requests, "loglikelihood_rolling")):
             sample_id = _request_sample_id(req, global_request_index=i * dp_size + dp_rank, rank=dp_rank)
             (text,) = req.args
-            tokens = self.tokenizer.encode(text, bos=False).tolist()
+            tokens = self.tokenizer.encode(text, bos=False)
 
             total_logprob = 0.0
             # Non-overlapping windows; window size max_len - 1 leaves room for
@@ -1497,7 +1569,7 @@ class NativeLM(LM):
                 if start == 0:
                     ctx = [self.tokenizer.bos_id]
                 else:
-                    ctx = [tokens[start - 1]]
+                    ctx = tokens[start - 1:start]
                 logprob, _ = self._score_tokens(ctx, chunk, request_type="loglikelihood_rolling",
                                                 sample_id=f"{sample_id}|start={start}")
                 total_logprob += logprob
@@ -1519,6 +1591,29 @@ class NativeLM(LM):
     def device(self): return self._device
     def tok_encode(self, string): return self.tokenizer.encode(string).tolist()
     def tok_decode(self, tokens): return self.tokenizer.decode(torch.tensor(tokens))
+
+def _run_harness(lm, benchmark, metadata, limit):
+    """Construct, score and log every sample once. Workers only run their model calls."""
+    if lm.single_driver and _dist_ready() and not _is_main():
+        torch.manual_seed(evaluator.DEFAULT_OTHER_SEED)
+        while (kind := _broadcast_obj(None, group=lm.process_group)) is not None:
+            getattr(lm, kind)(None)
+        return None
+
+    results = evaluator.simple_evaluate(
+        model=lm,
+        tasks=["piqa"] if benchmark == "debug" else benchmark.split(","),
+        task_manager=_task_manager(metadata),
+        confirm_run_unsafe_code=True,
+        batch_size=1,
+        metadata=metadata,
+        limit=limit,
+        log_samples=True,
+    )
+    if lm.single_driver:
+        _broadcast_obj(None, group=lm.process_group)
+    return results
+
 
 @auto_expand_env_vars
 def main(
@@ -1596,6 +1691,7 @@ def main(
     eval_done = False
     eval_group = None
     eval_group_owned_here = False
+    harness = contextlib.ExitStack()
     try:
         if world_size > 1 and not dist.is_initialized():
             dist.init_process_group(backend="gloo", timeout=timedelta(hours=12))
@@ -1628,21 +1724,18 @@ def main(
             _check_task_lengths(benchmark.split(","), lm_model.max_length)
             _check_task_data(benchmark.split(","))
 
+        if lm_model.single_driver and _is_main():
+            # Keep the scratch file alive until both complete sample logs have been written.
+            harness.enter_context(bounded_harness())
+            _log_memory("before simple_evaluate")
         with (
             _harness_logging(),
             _trace_hf_cache_resolution(),
             evaluation_sample_limit(limit),
         ):
-            results = evaluator.simple_evaluate(
-                model=lm_model,
-                tasks=["piqa"] if benchmark == "debug" else benchmark.split(","),
-                task_manager=_task_manager(metadata),
-                confirm_run_unsafe_code=True,
-                batch_size=1,
-                metadata=metadata,
-                limit=limit,
-                log_samples=True,
-            )
+            results = _run_harness(lm_model, benchmark, metadata, limit)
+        if lm_model.single_driver:
+            _log_memory("after simple_evaluate")
         _hb("simple_evaluate 已返回")
         if results:
             _drop_empty_lengths(results)
@@ -1778,8 +1871,11 @@ def main(
                     except Exception as e2:
                         print(f"❌ 备用方案也失败了: {e2}")
 
+        if lm_model.single_driver and _is_main():
+            _log_memory("results saved")
         eval_done = True
     finally:
+        harness.close()
         try:
             if _dist_ready():
                 if eval_done:

@@ -1,0 +1,12 @@
+{
+  "generator_sources": {
+    "ruler_dataset_cache.py": {
+      "upstream": "43f69de11751db08c4d68299dad224fe858956c09a13d17f10775a32f721e204",
+      "bundled": "bfdba424cc0ffe4f85ccac76f894698fe4cf8dd97fd9673be10ee10337aa0014"
+    },
+    "ruler_patch.py": {
+      "upstream": "3305d21fa995e116ec9a341ae1d4766272302293f6c91a7f5f5bd71f6b62e5d5",
+      "bundled": "dc3bc21cd1bc7d9ddc1d8ba2a925087f892b5552ea735eb8982c23b376029a7c"
+    }
+  }
+}
