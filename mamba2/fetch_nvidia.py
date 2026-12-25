@@ -3,9 +3,11 @@ import argparse
 import json
 import os
 import re
+import shutil
 import time
 from functools import partial
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -59,11 +61,13 @@ def prepare_tokenizer(folder):
     (folder / "generation_config.json").write_text(json.dumps({"bos_token_id": 2, "eos_token_id": 3, "pad_token_id": 0}))
 
 
-def _open(url, offset, log, verify_ssl):
+def _open(url, offset, verify_ssl, end=None, log=None):
     import requests
 
     headers = {"Accept-Encoding": "identity", "Cache-Control": "no-cache", "Pragma": "no-cache"}
-    if offset:
+    if end is not None:
+        headers["Range"] = f"bytes={offset}-{end}"
+    elif offset:
         headers["Range"] = f"bytes={offset}-"
     for _ in range(8):
         # Public files never need a Hub token or ~/.netrc credentials.
@@ -83,15 +87,43 @@ def _open(url, offset, log, verify_ssl):
                 raise RuntimeError(f"Blocked HTTP {response.status_code} redirect to {host}. Only hf-mirror.com "
                                    "and signed HTTPS CDN URLs are allowed. Use a preparation node where the mirror "
                                    "serves these files or a verified local copy.")
-            log.append(f"Following HTTPS redirect to {host}")
+            if log is not None:
+                log.append(f"Following HTTPS redirect to {host}")
     raise RuntimeError("Too many mirror redirects")
 
 
-def _transfer(name, target, verified, *, log, verify_ssl):
-    """Resume ordinary files in place; the bucket cannot publish by rename."""
-    import requests
+def _transfer(name, target, verified, *, log, verify_ssl, workers, force):
+    from range_download import download_ranges
 
     url = f"{MIRROR}/{REPO}/resolve/{REVISION}/{name}"
+    size, digest = FILES[name]
+    offset = target.stat().st_size if target.is_file() else 0
+    if force or not 0 < offset < size:
+        if download_ranges(url, target, size, digest, workers, verify_ssl, force, _open):
+            if not verified(target):
+                raise ValueError(f"SHA256 mismatch after joining ranges: {target}")
+            return
+    if not force or not target.exists():
+        return _single(url, name, target, verified, log, verify_ssl)
+
+    # Bucket mounts may lack rename. Verify the replacement before touching the old file.
+    with NamedTemporaryFile(dir=target.parent, delete=False) as temp:
+        staged = Path(temp.name)
+    try:
+        _single(url, name, staged, verified, log, verify_ssl)
+        # Detach any hard-linked Hub blob before replacing this one directory entry.
+        target.unlink()
+        with target.open("xb") as dest, staged.open("rb") as source:
+            shutil.copyfileobj(source, dest, length=4 << 20)
+        if not verified(target):
+            raise ValueError(f"SHA256 mismatch after copying: {target}")
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _single(url, name, target, verified, log, verify_ssl):
+    import requests
+
     size = FILES[name][0]
     offset = target.stat().st_size if target.is_file() else 0
     retries = 5
@@ -101,7 +133,7 @@ def _transfer(name, target, verified, *, log, verify_ssl):
         address = f"{url}?_retry={time.time_ns()}" if attempt else url
         wait = 2 ** attempt
         try:
-            with _open(address, offset, log, verify_ssl) as response:
+            with _open(address, offset, verify_ssl, log=log) as response:
                 status = response.status_code
                 host = urlsplit(response.url).hostname
                 failure = f"HTTP {status} from {host}"
@@ -151,10 +183,21 @@ def _transfer(name, target, verified, *, log, verify_ssl):
         time.sleep(wait)
 
 
-def prepare(folder, *, verify_ssl=True):
+def prepare(folder, *, verify_ssl=True, workers=4, force=False):
     from unused.fetch_progress import ProgressLines
     from unused.long_eval_download import download_plain
 
+    if not 1 <= workers <= 16:
+        raise ValueError("workers must be between 1 and 16")
+    for directory in Path(MODEL).parents:
+        if (folder / directory).is_symlink():
+            raise ValueError(f"Expected an ordinary directory: {folder / directory}")
+    for name in (*FILES, *TOKENIZER_FILES, "nvidia.json", "download.log"):
+        path = folder / name
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"Expected an ordinary file: {path}")
+        if force and name not in FILES and path.exists() and path.stat().st_nlink > 1:
+            raise ValueError(f"Refusing to overwrite a hard-linked output: {path}")
     folder.mkdir(parents=True, exist_ok=True)
     # Convert before starting the 16 GB transfer so a missing preparation
     # dependency fails immediately. The offline job only needs tokenizer.json.
@@ -165,10 +208,11 @@ def prepare(folder, *, verify_ssl=True):
     with ProgressLines(folder / "download.log") as log:
         if not verify_ssl:
             log.append("WARNING: TLS certificate verification disabled. Prefer --verify-ssl with a trusted CA.")
-        transfer = partial(_transfer, log=log, verify_ssl=verify_ssl)
-        download_plain(REPO, SPM, folder, log, model_info=info, transfer=transfer)
+        transfer = partial(_transfer, log=log, verify_ssl=verify_ssl, workers=workers, force=force)
+        fetch = partial(download_plain, REPO, folder=folder, lines=log, model_info=info, transfer=transfer, force=force)
+        fetch(SPM)
         prepare_tokenizer(folder)
-        download_plain(REPO, MODEL, folder, log, model_info=info, transfer=transfer)
+        fetch(MODEL)
     meta = dict(repo=REPO, revision=REVISION, sha256={name: digest for name, (_, digest) in FILES.items()})
     meta["sha256"].update({name: sha256(folder / name) for name in TOKENIZER_FILES})
     (folder / "nvidia.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -206,7 +250,11 @@ def verify(folder):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=os.environ.get("NVIDIA_MAMBA_DIR") or DEFAULT_DIR)
-    parser.add_argument("--verify", action="store_true", help="Verify a prepared offline directory only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true", help="Verify a prepared offline directory only")
+    mode.add_argument("--force", action="store_true", help="Re-download all release files and replace verified copies")
+    parser.add_argument("--workers", type=int, choices=range(1, 17), default=4, metavar="N",
+                        help="Range download processes, 1 to 16 (default 4). Use 1 for a single stream.")
     parser.add_argument("--verify-ssl", action=argparse.BooleanOptionalAction, default=True,
                         help="Check TLS certificates (default). Use REQUESTS_CA_BUNDLE for a trusted proxy CA.")
     args = parser.parse_args()
@@ -218,4 +266,4 @@ if __name__ == "__main__":
             raise ValueError("NVIDIA files changed during verification")
         print(json.dumps(before))
     else:
-        prepare(args.out, verify_ssl=args.verify_ssl)
+        prepare(args.out, verify_ssl=args.verify_ssl, workers=args.workers, force=args.force)

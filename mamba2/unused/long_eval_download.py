@@ -30,7 +30,7 @@ def hub_info(repo):
     return HfApi().dataset_info(repo, files_metadata=True, timeout=60)
 
 
-def download_plain(repo, name, folder, lines, *, model_info=None, transfer=None):
+def download_plain(repo, name, folder, lines, *, model_info=None, transfer=None, force=False):
     """Fetch a pinned resolve URL directly; verify Hub size and SHA256 before using the file."""
     info = model_info or run_stage(lines, f"Hub metadata {repo}", hub_info, repo)
     repo_type = "model" if model_info else "dataset"
@@ -57,8 +57,8 @@ def download_plain(repo, name, folder, lines, *, model_info=None, transfer=None)
         digest = run_stage(lines, f"SHA256 {path}", sha256, path)
         return not expected_hash or digest == expected_hash
 
-    complete = verified(target)
-    if not complete and expected_hash:
+    complete = not force and verified(target)
+    if not force and not complete and expected_hash:
         home = Path(os.environ.get("HF_HOME", "~/.cache/huggingface")).expanduser()
         hub = Path(os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE") or home / "hub")
         cache = hub / (repo_type + "s--" + repo.replace("/", "--"))

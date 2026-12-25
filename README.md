@@ -11,9 +11,17 @@ python mamba2/fetch_nvidia.py --out mamba2-8b-3t-4k --verify-ssl
 python mamba2/fetch_nvidia.py --out mamba2-8b-3t-4k --verify
 ```
 
+大权重固定切成 16 个 HTTP Range 分片，默认用 4 个进程并行下载到目标目录的子目录。分词器文件走单流。`--workers` 接受 1 至 16，设为 1 时使用单流。可在能直接写 ModelArts 评测目录的准备机执行以下命令，用 8 个进程从头重新下载，并在各原始文件通过大小和 SHA256 校验后覆盖对应旧文件。
+
+```bash
+python mamba2/fetch_nvidia.py --workers 8 --force
+```
+
+`--force` 跳过已有文件、Hub 缓存和下载断点。需要续传时去掉它。请为分片额外留出一份完整权重的空间，目录总计约 33 GB。分片会先按顺序校验整份权重的 SHA256，再复制至正式路径并复查。请勿同时启动评测或向同一目录重复提交下载作业。
+
 下载固定从 `https://hf-mirror.com` 发起，忽略 `HF_ENDPOINT`，只跟随同站 HTTPS 跳转和镜像返回的 Hugging Face 签名 CDN 链接。若出现 `Blocked HTTP 308 redirect to huggingface.co`，说明该网络下镜像把请求转回了原站，脚本会停止。可在镜像能提供文件的准备机运行，再复制整个目录。TLS 校验默认开启，代理重签证书时可用 `REQUESTS_CA_BUNDLE` 指向可信 CA 证书包。显式使用 `--no-verify-ssl` 会失去对服务器身份的校验，文件大小和 SHA256 检查仍然执行。
 
-中断后重跑第一条命令。已有文件和 Hub 缓存通过校验后可复用，未完成的普通文件会请求 Range 续传。服务器忽略 Range 时从头写入。403 会回到镜像刷新地址，429 按 `Retry-After` 等待，超时、临时服务错误或校验失败最多重试 5 次。进度见输出目录的 `download.log`。两个原始文件及分词器准备完成后才写 `nvidia.json`，第二条命令只做离线校验。
+中断后用相同输出目录重跑下载命令并去掉 `--force`。已有文件和 Hub 缓存通过校验后可复用，已有单流下载的部分文件会继续走单流续传。镜像不支持分段时自动回退单流。403 会回到镜像刷新地址，429 按 `Retry-After` 等待，超时、临时服务错误或校验失败最多重试 5 次。分段进度见终端，下载阶段记录在输出目录的 `download.log`。两个原始文件及分词器准备完成后才写 `nvidia.json`。`--verify` 只做离线校验。
 
 把整个 `mamba2-8b-3t-4k` 文件夹放到 ModelArts 的 `/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/nvidia/` 下，或让 `NVIDIA_MAMBA_DIR` 指向包含 `nvidia.json` 的目录。若准备机可直接写上述共享位置，省略 `--out` 即可。原文件需为普通文件，挂载需支持只读 mmap。可用 `python mamba2/fetch_nvidia.py --verify` 在目标机单独检查完整性，评测启动器也会在各节点启动时校验。此流程不读 Qwen 权重，不安装 Megatron 或 mamba-ssm。
 

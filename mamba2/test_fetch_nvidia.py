@@ -137,3 +137,102 @@ def test_never_retry_tls_error_without_verification(release, tmp_path, monkeypat
     with pytest.raises(RuntimeError, match="REQUESTS_CA_BUNDLE"):
         nv.prepare(tmp_path)
     assert calls == [True] and "PRIVATE" not in (tmp_path / "download.log").read_text()
+
+
+def test_zero_based_range_follows_signed_redirect(release):
+    _, urls, replies = release
+    url = f"{nv.MIRROR}/{nv.REPO}/resolve/{nv.REVISION}/{nv.MODEL}"
+    signed = "https://cdn-lfs-us-1.hf.co/file?Signature=PRIVATE"
+    replies.extend([reply(302, Location=signed), reply(206, b"mega")])
+    with nv._open(url, 0, True, end=3) as response:
+        assert response.content == b"mega"
+    assert urls == [(url, "bytes=0-3"), (signed, "bytes=0-3")]
+
+
+@pytest.mark.parametrize("old", [b"megatron", b"partial"])
+def test_force_fresh_files_ignores_cache_and_previous_size(release, tmp_path, old):
+    _, urls, replies = release
+    (tmp_path / nv.SPM).write_bytes(b"spm")
+    model = tmp_path / nv.MODEL
+    model.parent.mkdir(parents=True)
+    model.write_bytes(old)
+    blob = tmp_path / "hub" / ("models--" + nv.REPO.replace("/", "--")) / "blobs" / nv.FILES[nv.MODEL][1]
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b"megatron")
+    replies.extend([reply(200, b"spm"), reply(200, b"megatron")])
+    nv.prepare(tmp_path, workers=1, force=True)
+    assert [r for _, r in urls] == [None, None]
+    assert model.read_bytes() == blob.read_bytes() == b"megatron"
+    nv.verify(tmp_path)
+
+
+def test_force_keeps_old_model_if_replacement_fails_hash(release, tmp_path):
+    _, _, replies = release
+    replies.extend([reply(200, b"spm"), reply(200, b"megatron")])
+    nv.prepare(tmp_path)
+    replies.extend([reply(200, b"spm")] + [reply(200, b"badbytes") for _ in range(6)])
+    with pytest.raises(RuntimeError, match="SHA256 mismatch"):
+        nv.prepare(tmp_path, force=True)
+    nv.verify(tmp_path)
+    assert list((tmp_path / nv.MODEL).parent.iterdir()) == [tmp_path / nv.MODEL]
+
+
+@pytest.mark.parametrize("name", ["download.log", nv.MODEL, "release", "tokenizer.json", "nvidia.json"])
+def test_reject_links_before_force(release, tmp_path, name):
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    other = tmp_path / "external"
+    other.write_bytes(b"keep")
+    path.symlink_to(other)
+    with pytest.raises(ValueError, match="ordinary"):
+        nv.prepare(tmp_path, force=True)
+    assert path.is_symlink() and other.read_bytes() == b"keep"
+    assert not release[1]
+
+
+def test_force_parallel_archive_dispatched_and_checked(release, tmp_path, monkeypatch):
+    import range_download
+
+    calls = []
+
+    def dispatch(url, target, size, digest, workers, verify_ssl, force, opener):
+        if target.name == nv.SPM:
+            return False
+        assert url == f"{nv.MIRROR}/{nv.REPO}/resolve/{nv.REVISION}/{nv.MODEL}"
+        assert target == tmp_path / nv.MODEL and (size, digest) == nv.FILES[nv.MODEL]
+        assert workers == 8 and verify_ssl and force and opener is nv._open
+        calls.append(target)
+        target.write_bytes(b"badbytes")  # caller must recheck the copy
+        return True
+
+    monkeypatch.setattr(range_download, "download_ranges", dispatch)
+    release[2].append(reply(200, b"spm"))
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        nv.prepare(tmp_path, workers=8, force=True)
+    assert calls == [tmp_path / nv.MODEL] and not (tmp_path / "nvidia.json").exists()
+
+
+@pytest.mark.parametrize("workers", [0, 17])
+def test_workers_range_checked_before_download(release, tmp_path, workers):
+    with pytest.raises(ValueError, match="workers"):
+        nv.prepare(tmp_path, workers=workers)
+    assert not release[1] and not list(tmp_path.iterdir())
+
+
+def test_force_detaches_single_stream_hard_links(release, tmp_path):
+    _, _, replies = release
+    blob = tmp_path / "shared"
+    blob.write_bytes(b"keep")
+    for name in nv.FILES:
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.hardlink_to(blob)
+    replies.extend([reply(200, b"spm"), reply(200, b"megatron")])
+    nv.prepare(tmp_path, workers=1, force=True)
+    nv.verify(tmp_path)
+    assert blob.read_bytes() == b"keep" and blob.stat().st_nlink == 1
+    (tmp_path / "download.log").unlink()
+    (tmp_path / "download.log").hardlink_to(blob)
+    with pytest.raises(ValueError, match="hard-linked"):
+        nv.prepare(tmp_path, force=True)
+    assert blob.read_bytes() == b"keep"
