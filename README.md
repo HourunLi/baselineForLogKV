@@ -10,6 +10,12 @@
 python -m lla_bench.download checkpoints/hattention-mamba2 --verify-ssl
 ```
 
+下载器先核对目标目录和本地 Hugging Face 缓存（`HF_HUB_CACHE`、`HUGGINGFACE_HUB_CACHE`、`$HF_HOME/hub` 依次优先）。仅复用与固定版本 `29374fe` 的大小和 SHA-256 都一致的内容。缺失文件从 `https://hf-mirror.com` 请求，忽略 `HF_ENDPOINT`，只跟随镜像站内跳转和带签名的 Hugging Face CDN 链接。若镜像返回指向 `huggingface.co` 原站的 308，下载器会停止。此时可在能正常访问该镜像和签名 CDN 的准备节点执行同一命令，再复制完整目录。
+
+默认校验 TLS。平台代理使用自签 CA 时，优先将 `REQUESTS_CA_BUNDLE` 指向受信任的 PEM 证书包。显式使用 `--no-verify-ssl` 会关闭服务器身份校验，存在中间人风险。所有模式均强制校验文件 SHA-256。
+
+下载中断后重跑原命令即可。镜像支持 Range 时续传 `.part`，忽略 Range 时从头写入。遇到 403 会回镜像刷新地址，429 按 `Retry-After` 等待，网络中断、临时服务错误和校验失败最多重试 5 次。校验通过后复制为普通文件，兼容不支持重命名的桶挂载。复制大权重时需要约 6.61 GB 临时总空间。已有正式文件校验不通过时会停止并保留原文件。
+
 将该目录整体复制到离线作业相同位置，或用 `LLA_NATIVE_DIR` 指定所有节点可见的模型目录。ModelArts 每节点只启动一次。正式评测只跑 32K、256K、1M，各档按原顺序先长文任务再 RULER，共 54 个入口，每任务最多 100 条，无独立 main。启动时每节点按内容复核七个固定文件，允许拷贝导致时间戳改变。阶段间若文件身份变化则停止。
 
 ```bash
@@ -110,9 +116,9 @@ export LLA_CHECKPOINT_DIR="$PWD/checkpoints/hattention-mamba2"
 export LLA_OUTPUT_DIR="$PWD/results/hattention"
 
 # 在能联网的节点执行一次。约 3.30 GB，下载后按固定 revision 校验所有文件。
-python -m lla_bench.download "$LLA_CHECKPOINT_DIR"
+python -m lla_bench.download "$LLA_CHECKPOINT_DIR" --verify-ssl
 
-# 下载期间每 5 秒打印已下载 MiB、百分比、最近速度及预计剩余秒数。最后一行显示全文件平均速度。
+# 下载期间每 5 秒打印已下载 MiB、百分比、最近速度及预计剩余秒数。最后一行显示本次传输的平均速度。
 
 # 检查实际任务、长度和分阶段去重后的清单
 bash eval.sh --print-config
@@ -131,7 +137,7 @@ LIMIT=2 EVAL_MAIN=0 EVAL_LENGTHS=512k,1m EVAL_SUITES=ruler,turns bash eval.sh
 
 ## 数据
 
-默认 `HF_HOME` 为 `/home/ma-user/work/bucket-pangu-green/lihourun/data/hf_cache`。启动器按参考实现设置 hub、datasets、RULER、NLTK、BABILong 和 LongBench v2 路径及 CUDA/NCCL 环境。下载程序按 `niahLogKV/unused` 的方式使用普通文件、requests、429 重试并支持无可用 CA 的代理。模型下载验证 Git blob 或 LFS 摘要，数据准备使用参考代码的完整性检查。可用 `--verify-ssl` 开启证书验证。
+默认 `HF_HOME` 为 `/home/ma-user/work/bucket-pangu-green/lihourun/data/hf_cache`。启动器按参考实现设置 hub、datasets、RULER、NLTK、BABILong 和 LongBench v2 路径及 CUDA/NCCL 环境。下方数据准备脚本沿用 `niahLogKV/unused` 的普通文件、requests、429 重试和完整性检查，可用 `--verify-ssl` 开启证书验证。模型下载器的镜像和证书策略见上文。
 
 ```bash
 source scripts/hattention_env.sh

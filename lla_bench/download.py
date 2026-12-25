@@ -3,11 +3,14 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import shutil
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, sleep, time_ns
+from urllib.parse import parse_qs, urljoin, urlsplit
 
+MIRROR = "https://hf-mirror.com"
 REPO = "hanguo/log-linear-attention"
 REVISION = "29374fef386e0b8dcce9bfbd14cbcee8334954a1"
 # Pinned mamba-2 files, independent of the download mirror and copied file mtimes.
@@ -30,6 +33,18 @@ def _matches(path, size, expected):
         for block in iter(lambda: source.read(4 << 20), b""):
             digest.update(block)
     return digest.hexdigest() == expected
+
+
+def _cached(name, size, digest):
+    home = os.getenv("HF_HOME") or Path(os.getenv("XDG_CACHE_HOME") or "~/.cache") / "huggingface"
+    hub = os.getenv("HF_HUB_CACHE") or os.getenv("HUGGINGFACE_HUB_CACHE") or Path(home) / "hub"
+    repo = (Path(hub).expanduser() / f"models--{REPO.replace('/', '--')}").resolve()
+    snapshot = repo / "snapshots" / REVISION / "mamba-2" / name
+    for candidate in (snapshot, repo / "blobs" / digest):
+        # Snapshot entries may point to immutable blobs inside this repository cache.
+        source = candidate.resolve()
+        if source.is_relative_to(repo) and _matches(source, size, digest):
+            return source
 
 
 def published_source(folder, *, verified=None):
@@ -55,10 +70,10 @@ def published_source(folder, *, verified=None):
 class TransferProgress:
     """Print newline-delimited updates, including when a network read stalls."""
 
-    def __init__(self, name, size):
+    def __init__(self, name, size, offset):
         self.name = name
         self.size = size
-        self.received = 0
+        self.offset = self.received = offset
         self.stop = Event()
         self.thread = Thread(target=self.monitor, daemon=True)
 
@@ -73,60 +88,146 @@ class TransferProgress:
         return count
 
     def monitor(self):
-        previous, started = 0, self.started
+        previous, started = self.offset, self.started
         while not self.stop.wait(5):
             previous = self.report(previous, started)
             started = monotonic()
 
     def __enter__(self):
         self.started = monotonic()
-        self.report(0, self.started)
+        self.report(self.offset, self.started)
         self.thread.start()
         return self
 
     def __exit__(self, exc_type, exc, traceback):
         self.stop.set()
         self.thread.join()
-        self.report(0, self.started)
+        self.report(self.offset, self.started)
 
 
-def download(folder, verify_ssl):
-    # This helper enables network access for data preparation. Never import it during evaluation.
-    from .unused.fetch_long_eval_data import patch_requests
+def _open(url, offset, verify_ssl):
     import requests
 
-    patch_requests(verify_ssl)
-    endpoint = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    headers = {"Accept-Encoding": "identity", "Cache-Control": "no-cache", "Pragma": "no-cache"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    for _ in range(6):
+        # Public files only. Suppress implicit .netrc auth and check each hop before sending.
+        response = requests.get(url, stream=True, timeout=(60, 300), headers=headers,
+                                allow_redirects=False, verify=verify_ssl, auth=lambda request: request)
+        if not response.is_redirect:
+            return response
+        with response:
+            url = urljoin(url, response.headers["Location"])
+            target = urlsplit(url)
+            host = target.hostname or ""
+            cdn = host == "cas-bridge.xethub.hf.co" or re.fullmatch(
+                r"cdn-lfs(?:-[a-z0-9-]+)?\.(?:hf|huggingface)\.co", host)
+            signed = {"Signature", "X-Amz-Signature"}.intersection(parse_qs(target.query))
+            allowed = host == "hf-mirror.com" or (cdn and signed)
+            if not allowed or target.scheme != "https" or target.netloc.lower() not in {host, f"{host}:443"}:
+                raise RuntimeError(f"{MIRROR} returned HTTP {response.status_code} redirect to {host}, redirect blocked. "
+                                   "Only the mirror and signed Hugging Face CDN links are allowed. "
+                                   "Use a node where the mirror serves the files, then copy the verified directory.")
+            if host != "hf-mirror.com":
+                print(f"Following HTTP {response.status_code} redirect to {host}", flush=True)
+    raise RuntimeError(f"Too many redirects from {MIRROR}")
+
+
+def _fetch(part, name, size, digest, verify_ssl, retries=5):
+    import requests
+
+    if _matches(part, size, digest):
+        return
+    url = f"{MIRROR}/{REPO}/resolve/{REVISION}/mamba-2/{name}"
+    for attempt in range(retries + 1):
+        offset = part.stat().st_size if part.exists() else 0
+        if offset >= size:
+            part.unlink()
+            offset = 0
+        # Refresh expired redirects from the original, pinned mirror URL.
+        address = f"{url}?_retry={time_ns()}" if attempt else url
+        wait = min(2 ** attempt, 60)
+        try:
+            with _open(address, offset, verify_ssl) as response:
+                status = response.status_code
+                if status in (200, 206):
+                    if status == 200:
+                        offset = 0  # Server ignored Range. Never append the full file.
+                    elif response.headers.get("Content-Range") != f"bytes {offset}-{size - 1}/{size}":
+                        raise RuntimeError(f"{name}: invalid Content-Range from {MIRROR}")
+                    with TransferProgress(name, size, offset) as progress, part.open("ab" if offset else "wb") as dest:
+                        for block in response.iter_content(256 << 10):
+                            if progress.received + len(block) > size:
+                                break
+                            dest.write(block)
+                            progress.received += len(block)
+                    if _matches(part, size, digest):
+                        return
+                    failure = "incomplete download or SHA-256 mismatch"
+                else:
+                    failure = f"HTTP {status} from {urlsplit(response.url).hostname}"
+                    if status == 429:
+                        after = response.headers.get("Retry-After", "")
+                        wait = min(int(after), 300) if after.isdigit() else 60
+                    elif status == 416 and offset:
+                        part.unlink()
+                    elif status not in (403, 408, 500, 502, 503, 504):
+                        raise RuntimeError(f"{name}: {failure}")
+        except requests.exceptions.SSLError:
+            raise RuntimeError(f"{name}: TLS verification failed. Check REQUESTS_CA_BUNDLE.") from None
+        except requests.RequestException as exc:
+            failure = type(exc).__name__  # Signed URLs can appear in exception messages.
+        if attempt == retries:
+            raise RuntimeError(f"{name}: {failure} after {attempt + 1} attempts via {MIRROR}")
+        print(f"{name}: {failure}, retry {attempt + 1}/{retries} via {MIRROR} in {wait}s", flush=True)
+        sleep(wait)
+
+
+def download(folder, verify_ssl=True):
+    manifest = folder / "hattention_source.json"
+    if folder.is_symlink() or manifest.is_symlink():
+        raise ValueError(f"expected ordinary checkpoint directory and manifest: {folder}")
     folder.mkdir(parents=True, exist_ok=True)
+    if not verify_ssl:
+        print("WARNING: TLS certificate verification is disabled. Use --verify-ssl and a trusted "
+              "REQUESTS_CA_BUNDLE for a private CA. Pinned SHA-256 checks remain mandatory.", flush=True)
     for name, (size, digest) in FILES.items():
         path = folder / name
+        part = folder / f"{name}.part"
+        if part.is_symlink() or (part.exists() and not part.is_file()):
+            raise ValueError(f"expected an ordinary file: {part}")
         if path.is_symlink() or path.exists():
             if not _matches(path, size, digest):
                 raise ValueError(f"unexpected existing file, use a clean checkpoint directory: {path}")
+            print(f"verified existing {path} ({size} bytes)", flush=True)
             continue
-        url = f"{endpoint}/{REPO}/resolve/{REVISION}/mamba-2/{name}"
-        with TransferProgress(name, size) as progress, requests.get(url, stream=True, timeout=(60, 300)) as response:
-            response.raise_for_status()
-            dest = NamedTemporaryFile(dir=folder, delete=False)
-            temp = Path(dest.name)
-            try:
-                with dest:
-                    for block in response.iter_content(256 << 10):
-                        dest.write(block)
-                        progress.received += len(block)
-                if not _matches(temp, size, digest):
-                    raise IOError(f"incomplete or corrupt download: {path}")
-                temp.replace(path)
-            finally:
-                temp.unlink(missing_ok=True)
+        source = _cached(name, size, digest)
+        if source is None:
+            print(f"Fetching {name} from {MIRROR}", flush=True)
+            _fetch(part, name, size, digest, verify_ssl)
+            source = part
+        else:
+            print(f"Reusing verified cached {name}", flush=True)
+        # Object-store mounts may not support rename or symlinks.
+        dest = path.open("xb")
+        try:
+            with dest, source.open("rb") as src:
+                shutil.copyfileobj(src, dest, length=4 << 20)
+        except (OSError, KeyboardInterrupt):
+            path.unlink(missing_ok=True)
+            raise
+        if source == part:
+            part.unlink()
         print(f"verified {path} ({size} bytes)", flush=True)
 
-    (folder / "hattention_source.json").write_text(json.dumps(published_source(folder), indent=2) + "\n")
+    manifest.write_text(json.dumps(published_source(folder), indent=2) + "\n")
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("folder", type=Path)
-    p.add_argument("--verify-ssl", action="store_true")
+    p.add_argument("--verify-ssl", action=argparse.BooleanOptionalAction, default=True,
+                   help="verify TLS certificates (default). Disabling verification is insecure")
     args = p.parse_args()
     download(args.folder, args.verify_ssl)
