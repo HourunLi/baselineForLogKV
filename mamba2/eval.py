@@ -25,6 +25,7 @@ from typing import Any
 import tqdm
 
 from utils import *
+from fetch_nvidia import REPO as NVIDIA_REPO
 
 
 # ==========================================
@@ -1185,9 +1186,19 @@ def summarize_inference_metrics(gen_metrics: list[dict], ppl_metrics: list[dict]
     }
 
 
+class NvidiaTokenizer(Tokenizer):
+    def encode(self, string, *args, **kwargs):
+        # An isolated infilling marker is normalized as an AddedToken by the
+        # fast tokenizer. SentencePiece still emits its dummy-prefix space.
+        if len(string) <= 14 and re.fullmatch(r"<extra_id_(0|[1-9][0-9]{0,2})>", string):
+            ids = super().encode(string, *args, **kwargs)
+            return torch.cat((ids.new_tensor([self.token_to_id("▁")]), ids))
+        return super().encode(string, *args, **kwargs)
+
+
 class MambaEval(LM):
     """Use the reference LM requests, generation, chunked scoring and collectives."""
-    def __init__(self, checkpoint_dir, device, tokenizer_dir, config_overrides, process_group):
+    def __init__(self, checkpoint_dir, device, tokenizer_dir, config_overrides, process_group, arch_name=None):
         super().__init__()
         from mamba_model import MambaLM
 
@@ -1197,21 +1208,40 @@ class MambaEval(LM):
         self.swa_window_size = None
         overrides = dict(config_overrides or {})
         overrides.pop("rope_adjustments", None)  # the planner shares windows with Qwen; SSD has no RoPE
-        self.config = _config_from_yaml_and_overrides(str(Path(checkpoint_dir) / "model_config.yaml"), overrides)
-        if not self.config.mamba2:
-            raise ValueError("Expected a prepared or CPT Mamba-2 checkpoint")
-        _configure_inference_memory(self.config, overrides)
         self.chunk = int(os.environ.get("LOGKV_EVAL_PREFILL_CHUNK", 2048))
         if self.chunk <= 0:
             raise ValueError("Mamba-2 needs a positive LOGKV_EVAL_PREFILL_CHUNK")
+        self.native_source = None
         self.tokenizer_dir = _find_tokenizer_dir(checkpoint_dir, tokenizer_dir, group=process_group)
-        self.tokenizer = Tokenizer(self.tokenizer_dir)
-        with torch.device("meta"):
-            model = MambaLM(self.config)
-        path = _checkpoint_file_for_loading(Path(checkpoint_dir) / "lit_model.pth")
-        checkpoint = torch.load(path, map_location="cpu", mmap=True, weights_only=False)
-        model.load_state_dict(checkpoint.get("model", checkpoint), strict=True, assign=True)
-        self.model = model.to(device=device, dtype=torch.bfloat16).eval()
+        if arch_name == NVIDIA_REPO:
+            from fetch_nvidia import MODEL, verify
+            from nvidia_model import load_nvidia_model
+
+            folder = Path(checkpoint_dir)
+            if self.tokenizer_dir.resolve() != folder.resolve():
+                raise ValueError("NVIDIA Mamba-2 requires the tokenizer bundled with the prepared release")
+            self.native_source = verify(folder)
+            self.tokenizer = NvidiaTokenizer(folder)
+            layout = (self.tokenizer.vocab_size, self.tokenizer.bos_id, self.tokenizer.eos_id, self.tokenizer.use_bos)
+            if layout != (256000, 2, 3, False):
+                raise ValueError("Invalid NVIDIA tokenizer")
+            window = int(overrides.pop("block_size", 4096))
+            if overrides or window < 1:
+                raise ValueError("NVIDIA Mamba-2 only accepts a positive block_size")
+            self.model = load_nvidia_model(folder / MODEL, device, window)
+            self.config = self.model.config
+        else:
+            self.config = _config_from_yaml_and_overrides(str(Path(checkpoint_dir) / "model_config.yaml"), overrides)
+            if not self.config.mamba2:
+                raise ValueError("Expected a prepared or CPT Mamba-2 checkpoint")
+            _configure_inference_memory(self.config, overrides)
+            self.tokenizer = Tokenizer(self.tokenizer_dir)
+            with torch.device("meta"):
+                model = MambaLM(self.config)
+            path = _checkpoint_file_for_loading(Path(checkpoint_dir) / "lit_model.pth")
+            checkpoint = torch.load(path, map_location="cpu", mmap=True, weights_only=False)
+            model.load_state_dict(checkpoint.get("model", checkpoint), strict=True, assign=True)
+            self.model = model.to(device=device, dtype=torch.bfloat16).eval()
         self.gen_metrics = []
         self.ppl_metrics = []
         self.compression_metrics = []
@@ -1220,6 +1250,13 @@ class MambaEval(LM):
     def _set_eval_cache(self):
         self.model.reset_cache()
         self.cache_budget = self.model.cache_budget()
+        if self.native_source:
+            # Ulysses P3 K24/P2048, 36 Qwen3-8B layers. External byte reference
+            # only: NVIDIA has a different tokenizer and no token-level KV.
+            reference = {33792: 3233008512, 263168: 5474874240, 1049600: 6222144384}
+            self.cache_budget.update(trained_context=4096, window=self.max_length,
+                                     extrapolation=self.max_length > 4096,
+                                     reference_logkv_bytes=reference.get(self.max_length))
 
     def _reset_eval_cache(self):
         self.model.reset_cache()
@@ -1777,9 +1814,16 @@ def main(
                 eval_group = dist.new_group(backend="gloo", timeout=timedelta(hours=12))
                 eval_group_owned_here = True
             _hb("评测 Gloo 通信组就绪（CPU 对象通信，超时 12 小时）")
-        checkpoint_dir = _resolve_checkpoint_dir(checkpoint_dir, group=eval_group)
+        if arch_name == NVIDIA_REPO:
+            metadata = dict(metadata or {})
+            for key in ("tokenizer", "pretrained"):
+                if metadata.get(key) and Path(metadata[key]).resolve() != Path(checkpoint_dir).resolve():
+                    raise ValueError("Task metadata must use the same NVIDIA tokenizer as inference")
+            metadata["pretrained"] = checkpoint_dir
+        else:
+            checkpoint_dir = _resolve_checkpoint_dir(checkpoint_dir, group=eval_group)
 
-        lm_model = MambaEval(checkpoint_dir, device, tokenizer_dir, config_overrides, eval_group)
+        lm_model = MambaEval(checkpoint_dir, device, tokenizer_dir, config_overrides, eval_group, arch_name)
         if world_size > 1:
             _hb("checkpoint + tokenizer + 模型加载完成，即将进入 simple_evaluate")
         if benchmark != "debug":
@@ -1844,6 +1888,9 @@ def main(
 
             # 🌟 第一步：立即保存原始 results 对象，便于后续恢复
             results_cache_file = Path("eval_results_cache.json")
+            if lm_model.native_source and output_path:
+                results_cache_file = Path(output_path) / "nvidia_results_cache.json"
+                results_cache_file.parent.mkdir(parents=True, exist_ok=True)
             try:
                 with open(results_cache_file, "w", encoding="utf-8") as f:
                     json.dump(results, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
@@ -1872,7 +1919,7 @@ def main(
                     **_code_version(),
                     "benchmark": benchmark,
                     "checkpoint_dir": checkpoint_dir,
-                    "method": "qwen3_mamba2",
+                    "method": "nvidia_mamba2_8b" if lm_model.native_source else "qwen3_mamba2",
                     "model_config": dataclasses.asdict(lm_model.config),
                     "parameter_count": sum(p.numel() for p in lm_model.model.parameters()),
                     "tokenizer_dir": str(lm_model.tokenizer_dir),
@@ -1882,7 +1929,7 @@ def main(
                                 "cuda": torch.version.cuda, "gpu": torch.cuda.get_device_name(local_rank)
                                 if torch.device(device).type == "cuda" else None,
                                 "float32_matmul_precision": torch.get_float32_matmul_precision()},
-                    "checkpoint_metadata": (yaml.safe_load((Path(checkpoint_dir) / "checkpoint_meta.yaml").read_text())
+                    "checkpoint_metadata": lm_model.native_source or (yaml.safe_load((Path(checkpoint_dir) / "checkpoint_meta.yaml").read_text())
                                             if (Path(checkpoint_dir) / "checkpoint_meta.yaml").is_file() else None),
                     "data_paths": {k: os.environ.get(k) for k in ("HF_HOME", "RULER_CACHE_DIR", "LONG_PPL_DATA",
                                     "LONG_PPL_BOOKS", "BABILONG_DIR", "LONGBENCH2_DIR", "INFINITEBENCH_DIR")},

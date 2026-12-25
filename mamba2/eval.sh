@@ -74,6 +74,14 @@ export LOGKV_ROUTE_OVERLAP=${LOGKV_ROUTE_OVERLAP:-0}
 export NCCL_NET_GDR_LEVEL=2
 export NCCL_MIN_NCHANNELS=4
 
+if [[ ${2:-} == --print-config ]]; then
+    PRINT_ONLY=1
+    set -- "$1" "${@:3}"
+else
+    PRINT_ONLY=0
+fi
+
+if [[ $PRINT_ONLY == 0 ]]; then
 # Detect GPUs visible to this job (including CUDA_VISIBLE_DEVICES); ModelArts
 # allocation is an upper bound. GPUS_PER_NODE may explicitly select fewer GPUs.
 GPUS_PER_NODE=$("${PYTHON_BIN}" - <<'PY_GPU_COUNT'
@@ -131,6 +139,8 @@ echo "Expected world size: ${LITGPT_EXPECTED_WORLD_SIZE} (= ${NUM_NODES} nodes x
 echo "Main eval rendezvous: ${MASTER_ADDR}:${MAIN_EVAL_MASTER_PORT}"
 echo "NIAH eval rendezvous: ${MASTER_ADDR}:${NIAH_EVAL_MASTER_PORT}"
 
+fi
+
 if [ -z "$1" ]; then
     echo "ERROR: missing YAML config."
     echo "Usage: bash $0 <training_yaml_or_eval_yaml> [benchmark_csv|none] [niah_csv|none]"
@@ -164,7 +174,7 @@ def expand_string(text: str) -> str:
             name, default = inner.split("-", 1)
         else:
             name, default = inner, ""
-        return os.environ.get(name, default)
+        return (os.environ.get(name) or default) if ":-" in inner else os.environ.get(name, default)
 
     return re.sub(r"\$\{([^}^{]+)\}", replace, text)
 
@@ -263,6 +273,23 @@ if [ ${CONFIG_STATUS} -ne 0 ]; then
     exit ${CONFIG_STATUS}
 fi
 eval "${CONFIG_EXPORTS}"
+NATIVE_ARGS=()
+if [[ $EVAL_ARCH_NAME == nvidia/mamba2-8b-3t-4k ]]; then
+    NATIVE_ARGS=(--arch_name "$EVAL_ARCH_NAME")
+    "$PYTHON_BIN" - <<'PY_VERSIONS' || exit 1
+from importlib.metadata import version
+for package, expected in (("lm-eval", "0.4.11"), ("datasets", "4.8.4")):
+    actual = version(package)
+    if actual != expected:
+        raise SystemExit(f"Expected {package} {expected}, got {actual}. Use the shared evaluation environment.")
+PY_VERSIONS
+    unset LIMIT LONG_EVAL_LIMIT EVAL_MAIN EVAL_LENGTHS EVAL_SUITES RULER_LONG_SAMPLES DIAG_ARGS
+    export LONG_PPL_DOCS=100 NIAH_ONLY=0 DISABLE_MULTIPROC=1 YARN_MODE=per_length
+    export LONG_PPL_DATA=${LONG_PPL_DATA:-$HF_HOME/long_ppl_data/emozilla--pg19-test}
+    export LONG_PPL_BOOKS=${LONG_PPL_BOOKS:-$HF_HOME/long_ppl_books_1m/emozilla--pg19}
+    # Shared source files stay in ruler_cache. Generated examples are keyed by tokenizer content.
+    export RULER_SSL_NO_VERIFY=0
+fi
 # An environment variable wins over the YAML; eval.py's tasks read these.
 LONG_PPL_DATA=${LONG_PPL_DATA:-${CONFIG_LONG_PPL_DATA}}
 LONG_PPL_BOOKS=${LONG_PPL_BOOKS:-${CONFIG_LONG_PPL_BOOKS}}
@@ -282,7 +309,7 @@ if [ -n "${INFINITEBENCH_DIR}" ]; then export INFINITEBENCH_DIR; fi
 # An explicit 512K/1M-only selection uses those passes and their standard suites by default.
 DEFAULT_EVAL_MAIN=${CONFIG_EVAL_MAIN}
 DEFAULT_EVAL_SUITES=${CONFIG_EVAL_SUITES}
-if [[ ${EVAL_LENGTHS,,} =~ ^[[:space:],]*(512k|1m)([[:space:],]+(512k|1m))*[[:space:],]*$ ]]; then
+if [[ $(printf '%s' "${EVAL_LENGTHS}" | tr '[:upper:]' '[:lower:]') =~ ^[[:space:],]*(512k|1m)([[:space:],]+(512k|1m))*[[:space:],]*$ ]]; then
     DEFAULT_EVAL_MAIN=0
     DEFAULT_EVAL_SUITES=${CONFIG_EVAL_SUITES:-ruler,babilong,books,longbench2}
 fi
@@ -403,9 +430,9 @@ if [ -n "${EVAL_LIMIT}" ]; then
     MAIN_ARGS+=(--limit "${EVAL_LIMIT}")
 fi
 DIAG_ARGS=${DIAG_ARGS:-}
-TOKENIZER_ARGS=""
+TOKENIZER_ARGS=()
 if [ -n "${TOKENIZER_SOURCE}" ]; then
-    TOKENIZER_ARGS="--tokenizer_dir ${TOKENIZER_SOURCE}"
+    TOKENIZER_ARGS=(--tokenizer_dir "${TOKENIZER_SOURCE}")
     echo "Tokenizer source: ${TOKENIZER_SOURCE}"
 else
     echo "WARNING: tokenizer not found in candidates: ${TOKENIZER_CANDIDATES}"
@@ -419,7 +446,16 @@ if [ -n "${DIAG_ARGS}" ]; then
     echo "Extra eval args: ${DIAG_ARGS}"
 fi
 
-if ! checkpoint_exists "${SAVE_DIR}/lit_model.pth"; then
+if [[ $PRINT_ONLY == 0 ]]; then
+if [[ ${#NATIVE_ARGS[@]} -gt 0 ]]; then
+    if [[ "$TOKENIZER_SOURCE" != "$SAVE_DIR" ]]; then
+        echo "The NVIDIA release requires its own prepared tokenizer in $SAVE_DIR" >&2
+        exit 1
+    fi
+    echo "Verifying NVIDIA archive and tokenizer once on this node..."
+    NVIDIA_VERIFIED_FILES=$("$PYTHON_BIN" fetch_nvidia.py --verify --out "$SAVE_DIR") || exit 1
+    export NVIDIA_VERIFIED_FILES
+elif ! checkpoint_exists "${SAVE_DIR}/lit_model.pth"; then
     echo "ERROR: checkpoint not found: ${SAVE_DIR}/lit_model.pth"
     exit 1
 fi
@@ -459,6 +495,7 @@ done
 
 echo "All nodes are ready. Starting eval.py"
 sleep 30
+fi
 
 DEFAULT_BENCHMARKS="boolq,piqa,social_iqa,hellaswag,winogrande,arc_easy,arc_challenge,openbookqa"
 DEFAULT_BENCHMARKS="${DEFAULT_BENCHMARKS},mmlu,ceval-valid,ifeval,truthfulqa_gen,truthfulqa_mc1,truthfulqa_mc2"
@@ -527,9 +564,13 @@ if [ -n "${EVAL_LENGTHS}" ]; then
     fi
     LONG_EVAL_PLAN=$("${PYTHON_BIN}" long_eval_plan.py "${EVAL_LENGTHS}" "${EVAL_SUITES:-}" "${YARN_MODE:-per_length}" \
         "${NIAH_ONLY:-0}" "${CONFIG_OVERRIDES}" "${EVAL_OUTPUT_DIR}" "${LONG_EVAL_SKIP}") || exit 1
-    mapfile -t LONG_EVAL_PASSES <<< "${LONG_EVAL_PLAN}"
+    while IFS= read -r row; do LONG_EVAL_PASSES+=("$row"); done <<< "${LONG_EVAL_PLAN}"
     echo "Long-context passes (YARN_MODE=${YARN_MODE:-per_length}, EVAL_SUITES=${EVAL_SUITES:-all}, main line first: ${EVAL_MAIN:-0}):"
     printf '  %s\n' "${LONG_EVAL_PASSES[@]}"
+fi
+if [[ $PRINT_ONLY == 1 ]]; then
+    echo "Architecture: $EVAL_ARCH_NAME. Main line: ${EVAL_MAIN:-0}. Per-task limit: $LONG_EVAL_LIMIT"
+    exit 0
 fi
 # The main stage, then the NIAH stage, with the current task lists, lengths, output dir and PASS_ARGS.
 run_stages() {
@@ -552,14 +593,14 @@ run_stages() {
             --node_rank=${NODE_RANK} \
             --master_addr=${MASTER_ADDR} \
             --master_port=${MAIN_EVAL_MASTER_PORT} \
-            eval.py \
+            eval.py "${NATIVE_ARGS[@]}" \
             --checkpoint_dir "${SAVE_DIR}" \
             --benchmark "${BENCHMARKS}" \
             --output_path "${EVAL_OUTPUT_DIR}" \
             "${MAIN_METADATA_ARGS[@]}" \
             "${PASS_ARGS[@]}" \
             ${DIAG_ARGS} \
-            ${TOKENIZER_ARGS}
+            "${TOKENIZER_ARGS[@]}"
 
         EVAL_STATUS=$?
         if [ ${EVAL_STATUS} -ne 0 ]; then
@@ -577,14 +618,14 @@ run_stages() {
             --node_rank=${NODE_RANK} \
             --master_addr=${MASTER_ADDR} \
             --master_port=${NIAH_EVAL_MASTER_PORT} \
-            eval.py \
+            eval.py "${NATIVE_ARGS[@]}" \
             --checkpoint_dir "${SAVE_DIR}" \
             --benchmark "${NIAH_BENCHMARKS}" \
             --metadata "${META}" \
             --output_path "${EVAL_OUTPUT_DIR}" \
             "${PASS_ARGS[@]}" \
             ${DIAG_ARGS} \
-            ${TOKENIZER_ARGS}
+            "${TOKENIZER_ARGS[@]}"
 
         EVAL_STATUS=$?
         if [ ${EVAL_STATUS} -ne 0 ]; then
@@ -606,6 +647,10 @@ fi
 for PASS in "${LONG_EVAL_PASSES[@]}"; do
     [ -n "${PASS}" ] || continue
     IFS='|' read -r EVAL_OUTPUT_DIR PASS_OVERRIDES EVAL_MAX_SEQ_LENGTHS BENCHMARKS NIAH_BENCHMARKS PASS_OPTIONAL <<< "${PASS}"
+    if [[ ${#NATIVE_ARGS[@]} -gt 0 && $EVAL_MAX_SEQ_LENGTHS == "[1048576]" ]]; then
+        export LONG_PPL_DATA=${LONG_PPL_DATA_1M:-$LONG_PPL_DATA}
+        export LONG_PPL_BOOKS=${LONG_PPL_BOOKS_1M:-$LONG_PPL_BOOKS}
+    fi
     export EVAL_OPTIONAL_TASKS=${PASS_OPTIONAL}
     PASS_ARGS=(--config_overrides "${PASS_OVERRIDES}")
     if [ -n "${LONG_EVAL_LIMIT}" ]; then

@@ -1,4 +1,28 @@
-# Qwen3-8B-Base 初始化的 Mamba-2 baseline
+# Mamba-2 官方 8B 与 Qwen3 迁移版
+
+## NVIDIA 纯 Mamba-2 8B，无需训练
+
+本入口只读取 [NVIDIA 原生 56 层模型](https://huggingface.co/nvidia/mamba2-8b-3t-4k/tree/b915550c63ba9359f88f44d1f6a600d85af27302)，使用独立输出目录。其 4K 训练窗口、专用词表和公开权重与下方 Qwen3 迁移版不同。三个长测档都属于外推。跨模型比较请一并报告实际文本、样本数、状态字节和峰值。不同分词器的逐 token PPL 不宜直接比较。
+
+从本分支根目录，在联网准备机执行一次。环境需有现有的 huggingface-hub、requests、Transformers 4.51.3、tokenizers 和 protobuf。该命令不会安装依赖。下载工具按固定 revision 校验原始 Megatron 单分片（16,474,189,490 B）及 SentencePiece 文件，生成用于离线任务和模型的同一份快速分词器与校验清单。
+
+```bash
+python mamba2/fetch_nvidia.py --out mamba2-8b-3t-4k
+```
+
+把整个 `mamba2-8b-3t-4k` 文件夹放到 ModelArts 的 `/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/nvidia/` 下，或让 `NVIDIA_MAMBA_DIR` 指向包含 `nvidia.json` 的目录。若准备机可直接写上述共享位置，省略 `--out` 即可。原文件需为普通文件，挂载需支持只读 mmap。可用 `python mamba2/fetch_nvidia.py --verify` 在目标机单独检查完整性，评测启动器也会在各节点启动时校验。此流程不读 Qwen 权重，不安装 Megatron 或 mamba-ssm。
+
+从分支根目录在每个节点执行一次。
+
+```bash
+bash majob.sh exp/nvidia_3.yaml
+```
+
+附加 `--print-config` 可在无 GPU、无权重时检查计划。正式预设在 torch218 下只跑 32K、256K、1M 各自支持的全部长测，使用 19、18、17 个入口，长测 main 与 NIAH 分阶段运行。每任务上限 100，SQuAD 至 128K，InfiniteBench 至 256K，缺少必需数据会失败。默认读 `HF_HOME/long_ppl_data/emozilla--pg19-test` 和 `HF_HOME/long_ppl_books_1m/emozilla--pg19`，接受 `LONG_PPL_DATA`、`LONG_PPL_BOOKS` 以及 1M 专用的 `LONG_PPL_DATA_1M`、`LONG_PPL_BOOKS_1M`。按原分词器的实际文档长度选文。从头生成 RULER 数据时保留离线的源文件，避免将 `RULER_DATASET_CACHE_DIR` 指向只有 Qwen 缓存的目录。
+
+结果写入 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-mamba2/nvidia-8b-3t-4k/long-3`，可用 `NVIDIA_MAMBA_RESULTS` 自定义。单序列 SSD 和卷积缓存共 238,321,664 字节。报告中的 P3 字节仅供参照，不将状态矩阵换算为留存 KV 数量。
+
+## Qwen3-8B-Base 初始化的 Mamba-2 baseline
 
 每层用 Mamba-2 SSD 读取历史，保留 Qwen3 的词表、嵌入、SwiGLU MLP、块内 RMSNorm、末层 RMSNorm 和输出头。36 层全部替换注意力。评测代码、任务配置和启动器随分支提供；可直接复用 LogKV 的模型目录、ProLong chunks 和离线评测数据。[上游代码版本与许可证](mamba2/SOURCE.md)
 

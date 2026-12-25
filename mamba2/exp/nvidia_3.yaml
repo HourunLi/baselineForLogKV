@@ -1,0 +1,9 @@
+# Original pure NVIDIA 8B Megatron release. All three windows extrapolate beyond 4K.
+arch_name: nvidia/mamba2-8b-3t-4k
+checkpoint_dir: &native ${NVIDIA_MAMBA_DIR:-/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/nvidia/mamba2-8b-3t-4k}
+tokenizer_dir: *native
+output_path: ${NVIDIA_MAMBA_RESULTS:-/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-mamba2/nvidia-8b-3t-4k/long-3}
+eval_main: false
+eval_lengths: [32k, 256k, 1m]
+eval_suites: [ruler, babilong, ppl, books, turns, longbench2, infinitebench]
+long_limit: 100
