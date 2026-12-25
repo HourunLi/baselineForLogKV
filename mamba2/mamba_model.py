@@ -59,8 +59,9 @@ def ssd_scan(x, b, c, dt, a, state, tile=64):
 
 
 class Mamba2Mixer(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, *, fused_rounding=False):
         super().__init__()
+        self.fused_rounding = fused_rounding
         self.inner = config.mamba_inner
         self.head_dim = config.mamba_head_dim
         self.groups = config.mamba_groups
@@ -117,13 +118,21 @@ class Mamba2Mixer(nn.Module):
         b = b.reshape(batch, length, self.groups, self.state_dim).transpose(1, 2)
         c = c.reshape(batch, length, self.groups, self.state_dim).transpose(1, 2)
         dt = F.softplus(dt.float() + self.dt_bias.float()).transpose(1, 2)
+        if self.fused_rounding:
+            # NVIDIA's fused scan adds D*x and its gated norm applies the
+            # scale in FP32. Round only at the two kernel output boundaries.
+            x = x.float()
         y, state = ssd_scan(x, b, c, dt, -self.A_log.float().exp(), state)
         if cached:
             self.ssm_state.copy_(state)
         y = (y + x * self.D[None, :, None, None]).transpose(1, 2).reshape_as(z)
+        if self.fused_rounding:
+            y = y.to(z.dtype)
         # Gated group RMSNorm (Mamba-2 norm_before_gate=False).
         gated = (y.float() * F.silu(z.float())).reshape(batch, length, self.groups, -1)
         gated = gated * torch.rsqrt(gated.square().mean(-1, keepdim=True) + 1e-5)
+        if self.fused_rounding:
+            return self.out_proj((gated.reshape_as(z) * self.norm_weight).to(z.dtype))
         return self.out_proj(gated.reshape_as(z).to(z.dtype) * self.norm_weight)
 
 
@@ -145,14 +154,14 @@ class MambaBlock(nn.Module):
 
 
 class MambaLM(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, *, block_class=MambaBlock):
         super().__init__()
         self.config = config
         self.max_seq_length = config.block_size
         self.lm_head = nn.Linear(config.n_embd, config.padded_vocab_size, bias=False)
         self.transformer = nn.ModuleDict(dict(
             wte=nn.Embedding(config.padded_vocab_size, config.n_embd),
-            h=nn.ModuleList(MambaBlock(config) for _ in range(config.n_layer)),
+            h=nn.ModuleList(block_class(config) for _ in range(config.n_layer)),
             ln_f=config.norm_class(config.n_embd, eps=config.norm_eps),
         ))
         self.position = 0

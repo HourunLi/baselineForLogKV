@@ -3,3 +3,9 @@
 `eval_tasks/` 和 `long_eval_plan.py` 与该快照逐文件相同。适配集中在 `mamba_model.py`、`prepare.py`、`demo.py`、`eval.py`、`litgpt/config.py`、`litgpt/kv_compression.py` 和启动脚本。下载器沿用上游 requests/Hub 策略，支持普通模型文件，并选择 Hub 的普通文件回退模式。表格工具保留上游的列、评分映射和聚合公式，输入改为命令行指定的日志。
 
 SSD 状态转移及门控采用 [Mamba-2](https://arxiv.org/abs/2405.21060)；两级固定分块扫描以 PyTorch 实现。骨干保留 Qwen3 的顺序残差块与 SwiGLU。8B 架构对应 [Qwen/Qwen3-8B-Base 配置](https://huggingface.co/Qwen/Qwen3-8B-Base/blob/49e3418fbbbca6ecbdf9608b4d22e5a407081db4/config.json)。
+
+## NVIDIA 原生模型
+
+[公开权重与分词器](https://huggingface.co/nvidia/mamba2-8b-3t-4k/tree/b915550c63ba9359f88f44d1f6a600d85af27302)使用 Apache-2.0。模型与数据见 [NVIDIA 技术报告](https://arxiv.org/abs/2406.07887)。原生训练窗口为 4096，32K、256K 和 1M 都是长度外推。
+
+`nvidia_model.py` 按 [Megatron-LM df61e60 的纯 Mamba 层](https://github.com/NVIDIA/Megatron-LM/blob/df61e60bf5670b1196fcae2264311401d3bb82db/megatron/core/ssm/mamba_layer.py)和 [mixer 约定](https://github.com/NVIDIA/Megatron-LM/blob/df61e60bf5670b1196fcae2264311401d3bb82db/megatron/core/ssm/mamba_mixer.py)映射单分片发布权重。共 56 个残差块，无额外 MLP，投影顺序为 z、x、B、C、dt。门控后按 8 组做 RMSNorm，epsilon 为 1e-5。沿用本项目的 PyTorch SSD 扫描，跳连和门控缩放在 FP32 累加后转回 BF16。每层保留三个 BF16 卷积历史位置和 FP32 递推状态，合计每序列 238,321,664 字节。该精度及分块实现可能与官方融合内核有数值差异。评测无需安装 Megatron-LM 或 mamba-ssm。
