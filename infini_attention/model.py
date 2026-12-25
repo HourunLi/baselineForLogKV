@@ -4,13 +4,13 @@ from pathlib import Path
 
 import torch
 from torch import nn
-from torch.nn import functional as F
-from torch.nn.attention.bias import causal_lower_right
 from torch.utils.checkpoint import checkpoint
 from transformers import Qwen3Config, Qwen3ForCausalLM
-from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding, apply_rotary_pos_emb, rotate_half
+from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding, apply_rotary_pos_emb
 
 from lla_bench.litgpt.chunked_loss import chunked_linear_cross_entropy
+
+from .segment import attend
 
 
 def check_base_config(config, base):
@@ -52,6 +52,7 @@ class SegmentLayer(nn.Module):
         # Learned offsets are relative to the initial gate logit of -2.
         self.memory_gate = nn.Parameter(original.self_attn.q_proj.weight.new_zeros(self.heads))
         self.cache = None
+        self.fused = False
 
     def piece(self, x, cos, sin, m, z, offset, mlp_chunk):
         batch, length, _ = x.shape
@@ -69,34 +70,12 @@ class SegmentLayer(nn.Module):
             self.cache.k[:, :, offset:end].copy_(k)
             self.cache.v[:, :, offset:end].copy_(v)
             k, v = self.cache.k[:, :, :end], self.cache.v[:, :, :end]
-        # The paper keeps position out of both memory reads and writes. Store
-        # only raw K, rotating the active segment temporarily for local SDPA.
-        local_q, local_k = q, k
-        if self.pre_rope:
-            cos, sin = cos[:, None], sin[:, None]
-            local_q = q * cos[:, :, offset:] + rotate_half(q) * sin[:, :, offset:]
-            local_k = k * cos + rotate_half(k) * sin
-        # Align the queries with the cached suffix without a dense mask on Flash SDPA.
-        mask = causal_lower_right(length, end) if offset and length > 1 else None
-        local = F.scaled_dot_product_attention(
-            local_q, local_k, v, attn_mask=mask, is_causal=offset == 0 and length > 1,
-            enable_gqa=self.heads != self.groups)
-        with torch.autocast(device_type=x.device.type, enabled=False):
-            # Flatten the four query heads in each group into the sequence dimension.
-            query = (F.elu(q.float()) + 1).reshape(batch, self.groups, -1, self.dim)
-            memory = ((query @ m) / (query @ z).clamp_min(1e-8)).reshape_as(q)
-            if end == self.segment:
-                key = F.elu(k.float()) + 1
-                update = key.transpose(-1, -2) @ v.float()
-                norm = key.sum(dim=-2).unsqueeze(-1)
-                if self.cache is not None and not torch.is_grad_enabled():
-                    m.add_(update)
-                    z.add_(norm)
-                else:
-                    m = m + update
-                    z = z + norm
-        gate = (self.memory_gate.float() - 2.0).sigmoid()[None, :, None, None]
-        out = torch.lerp(local.float(), memory, gate).to(x.dtype)
+        # Store raw pre-RoPE keys only. The local rotation is temporary.
+        fused = (self.fused and batch == 1 and x.dtype == v.dtype == cos.dtype == sin.dtype == torch.bfloat16
+                 and q.dtype == k.dtype and q.dtype in (torch.float32, torch.bfloat16)
+                 and self.memory_gate.dtype == torch.float32)
+        out, m, z = attend(q, k, v, cos if self.pre_rope else None, sin, m, z, self.memory_gate,
+                           segment=self.segment, cached=self.cache is not None, dtype=x.dtype, fused=fused)
         x = x + attn.o_proj(out.transpose(1, 2).reshape(batch, length, -1))
         if not mlp_chunk or length <= mlp_chunk:
             return x + self.mlp(self.post_attention_layernorm(x)), m, z

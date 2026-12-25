@@ -46,6 +46,20 @@ bash majob.sh configs/infini_cpt_v2.yaml --resume /home/ma-user/work/bucket-pang
 | 256K + 1,024 | 5,474,874,240 | 321,011,712 | 120.89× |
 | 1M + 1,024 | 6,222,144,384 | 321,011,712 | 482.13× |
 
+### A800 上的融合注意力
+
+原训练和三档评测命令默认使用 `INFINI_TRITON=auto`。在 SM80 上，每个 rank 先以独立的短序列对照原 PyTorch 路径，核对局部注意力与记忆读出、六项梯度、预填、解码和段末记忆更新。仅当全组检查通过且 Triton 版本一致时，启动日志会出现 `[Infini] triton-… SM80 self-check passed`。若缺少 Triton、设备不匹配或自检失败，所有进程统一使用原路径并打印原因。`INFINI_TRITON=1` 要求自检通过，`INFINI_TRITON=0` 可强制使用原路径。正式计算中出现错误会直接停止，避免重复写入缓存。导出的 `training.json` 和评测的 `cache_budget` 记录 `attention_backend`。
+
+融合路径面向单序列的 Qwen3-8B pre-RoPE 配置。它合并局部 RoPE 与未旋转的 ELU 特征计算，融合记忆归一化、逐头门控及相应的一阶反向，单 token 解码时直接读出历史记忆。局部注意力仍由 PyTorch SDPA 执行。每段先读取旧记忆，再按原顺序用 FP32 矩阵乘法与求和更新 M、z，保留跨段梯度。训练目标、权重格式、缓存布局和分段长度不变。指数函数和归约的舍入可能引入微小差异，自检使用相对 L2 阈值 BF16 `3e-3`、FP32 `3e-4`。
+
+可选的单卡对照无需权重或数据，在 torch218 运行即可。
+
+```bash
+python -m infini_attention.bench_triton
+```
+
+该命令先核验数值，再比较单层 2,048-token 注意力的训练前反向（含激活重算）、预填，以及接近段末时的单 token 解码。报告预热后的中位耗时、CUDA allocated 峰值和加速比，范围不含线性投影、MLP、数据或通信。完整训练速度以作业日志为准。
+
 ## 旧版训练与评测入口
 
 下列命令保留旧版 post-RoPE 记忆、2,000 步训练和旧权重。[旧版 8B 对照配置](https://github.com/HourunLi/LogKV/tree/a126a1b3a11262a5dea85c0416b57753a44e9c6f/exp/qwen8b-32k)

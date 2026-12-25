@@ -71,6 +71,9 @@ def load_model(folder, device, options, *, ulysses=False):
     model = InfiniLM.load_local(folder, segment=segment, window=window, yarn=yarn,
                                 pre_rope=pre_rope if ulysses else None, device=device).eval()
     c = model.config
+    if getattr(c, "infini_pre_rope", False):
+        from .triton_runtime import prepare
+        prepare(model, device)
     geometry = (c.num_hidden_layers, c.num_key_value_heads, c.head_dim)
     return model, EvalConfig(window, c.infini_segment_length, geometry, yarn), manifest
 
@@ -90,6 +93,8 @@ def cache_budget(model, *, ulysses=False):
     local, memory = size(("k", "v")), size(("m", "z"))
     measured = dict(persistent_cache_bytes=local + memory, local_kv_bytes=local, memory_bytes=memory,
                     state_dtype="float32", local_dtype=str(caches[0].k.dtype), window=model.max_seq_length)
+    if hasattr(model, "attention_backend"):
+        measured["attention_backend"] = model.attention_backend
     if not ulysses:
         return measured
     plan = ulysses_budget(model.max_seq_length, pre_rope=getattr(model.config, "infini_pre_rope", False))

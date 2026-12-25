@@ -245,3 +245,39 @@ def test_streamed_cpt_matches_hf_cast_with_fp32_gates_and_yarn(base, tmp_path):
     path.write_text(json.dumps(index))
     with pytest.raises(ValueError, match="incomplete Infini shard"):
         InfiniLM.load_local(folder)
+
+
+def test_pre_rope_mixed_precision_dispatch(monkeypatch):
+    """Exercise Qwen norms, autocast, checkpoint replay and cached suffixes without requiring CUDA."""
+    import infini_attention.model as adapter
+
+    cfg = Qwen3Config(hidden_size=128, num_hidden_layers=1, intermediate_size=128, head_dim=128,
+                      num_attention_heads=32, num_key_value_heads=8, vocab_size=32,
+                      max_position_embeddings=32, sliding_window=None)
+    cfg.infini_segment_length = 8
+    cfg.infini_pre_rope = True
+    model = InfiniLM(cfg)
+    layer = model.model.layers[0]
+    layer.fused = True
+    calls = []
+    reference = adapter.attend
+
+    def observe(q, k, v, cos, sin, m, z, gate, **options):
+        assert options.pop("fused")
+        calls.append((q.dtype, q.shape[2], k.shape[2]))
+        return reference(q, k, v, cos, sin, m, z, gate, **options, fused=False)
+
+    monkeypatch.setattr(adapter, "attend", observe)
+    ids = torch.arange(16).unsqueeze(0)
+    with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=False):
+        loss = model(ids, targets=ids)
+    loss.backward()
+    assert calls == [(torch.float32, 8, 8)] * 4
+    calls.clear()
+    model.eval().bfloat16()
+    layer.memory_gate = torch.nn.Parameter(layer.memory_gate.detach().float())
+    model.set_cache()
+    with torch.no_grad():
+        for a, b in ((0, 7), (7, 8), (8, 16)):
+            model(ids[:, a:b], range(a, b))
+    assert calls == [(torch.bfloat16, 7, 7), (torch.bfloat16, 1, 8), (torch.bfloat16, 8, 8)]

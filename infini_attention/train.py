@@ -38,7 +38,7 @@ def code_identity():
     except (OSError, subprocess.SubprocessError):
         commit = None
     return dict(commit=commit, source_sha256={p.name: file_hash(p) for p in
-                (Path(__file__), here / "model.py", Path(prolong.__file__))})
+                (Path(__file__), here / "model.py", here / "segment.py", Path(prolong.__file__), *here.glob("triton_*.py"))})
 
 
 def learning_rate(step, cfg):
@@ -182,6 +182,10 @@ def train(cfg, base, cache, root, device, *, resume=None, stop_after=None, requi
         dist.broadcast_object_list(source, src=0)
     identity = dict(recipe=cfg, base_sha256=source[0], world_size=world,
                     cache=str(cache.resolve()), cache_index_sha256=file_hash(cache / "index.json"))
+    backend = "torch"
+    if pre_rope and gpu:
+        from .triton_runtime import prepare
+        backend = prepare(model, device)
     started = time.monotonic()
     if gpu:
         torch.cuda.reset_peak_memory_stats(device)
@@ -275,7 +279,7 @@ def train(cfg, base, cache, root, device, *, resume=None, stop_after=None, requi
         export(out, model.module if distributed() else model, state, base,
                dict(**progress, method="Infini-Attention", base=str(base), resume_step=begin, ranks=ranks,
                     trainable_parameters=count, precision=("bf16-mixed" if pre_rope else "bf16-true") if gpu else "float32",
-                    **code_identity(),
+                    attention_backend=backend, **code_identity(),
                     versions={k: version(k) for k in ("torch", "transformers", "litdata", "safetensors")}))
     return out
 
