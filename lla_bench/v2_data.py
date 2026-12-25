@@ -70,7 +70,7 @@ def _plan(cache, config):
                   input_tokens=sum(s["input_tokens"] for s in stages.values()), validation_blocks=held_out,
                   chunks=len(chunks), index_sha256=hashlib.sha256(raw).hexdigest(),
                   selection_sha256=digest.hexdigest(), stages=stages)
-    return report, selection, loader, chunks, ends
+    return report, selection, dtype, chunks, ends
 
 
 def inspect_cache(cache: Path, config: dict) -> dict:
@@ -92,10 +92,10 @@ def inspect_cache(cache: Path, config: dict) -> dict:
 class _Blocks(Dataset):
     """Read by global block id without a second distributed shuffle or cache eviction."""
 
-    def __init__(self, cache, ids, loader, chunks, ends):
-        self.cache, self.ids, self.loader = cache, ids, loader
-        self.chunks, self.ends = chunks, ends
-        self.current = None
+    def __init__(self, cache, ids, dtype, chunks, ends, length, lanes):
+        self.cache, self.ids, self.dtype = cache, ids, dtype
+        self.chunks, self.ends, self.length = chunks, ends, length
+        self.files = [(None, None)] * lanes
 
     def __len__(self):
         return len(self.ids)
@@ -104,25 +104,33 @@ class _Blocks(Dataset):
         block = int(self.ids[i])
         shard = bisect_right(self.ends, block)
         begin = int(self.ends[shard - 1]) if shard else 0
-        path = str(self.cache / self.chunks[shard]["filename"])
-        # Hold one mmap per worker. Each TokensLoader read also acquires its own reference.
-        if shard != self.current:
-            if self.current is not None:
-                self.loader.close(self.current)
-            self.loader.pre_load_chunk(shard, path)
-            self.current = shard
-        data = self.loader.load_item_from_chunk(block, shard, path, begin, 0)
-        try:
-            return torch.as_tensor(data).to(dtype=torch.long, copy=True)
-        finally:
-            self.loader.close(shard)
+        chunk = self.chunks[shard]
+        # Adjacent samples alternate between global batch lanes. Keep one file
+        # per local lane, reading just the packed block instead of mapping 200 MB.
+        lane = i % len(self.files)
+        current, handle = self.files[lane]
+        if shard != current:
+            if handle is not None:
+                handle.close()
+            handle = (self.cache / chunk["filename"]).open("rb")
+            self.files[lane] = shard, handle
+        data = np.empty(self.length, dtype=self.dtype)
+        handle.seek(4 * (chunk["chunk_size"] + 2) + (block - begin) * data.nbytes)
+        if handle.readinto(data) != data.nbytes:
+            raise ValueError(f"short ProLong block in {chunk['filename']}")
+        return torch.from_numpy(data).long()
+
+    def close(self):
+        for _, handle in self.files:
+            if handle is not None:
+                handle.close()
 
 
 def batches(cache: Path, config: dict, stage_name: str, rank: int, world: int, *, start_step=0):
     """Yield [1, window+1] CPU microbatches, skipping completed global optimizer steps."""
     if not 0 <= rank < world:
         raise ValueError("invalid rank or world size")
-    report, selection, loader, chunks, ends = _plan(cache, config)
+    report, selection, dtype, chunks, ends = _plan(cache, config)
     ids = selection[stage_name]
     context = config["context_length"]
     if stage_name == "validation":
@@ -142,7 +150,7 @@ def batches(cache: Path, config: dict, stage_name: str, rank: int, world: int, *
     parts = context // window
     first, skip = divmod(start_step, parts)
     local_ids = ids.reshape(size, -1)[rank::world, first:].T.reshape(-1)
-    dataset = _Blocks(cache, local_ids, loader, chunks, ends)
+    dataset = _Blocks(cache, local_ids, dtype, chunks, ends, context + 1, size // world)
     workers = config.get("num_workers", 0)
     stream = DataLoader(dataset, batch_size=size // world, num_workers=workers,
                         multiprocessing_context="spawn" if workers else None,
@@ -155,5 +163,4 @@ def batches(cache: Path, config: dict, stage_name: str, rank: int, world: int, *
                     yield row[None, start:start + window + 1]
             skip = 0
     finally:
-        if dataset.current is not None:
-            loader.close(dataset.current)
+        dataset.close()

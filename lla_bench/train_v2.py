@@ -5,6 +5,8 @@ import hashlib
 import json
 import math
 import os
+import resource
+import sys
 import time
 from datetime import timedelta
 from importlib.metadata import version
@@ -14,12 +16,12 @@ import torch
 import torch.distributed as dist
 import yaml
 from torch.distributed.elastic.multiprocessing.errors import record
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, FullStateDictConfig, StateDictType
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
 from . import budget, prolong, v2_checkpoint, v2_data
-from .model import Mixer
+from .model import HAttentionLM, Mixer
 from .pipeline import check_shared_root
-from .student import base_identity, convert, export_checkpoint, file_hash, load_teacher
+from .student import base_identity, convert, export_checkpoint, file_hash, load_teacher, student_config
 from .train_student import distill_backward, runtime_report
 
 
@@ -88,7 +90,14 @@ def wrap(module, device, world):
 def wrap_student(student, device, world):
     # Alignment mixers were independent FSDP roots. Re-materialize one at a time
     # before wrapping full decoder blocks for end-to-end training.
+    restoring = student.lm_head.weight.is_meta
+    if restoring:
+        # A full stage snapshot will populate every parameter before its first use.
+        for module in (student.backbone.embeddings, student.backbone.norm_f, student.lm_head):
+            module.to_empty(device=device)
     for i, layer in enumerate(student.backbone.layers):
+        if restoring:
+            layer.to_empty(device=device)
         if isinstance(layer.mixer, FSDP):
             with FSDP.summon_full_params(layer.mixer, writeback=False):
                 with torch.device("meta"):
@@ -97,6 +106,10 @@ def wrap_student(student, device, world):
                                       assign=True)
             layer.mixer = mixer
         student.backbone.layers[i] = wrap(layer, device, world)
+    # Keep the two vocabulary matrices out of the long-lived root flat parameter.
+    # The head can release its full gradient before the first block is recomputed.
+    student.backbone.embeddings = wrap(student.backbone.embeddings, device, world)
+    student.lm_head = wrap(student.lm_head, device, world)
     return wrap(student, device, world)
 
 
@@ -111,7 +124,7 @@ def build_optimizer(model, config, alignment, device):
                               for (rate, decay), params in groups.items()], fused=device.type == "cuda")
 
 
-def update(model, optimizer, config, spec, step):
+def update(model, optimizer, config, spec, step, total):
     warmup = spec["warmup_steps"]
     if step <= warmup:
         factor = step / warmup
@@ -122,13 +135,18 @@ def update(model, optimizer, config, spec, step):
         group["lr"] = group["base_lr"] * factor
     # All parameters are sharded, including independent alignment roots.
     grads = [p.grad for p in model.parameters() if p.grad is not None]
-    norm = summed(torch.stack([torch.linalg.vector_norm(g) for g in grads]).square().sum()).sqrt()
-    if not torch.isfinite(norm):
-        raise FloatingPointError(f"nonfinite gradient norm at step {step}")
-    torch._foreach_mul_(grads, (config["grad_clip"] / (norm + 1e-6)).clamp(max=1))
+    # One collective and host synchronization for the loss and global norm.
+    squared = torch.stack(torch._foreach_norm(grads)).square().sum()
+    stats = summed(torch.stack((total, squared)))
+    stats[1].sqrt_()
+    global_loss, norm = stats.tolist()
+    if not math.isfinite(global_loss) or not math.isfinite(norm):
+        raise FloatingPointError(f"nonfinite loss or gradient norm at step {step}")
+    if norm > config["grad_clip"] - 1e-6:
+        torch._foreach_mul_(grads, (config["grad_clip"] / (stats[1] + 1e-6)).clamp(max=1))
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
-    return norm
+    return global_loss / spec["global_batch_size"], norm
 
 
 def microstep(name, spec, model, teacher, batch, accumulation):
@@ -162,6 +180,25 @@ def validate(name, spec, model, teacher, config, cache, rank, world, device):
     return dict(ce=result.item(), ppl=math.exp(result.item()))
 
 
+def resources(device):
+    # ru_maxrss is a process lifetime high-water mark. CUDA stats reset per stage.
+    host = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    values = {"max_rank_peak_rss_bytes": host}
+    if device.type == "cuda":
+        values.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
+                      peak_reserved_bytes=torch.cuda.max_memory_reserved(device))
+    if dist.is_initialized():
+        peaks = torch.tensor(list(values.values()), dtype=torch.long, device=device)
+        dist.all_reduce(peaks, op=dist.ReduceOp.MAX)
+        values = dict(zip(values, peaks.tolist()))
+    values["local_peak_rss_bytes"] = host
+    return values
+
+
+def memory_line(peaks):
+    return " ".join(f"{k.removesuffix('_bytes')}={v / 2**30:.2f}GiB" for k, v in peaks.items())
+
+
 def train_stage(root, config, cache, model, teacher, name, device, rank, world, identity,
                 records, generation, folder, progress):
     spec = config["stages"][name]
@@ -170,8 +207,8 @@ def train_stage(root, config, cache, model, teacher, name, device, rank, world, 
     optimizer = build_optimizer(model, config, name.startswith("align"), device)
     start, elapsed = 0, 0.0
     if progress is not None:
-        v2_checkpoint.restore(folder, model, optimizer)
         start, elapsed = progress["step"], progress["seconds"]
+        v2_checkpoint.restore(folder, model, None if start == steps else optimizer)
         if rank == 0:
             print(f"[resume] {name} step={start}/{steps} from {folder}", flush=True)
         if start == steps:
@@ -186,31 +223,33 @@ def train_stage(root, config, cache, model, teacher, name, device, rank, world, 
             if batch.shape != (1, window + 1):
                 raise ValueError(f"bad {name} sample: {batch.shape}")
             total += microstep(name, spec, model, teacher, batch.to(device), accumulation)
-        loss = (summed(total) / size).item()
-        if not math.isfinite(loss):
-            raise FloatingPointError(f"{name} step {step} nonfinite loss")
-        norm = update(model, optimizer, config, spec, step)
-        if rank == 0 and (step == start + 1 or step % 10 == 0 or step == steps):
-            print(f"[{name}] {step}/{steps} loss={loss:.6f} grad={norm.item():.5g} "
-                  f"tokens={step * size * window} seconds={elapsed + time.monotonic() - t0:.1f}", flush=True)
+        loss, norm = update(model, optimizer, config, spec, step, total)
+        if step == start + 1 or step % 10 == 0 or step == steps:
+            peaks = resources(device)
+            if rank == 0:
+                seconds = time.monotonic() - t0
+                speed = (step - start) * size * window / seconds
+                print(f"[{name}] {step}/{steps} loss={loss:.6f} grad={norm:.5g} "
+                      f"tokens={step * size * window} seconds={elapsed + seconds:.1f} "
+                      f"global_tok_s={speed:.1f} {memory_line(peaks)}", flush=True)
         if step == steps:
             metrics = validate(name, spec, model, teacher, config, cache, rank, world, device)
             seconds = elapsed + time.monotonic() - t0
             records[name] = dict(steps=steps, global_batch_size=size, sequence_length=window,
                                  input_tokens=steps * size * window, last_loss=loss, validation=metrics,
                                  seconds=seconds, gpu_hours=seconds * world / 3600 if device.type == "cuda" else 0)
-            if device.type == "cuda":
-                peaks = torch.tensor([torch.cuda.max_memory_allocated(device), torch.cuda.max_memory_reserved(device)],
-                                     device=device, dtype=torch.long)
-                if dist.is_initialized():
-                    dist.all_reduce(peaks, op=dist.ReduceOp.MAX)
-                records[name]["peak_allocated_bytes"], records[name]["peak_reserved_bytes"] = peaks.tolist()
+            records[name].update(resources(device))
             if rank == 0:
                 print(f"[validation] {name} {json.dumps(records[name])}", flush=True)
         if step == steps or step % config["save_interval"] == 0:
             generation += 1
+            saved_at = time.monotonic()
             v2_checkpoint.save(root, generation, model, optimizer, dict(identity=identity, step=step, stage=name,
-                               seconds=elapsed + time.monotonic() - t0, training_stages=records))
+                               seconds=elapsed + saved_at - t0, training_stages=records))
+            peaks = resources(device)
+            if rank == 0:
+                print(f"[saved] {name} step={step} seconds={time.monotonic()-saved_at:.1f} "
+                      f"{memory_line(peaks)}", flush=True)
     return generation
 
 
@@ -228,19 +267,33 @@ def run(config, base, cache, root, device, *, formal=True):
         runtime["gpu"] = torch.cuda.get_device_name(device)
     generation, folder, progress = primary_value(v2_checkpoint.latest(root, identity) if rank == 0 else None)
     output, marker = root / "cpt", root / "EXPORTING"
-    stamp = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    snapshot_id = progress["identity"] if progress and "cpt" in progress["training_stages"] else identity
+    stamp = hashlib.sha256(json.dumps(snapshot_id, sort_keys=True).encode()).hexdigest()
     retry = (progress is not None and "cpt" in progress["training_stages"] and marker.is_file()
              and marker.read_text() == f"{stamp}:{generation}" and not (output / "training.json").exists())
     if output.exists() and not retry:
         raise FileExistsError(f"V2 output exists, refusing to overwrite: {output}")
+    if progress:
+        runtime["resume"] = dict(stage=progress["stage"], step=progress["step"], generation=generation,
+                                 source_sha256=progress["identity"]["source_sha256"])
     records = progress["training_stages"] if progress else {}
     names = list(config["stages"])
     start = names.index(progress["stage"]) if progress else 0
     torch.manual_seed(config["seed"])
-    teacher = load_teacher(base).to(device)
-    if device.type == "cpu":
-        teacher.float()
-    student = convert(teacher, config["context_length"], v2=True).requires_grad_(False)
+    teacher = None
+    if "kd" not in records:
+        teacher = load_teacher(base).to(device)
+        if device.type == "cpu":
+            teacher.float()
+    if names[start].startswith("align"):
+        student = convert(teacher, config["context_length"], v2=True, borrow_frozen=True).requires_grad_(False)
+    else:
+        # KD and CPT snapshots already contain the entire student. For CPT
+        # resumes the teacher is verified once per node but never loaded.
+        from transformers import Qwen3Config
+        source = Qwen3Config.from_pretrained(base, local_files_only=True)
+        with torch.device("meta"):
+            student = HAttentionLM(student_config(source, config["context_length"], v2=True))
     cfg = student.config
     model = None
     if names[start].startswith("align"):
@@ -249,7 +302,6 @@ def run(config, base, cache, root, device, *, formal=True):
         model = torch.nn.ModuleList([layer.mixer for layer in student.backbone.layers])
     for name in names[start:]:
         if name == "cpt":
-            del teacher
             teacher = None
         if not name.startswith("align") and (model is None or isinstance(model, torch.nn.ModuleList)):
             model = None
@@ -269,21 +321,14 @@ def run(config, base, cache, root, device, *, formal=True):
                   gpu_hours=sum(record["gpu_hours"] for record in records.values()))
     if formal:
         budget.verify_v2_report(report)
-    if world > 1:
-        export_cfg = FullStateDictConfig(rank0_only=True, offload_to_cpu=device.type == "cuda")
-        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, export_cfg):
-            state = model.state_dict()
-    else:
-        state = model.state_dict()
     if rank == 0:
-        # Drop each FP32 CPU tensor as soon as it has been converted. Do not
-        # retain two complete copies on the driver during sharded export.
-        for name in state:
-            state[name] = state[name].to(device="cpu", dtype=cfg.checkpoint_dtype(name, torch.bfloat16))
         marker.write_text(f"{stamp}:{generation}")
-        export_checkpoint(output, cfg, state, base, report, retry_incomplete=retry)
+    export_checkpoint(output, cfg, model, base, report, retry_incomplete=retry)
+    if rank == 0:
         marker.unlink()
-    v2_checkpoint.barrier()
+    peaks = resources(device)
+    if rank == 0:
+        print(f"[export] {memory_line(peaks)}", flush=True)
 
 
 @record
@@ -316,6 +361,9 @@ def main():
         raise RuntimeError("V2 requires BF16 CUDA workers")
     dist.init_process_group("nccl", timeout=timedelta(hours=2), device_id=device)
     try:
+        # Qwen3 teacher attention at 32K cannot materialize a dense FP32
+        # [1,32,32768,32768] score tensor (128 GiB) on an A800.
+        torch.backends.cuda.enable_math_sdp(False)
         run(config, base, cache, root, device)
     finally:
         dist.destroy_process_group()

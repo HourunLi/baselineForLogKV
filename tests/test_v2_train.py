@@ -86,7 +86,9 @@ def test_train_resume(tmp_path, monkeypatch):
         patch.setattr(train_v2, "export_checkpoint", interrupt_export)
         with pytest.raises(InterruptedError):
             train_v2.run(*args, restart, torch.device("cpu"), formal=False)
-    train_v2.run(*args, restart, torch.device("cpu"), formal=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(train_v2, "load_teacher", lambda *a: pytest.fail("CPT restore loaded the 8B teacher"))
+        train_v2.run(*args, restart, torch.device("cpu"), formal=False)
     torch.testing.assert_close(verify(restart), expected, atol=0, rtol=0)
     with pytest.raises(FileExistsError):
         train_v2.run(*args, restart, torch.device("cpu"), formal=False)
@@ -140,3 +142,37 @@ def test_incomplete_checkpoint_is_ignored(tmp_path):
     (folder / "progress.json").write_text("interrupted")
     (folder / "DONE").touch()
     assert v2_checkpoint.latest(tmp_path, {}) == (0, None, None)
+
+
+def test_frozen_teacher_storage_released_at_fp32_wrap():
+    from lla_bench.student import convert
+    from tests.test_v2_model import qwen
+
+    teacher = qwen().bfloat16()
+    original = {k: v.clone() for k, v in teacher.state_dict().items()}
+    student = convert(teacher, 32, v2=True, borrow_frozen=True).requires_grad_(False)
+    borrowed = {p.data_ptr() for p in teacher.parameters()}
+    for name, p in student.named_parameters():
+        assert (p.data_ptr() in borrowed) == (".mixer." not in name)
+    model = train_v2.wrap_student(student, torch.device("cpu"), 1)
+    with torch.no_grad():
+        for p in model.parameters():
+            assert p.dtype == torch.float32 and p.data_ptr() not in borrowed
+            p.add_(1)
+    torch.testing.assert_close(teacher.state_dict(), original, rtol=0, atol=0)
+    assert all(not p.requires_grad for p in teacher.parameters())
+
+
+def test_shared_reduction_and_norm_clipping():
+    config = yaml.safe_load(Path("configs/lla_8b_v2_train.yaml").read_text())
+    spec = config["stages"]["kd"]
+    model = torch.nn.Linear(2, 2)
+    optim = train_v2.build_optimizer(model, config, False, torch.device("cpu"))
+    model.weight.grad = torch.full_like(model.weight, 2)
+    model.bias.grad = torch.zeros_like(model.bias)
+    loss, norm = train_v2.update(model, optim, config, spec, 1, torch.tensor(16.))
+    assert norm == 4 and loss == .5
+    assert optim.state[model.weight]["exp_avg"].norm().item() == pytest.approx(.1)
+    model.weight.grad = torch.full_like(model.weight, float("nan"))
+    with pytest.raises(FloatingPointError):
+        train_v2.update(model, optim, config, spec, 2, torch.tensor(1.))

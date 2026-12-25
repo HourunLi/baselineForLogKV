@@ -71,22 +71,30 @@ def _initialize_v2(mixer, attn, dt):
     mixer.A_log[::4] = -0.5 * tau.log()
 
 
-def convert(teacher, context, *, v2=False):
-    c = teacher.config
+def student_config(c, context, *, v2=False):
     if (c.model_type != "qwen3" or c.hidden_act != "silu" or c.tie_word_embeddings
             or c.num_attention_heads * c.head_dim != c.hidden_size):
         raise ValueError("expected a dense, untied Qwen3 Base with matching head and hidden dimensions")
-    cfg = HConfig(c.hidden_size, c.num_attention_heads, c.num_hidden_layers, c.vocab_size,
+    return HConfig(c.hidden_size, c.num_attention_heads, c.num_hidden_layers, c.vocab_size,
                   c.num_key_value_heads, c.head_dim, c.head_dim, 1, 4, c.rms_norm_eps, False, True,
                   trained_levels=(context - 1).bit_length() + 1, block_size=context,
                   student=True, mlp_width=c.intermediate_size, v2=v2)
+
+
+def convert(teacher, context, *, v2=False, borrow_frozen=False):
+    # During alignment only the mixers train. The untouched BF16 tensors can
+    # share storage until each student FSDP unit materializes its FP32 masters.
+    if borrow_frozen and (not v2 or any(p.requires_grad for p in teacher.parameters())):
+        raise ValueError("borrowing requires a frozen teacher and the V2 training wrapper")
+    cfg = student_config(teacher.config, context, v2=v2)
     with torch.device("meta"):
         student = HAttentionLM(cfg)
 
     def transfer(dest, origin):
         state = origin.state_dict()
-        if v2:  # The teacher stays live during end-to-end KD.
-            state = {name: value.clone() for name, value in state.items()}
+        if v2:
+            state = {k: v if borrow_frozen and v.dtype == torch.bfloat16 else v.clone()
+                     for k, v in state.items()}
         dest.load_state_dict(state, assign=True)
 
     transfer(student.backbone.embeddings, teacher.model.embed_tokens)
@@ -134,13 +142,72 @@ def checkpoint_report(folder, *, verify_all=False):
     return report
 
 
+def _stream_weights(folder, cfg, model, primary):
+    """Visit one FSDP unit at a time. Only rank zero retains one output shard on CPU."""
+    from contextlib import nullcontext
+    from itertools import groupby
+
+    from huggingface_hub import split_torch_state_dict_into_shards
+    from safetensors.torch import save_file
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    # Initialize the root before summoning a separately wrapped embedding.
+    if isinstance(model, FSDP) and not model.check_is_root():
+        raise ValueError("V2 export expects the complete FSDP root")
+    with torch.device("meta"):
+        layout = {k: v.to(cfg.checkpoint_dtype(k, torch.bfloat16))
+                  for k, v in HAttentionLM(cfg).state_dict().items()}
+    if len(layout) != sum(1 for _ in model.parameters()):
+        raise ValueError("unexpected V2 model parameters during export")
+    plan = split_torch_state_dict_into_shards(layout, max_shard_size="2GB")
+
+    def owner(name):
+        unit = module = model
+        for part in name.split(".")[:-1]:
+            module = getattr(module, part)
+            if isinstance(module, FSDP):
+                unit = module
+        return unit
+
+    shard = {}
+    for unit, names in groupby(layout, key=owner):
+        ctx = (FSDP.summon_full_params(unit, recurse=False, writeback=False, rank0_only=True)
+               if isinstance(unit, FSDP) else nullcontext())
+        with ctx:
+            if not primary:
+                continue
+            for name in names:
+                param = model.get_parameter(name)
+                if param.shape != layout[name].shape:
+                    raise ValueError(f"incomplete export parameter: {name}")
+                shard[name] = param.detach().to(device="cpu", dtype=layout[name].dtype, copy=True)
+                filename = plan.tensor_to_filename[name]
+                keys = plan.filename_to_tensors[filename]
+                if name == keys[-1]:
+                    if list(shard) != keys:
+                        raise ValueError(f"non-contiguous export shard: {filename}")
+                    save_file(shard, folder / filename, metadata={"format": "pt"})
+                    shard.clear()
+    if primary and plan.is_sharded:
+        index = dict(metadata=plan.metadata, weight_map=plan.tensor_to_filename)
+        (folder / "model.safetensors.index.json").write_text(json.dumps(index, indent=2))
+
+
 def export_checkpoint(out, cfg, state, tokenizer_dir, report, *, retry_incomplete=False):
-    if (out / "training.json").exists():
-        raise FileExistsError(out)
-    out.mkdir(parents=True, exist_ok=retry_incomplete)
+    streaming = isinstance(state, torch.nn.Module)
+    primary = not streaming or not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+    if primary:
+        if (out / "training.json").exists():
+            raise FileExistsError(out)
+        out.mkdir(parents=True, exist_ok=retry_incomplete)
     folder = out
-    save_torch_state_dict({k: v.detach().to(device="cpu", dtype=cfg.checkpoint_dtype(k, torch.bfloat16))
-                           for k, v in state.items()}, folder, max_shard_size="2GB")
+    if streaming:
+        _stream_weights(folder, cfg, state, primary)
+        if not primary:
+            return
+    else:
+        save_torch_state_dict({k: v.detach().to(device="cpu", dtype=cfg.checkpoint_dtype(k, torch.bfloat16))
+                               for k, v in state.items()}, folder, max_shard_size="2GB")
     saved = asdict(cfg)
     if not cfg.v2:
         del saved["v2"]

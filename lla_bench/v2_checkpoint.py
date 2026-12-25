@@ -1,4 +1,5 @@
 """Two rolling sharded snapshots. Publish a slot only after every writer finishes."""
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.filesystem import FileSystem
-from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
+from torch.distributed.checkpoint.state_dict import get_model_state_dict, get_state_dict, set_model_state_dict, set_state_dict
 
 
 class BucketFileSystem(FileSystem):
@@ -30,8 +31,14 @@ def latest(root, identity):
             meta = json.loads((folder / "progress.json").read_text())
             if marker.read_text() != str(meta["generation"]):
                 continue
-            if meta["identity"] != identity:
-                raise ValueError(f"V2 recipe, data, teacher, world size or code changed since {folder}")
+            old = meta["identity"]
+            if old != identity:
+                # 36f1a3c stored the same named FP32 tensors before the FSDP boundary change.
+                source = old.get("source_sha256")
+                digest = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+                if (digest != "b599f05639c331858c6a9e87ed7ed862faa4fee65d075b6f291046cd430c5478"
+                        or old != dict(identity, source_sha256=source)):
+                    raise ValueError(f"V2 recipe, data, teacher, world size or code changed since {folder}")
             candidates.append((meta["generation"], folder, meta))
     return max(candidates) if candidates else (0, None, None)
 
@@ -45,8 +52,13 @@ def save(root, generation, model, optimizer, meta):
     barrier()
     writer = dcp.FileSystemWriter(folder / "state", overwrite=True)
     writer.fs = BucketFileSystem()
-    weights, moments = get_state_dict(model, optimizer)
-    dcp.save(dict(model=weights, optimizer=moments), storage_writer=writer)
+    # Each transition creates a fresh AdamW, so only in-stage resumes need its moments.
+    if meta["stage"] in meta["training_stages"]:
+        state = dict(model=get_model_state_dict(model))
+    else:
+        weights, moments = get_state_dict(model, optimizer)
+        state = dict(model=weights, optimizer=moments)
+    dcp.save(state, storage_writer=writer)
     barrier()
     if primary:
         (folder / "progress.json").write_text(json.dumps(dict(meta, generation=generation), indent=2))
@@ -55,6 +67,12 @@ def save(root, generation, model, optimizer, meta):
 
 
 def restore(folder, model, optimizer):
+    if optimizer is None:
+        # Reading just the model also works with older complete snapshots containing AdamW.
+        weights = get_model_state_dict(model)
+        dcp.load(dict(model=weights), checkpoint_id=folder / "state")
+        set_model_state_dict(model, model_state_dict=weights)
+        return
     weights, moments = get_state_dict(model, optimizer)
     dcp.load(dict(model=weights, optimizer=moments), checkpoint_id=folder / "state")
     set_state_dict(model, optimizer, model_state_dict=weights, optim_state_dict=moments)

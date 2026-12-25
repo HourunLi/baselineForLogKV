@@ -38,8 +38,26 @@ bash majob.sh configs/lla_8b_v2_3.yaml
 - 训练全局 batch 为 32，单卡 microbatch 为 1，按总卡数自动累积。建议 16 或 32 张 A800 80GB。总卡数必须整除 32，恢复时卡数与原作业一致。尚无 8B 在 A800 的实测峰值。
 - 根据原始 Qwen tokenizer 内容哈希，在 `/home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/data` 下选择 `litdata_<哈希>_ctx32768`。沿用 `LLA_QWEN_BASE`、`LLA_PROLONG_DATA` 或优先的 `LLA_PROLONG_CACHE_ROOT`。只读使用现有缓存，不重建分片。逐片核对实际尺寸、头部、索引，按每片 `dim // 32769` 求和，不拼尾块。该检查不扫描全部正文，也不判断原始文档内容重复。
 - 固定种子 42 无放回分配训练块，再留 128 个不相交的验证块。最少 150,656 块，短窗口在同一块内依次切分。各 rank 按步数和全局序列位置直接读自己的块。语料不足、分片缺失或不完整都会在加载模型前停止。验证 token 不计入训练量。
-- 默认共享目录为 `/home/ma-user/work/bucket-pangu-green/lihourun/baselineForLogKV/checkpoints/qwen8b-hattention-v2`。两条命令均可用 `LLA_V2_ROOT` 指向同一专用目录。不要并发写同一目录。每 800 步及阶段末轮换保存两份分片断点，连同导出权重预计占用约 215 GiB，建议至少预留 250 GiB。中断后重提训练命令，校验代码、依赖、底模、数据计划、卡数与配方后恢复最近的完整断点。最终导出中断可凭同一断点和导出标志重试，拒绝覆盖已发布的权重。
+- 默认共享目录为 `/home/ma-user/work/bucket-pangu-green/lihourun/baselineForLogKV/checkpoints/qwen8b-hattention-v2`。两条命令均可用 `LLA_V2_ROOT` 指向同一专用目录。不要并发写同一目录。每 800 步及阶段末轮换保存两份分片断点，阶段内保留 AdamW，阶段结束后只需恢复模型。按两份完整断点加导出权重估算约 215 GiB，建议至少预留 250 GiB。中断后重提训练命令，校验代码、依赖、底模、数据计划、卡数与配方后恢复最近的完整断点。最终导出中断可凭同一断点和导出标志重试，拒绝覆盖已发布的权重。
 - `cpt/training.json` 记录权重、tokenizer、索引与选块哈希、阶段输入量、验证损失和阶段 GPU 小时。阶段计时包含验证及阶段内保存，未计作业启动、模型转换、断点加载、阶段末保存、最终导出和中断重算。实际计费以平台为准。
+
+### A800 训练资源核查
+
+正式命令自动打印每阶段首步、每 10 步及末步的统计。`global_tok_s` 是本次启动以来该阶段的全局训练输入吞吐，含数据读取及期间的断点写入。`peak_allocated` 和 `peak_reserved` 分别是各 rank 中最大的阶段 CUDA 张量峰值与分配器保留峰值。`local_peak_rss` 是打印日志的 rank 0 进程历史峰值，`max_rank_peak_rss` 是最大单进程历史峰值，整节点用量另看 ModelArts。`[saved]` 和 `[export]` 记录落盘后的峰值。阶段验证结束时的快照写入 `training.json`。
+
+以下是相对 `36f1a3c` 的本地估计。单层数据来自 PyTorch 2.11 FakeTensor 与 MemTracker，在 8B 形状下追踪 BF16 自动混合精度前反向。统计没有覆盖 CUDA 工作区、通信、分配器碎片及完整模型，不能据此保证整卡不会 OOM。
+
+| 32K 组件 | 之前 | 当前 |
+| --- | ---: | ---: |
+| 逐层对齐期间额外复制的冻结 BF16 参数 | 12.44 GiB | 0 GiB |
+| 逐层对齐的单个 mixer 与相对 MSE 峰值 | 16.72 GiB | 8.52 GiB |
+| CPT 单个解码层的前反向峰值 | 22.18 GiB | 13.98 GiB |
+| rank 0 导出时的权重暂存 | 33.07 GiB | 单分片最大 1.86 GiB，另加序列化开销 |
+
+- 32K CPT 的参数、梯度及两份 AdamW 矩按 FP32 全分片估算，8、16、32 卡每卡约 16.53、8.27、4.13 GiB。36 层 BF16 残差输入约 9 GiB。不同组件的峰值时刻不同，以上数据不宜直接相加。
+- 对齐只读共享教师的 BF16 存储，进入全参数训练时转成学生独立的 FP32 主权重。恢复 CPT 仍校验原始底模，省去每个 rank 加载教师。教师使用 PyTorch 融合 SDPA，禁用可能展开 32K 全矩阵的 math 后端。
+- 32K 递归按 2,048 token 分组重算中间量，保持跨组状态与梯度连续。词表投影分块次序和 FP32 梯度累积不变。两处优化只用于一阶训练。重算会增加部分计算量，整机速度以作业日志为准。
+- 支持从 `36f1a3c` 同配方断点恢复，仍校验原始源码指纹、底模、ProLong 选块、依赖版本和卡数。不要在同一目录同时运行两个训练作业。
 
 ### 三档长评
 

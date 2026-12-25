@@ -163,7 +163,8 @@ class Block(nn.Module):
             # Four chunks at 32K avoid retaining sixteen copies with FSDP AMP.
             if self.mixer.cfg.v2:
                 chunk = 8192
-            return checkpoint(self._forward, hidden, chunk, use_reentrant=False)
+            return checkpoint(self._forward, hidden, chunk, use_reentrant=False,
+                              preserve_rng_state=not self.mixer.cfg.v2)
         return self._forward(hidden, chunk)
 
     def _forward(self, hidden, chunk):
@@ -172,6 +173,19 @@ class Block(nn.Module):
         if not chunk or hidden.size(1) <= chunk:
             return hidden + self.mlp(self.mlp_norm(hidden))
         return torch.cat([x + self.mlp(self.mlp_norm(x)) for x in hidden.split(chunk, dim=1)], dim=1)
+
+
+class _V2Output(nn.Linear):
+    """Run the projection and loss inside the output head's FSDP forward."""
+
+    def forward(self, hidden, targets=None, teacher_hidden=None, teacher_head=None, alpha=0.5, temperature=1.0):
+        if targets is None:
+            return super().forward(hidden)
+        from .v2_loss import chunked_cross_entropy, chunked_distillation_loss
+        if teacher_hidden is not None:
+            return chunked_distillation_loss(hidden, self.weight, targets, teacher_hidden, teacher_head,
+                                             alpha, temperature, chunk_size=512)
+        return chunked_cross_entropy(hidden, self.weight, targets, chunk_size=1024)
 
 
 class HAttentionLM(nn.Module):
@@ -184,7 +198,8 @@ class HAttentionLM(nn.Module):
         self.backbone.layers = nn.ModuleList(Block(cfg) for _ in range(cfg.num_hidden_layers))
         norm = _V2RMSNorm if cfg.v2 else nn.RMSNorm
         self.backbone.norm_f = norm(cfg.hidden_size, eps=cfg.layer_norm_epsilon)
-        self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+        head = _V2Output if cfg.v2 else nn.Linear
+        self.lm_head = head(cfg.hidden_size, cfg.vocab_size, bias=False)
 
     @classmethod
     def load(cls, folder, cfg, device, dtype=torch.bfloat16):
@@ -238,15 +253,16 @@ class HAttentionLM(nn.Module):
         for layer in self.backbone.layers:
             hidden = layer(hidden, self.config.inference_mlp_chunk_size)
         if teacher_hidden is not None or teacher_head is not None:
-            from .v2_loss import chunked_distillation_loss
             if targets is None or teacher_hidden is None or teacher_head is None:
                 raise ValueError("distillation requires targets, teacher_hidden and teacher_head")
-            return chunked_distillation_loss(self.backbone.norm_f(hidden), self.lm_head.weight, targets,
-                                             teacher_hidden, teacher_head, alpha, temperature, chunk_size=512)
+            if not self.config.v2:
+                from .v2_loss import chunked_distillation_loss
+                return chunked_distillation_loss(self.backbone.norm_f(hidden), self.lm_head.weight, targets,
+                                                 teacher_hidden, teacher_head, alpha, temperature, chunk_size=512)
         if targets is not None:
+            if self.config.v2:
+                return self.lm_head(self.backbone.norm_f(hidden), targets, teacher_hidden, teacher_head,
+                                    alpha, temperature)
             from .litgpt.chunked_loss import chunked_linear_cross_entropy
-            # Limit projection activations while avoiding a full weight cast and
-            # a vocabulary-sized weight gradient for every 128-token fragment.
-            return chunked_linear_cross_entropy(self.backbone.norm_f(hidden), self.lm_head.weight, targets,
-                                                chunk_size=1024 if self.config.v2 else 128)
+            return chunked_linear_cross_entropy(self.backbone.norm_f(hidden), self.lm_head.weight, targets)
         return self.lm_head(self.backbone.norm_f(hidden[:, lm_head_start or 0:]))
