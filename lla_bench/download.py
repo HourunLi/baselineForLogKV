@@ -105,12 +105,12 @@ class TransferProgress:
         self.report(self.offset, self.started)
 
 
-def _open(url, offset, verify_ssl):
+def _open(url, offset, verify_ssl, end=None):
     import requests
 
     headers = {"Accept-Encoding": "identity", "Cache-Control": "no-cache", "Pragma": "no-cache"}
-    if offset:
-        headers["Range"] = f"bytes={offset}-"
+    if offset or end is not None:
+        headers["Range"] = f"bytes={offset}-{'' if end is None else end}"
     for _ in range(6):
         # Public files only. Suppress implicit .netrc auth and check each hop before sending.
         response = requests.get(url, stream=True, timeout=(60, 300), headers=headers,
@@ -134,12 +134,11 @@ def _open(url, offset, verify_ssl):
     raise RuntimeError(f"Too many redirects from {MIRROR}")
 
 
-def _fetch(part, name, size, digest, verify_ssl, retries=5):
+def _fetch(url, part, name, size, digest, verify_ssl, retries=5):
     import requests
 
     if _matches(part, size, digest):
         return
-    url = f"{MIRROR}/{REPO}/resolve/{REVISION}/mamba-2/{name}"
     for attempt in range(retries + 1):
         offset = part.stat().st_size if part.exists() else 0
         if offset >= size:
@@ -184,7 +183,11 @@ def _fetch(part, name, size, digest, verify_ssl, retries=5):
         sleep(wait)
 
 
-def download(folder, verify_ssl=True):
+def download(folder, verify_ssl=True, *, workers=4, force=False):
+    from .range_download import download_ranges
+
+    if not 1 <= workers <= 16:
+        raise ValueError("workers must be between 1 and 16")
     manifest = folder / "hattention_source.json"
     if folder.is_symlink() or manifest.is_symlink():
         raise ValueError(f"expected ordinary checkpoint directory and manifest: {folder}")
@@ -195,21 +198,29 @@ def download(folder, verify_ssl=True):
     for name, (size, digest) in FILES.items():
         path = folder / name
         part = folder / f"{name}.part"
-        if part.is_symlink() or (part.exists() and not part.is_file()):
-            raise ValueError(f"expected an ordinary file: {part}")
-        if path.is_symlink() or path.exists():
+        for candidate in (path, part):
+            if candidate.is_symlink() or (candidate.exists() and not candidate.is_file()):
+                raise ValueError(f"expected an ordinary file: {candidate}")
+        if not force and path.exists():
             if not _matches(path, size, digest):
-                raise ValueError(f"unexpected existing file, use a clean checkpoint directory: {path}")
+                raise ValueError(f"unexpected existing file, use --force to replace it: {path}")
             print(f"verified existing {path} ({size} bytes)", flush=True)
             continue
-        source = _cached(name, size, digest)
+        source = None if force else _cached(name, size, digest)
         if source is None:
             print(f"Fetching {name} from {MIRROR}", flush=True)
-            _fetch(part, name, size, digest, verify_ssl)
+            url = f"{MIRROR}/{REPO}/resolve/{REVISION}/mamba-2/{name}"
+            if force:
+                part.unlink(missing_ok=True)
+            if not part.exists() and download_ranges(url, path, size, digest, workers, verify_ssl, force, _open):
+                continue
+            _fetch(url, part, name, size, digest, verify_ssl)
             source = part
         else:
             print(f"Reusing verified cached {name}", flush=True)
-        # Object-store mounts may not support rename or symlinks.
+        # On bucket mounts, replace an old file only after verifying the new bytes.
+        if force:
+            path.unlink(missing_ok=True)
         dest = path.open("xb")
         try:
             with dest, source.open("rb") as src:
@@ -229,5 +240,9 @@ if __name__ == "__main__":
     p.add_argument("folder", type=Path)
     p.add_argument("--verify-ssl", action=argparse.BooleanOptionalAction, default=True,
                    help="verify TLS certificates (default). Disabling verification is insecure")
+    p.add_argument("--workers", type=int, choices=range(1, 17), default=4, metavar="N",
+                   help="parallel processes for large files (1-16, default 4). Use 1 for a single stream")
+    p.add_argument("--force", action="store_true",
+                   help="download all seven files afresh, ignoring local caches and partial downloads")
     args = p.parse_args()
-    download(args.folder, args.verify_ssl)
+    download(args.folder, args.verify_ssl, workers=args.workers, force=args.force)

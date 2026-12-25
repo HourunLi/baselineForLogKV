@@ -10,11 +10,21 @@
 python -m lla_bench.download checkpoints/hattention-mamba2 --verify-ssl
 ```
 
-下载器先核对目标目录和本地 Hugging Face 缓存（`HF_HUB_CACHE`、`HUGGINGFACE_HUB_CACHE`、`$HF_HOME/hub` 依次优先）。仅复用与固定版本 `29374fe` 的大小和 SHA-256 都一致的内容。缺失文件从 `https://hf-mirror.com` 请求，忽略 `HF_ENDPOINT`，只跟随镜像站内跳转和带签名的 Hugging Face CDN 链接。若镜像返回指向 `huggingface.co` 原站的 308，下载器会停止。此时可在能正常访问该镜像和签名 CDN 的准备节点执行同一命令，再复制完整目录。
+权重按固定的 16 段下载到目标目录，默认并行 4 个进程。小文件依次下载。`--workers` 可选 1 至 16，设为 1 时使用单流。若镜像不支持 Range 或返回的字节范围有误，下载器会自动退回单流。
+
+需要覆盖已有文件时，下面的命令使用 8 个进程，从头下载全部 7 个文件，跳过本地缓存、旧分片和 `.part`。每个文件单独校验通过后才覆盖原件。发布期间请勿在同一目录并发下载或启动评测。
+
+```bash
+python -m lla_bench.download checkpoints/hattention-mamba2 --workers 8 --force --verify-ssl
+```
+
+未指定 `--force` 时，下载器先核对目标目录和本地 Hugging Face 缓存（`HF_HUB_CACHE`、`HUGGINGFACE_HUB_CACHE`、`$HF_HOME/hub` 依次优先）。仅复用与固定版本 `29374fe` 的大小和 SHA-256 都一致的内容。缺失文件从 `https://hf-mirror.com` 请求，忽略 `HF_ENDPOINT`，只跟随镜像站内跳转和带签名的 Hugging Face CDN 链接。若镜像返回指向 `huggingface.co` 原站的 308，下载器会停止。此时可在能正常访问该镜像和签名 CDN 的准备节点执行同一命令，再复制完整目录。
 
 默认校验 TLS。平台代理使用自签 CA 时，优先将 `REQUESTS_CA_BUNDLE` 指向受信任的 PEM 证书包。显式使用 `--no-verify-ssl` 会关闭服务器身份校验，存在中间人风险。所有模式均强制校验文件 SHA-256。
 
-下载中断后重跑原命令即可。镜像支持 Range 时续传 `.part`，忽略 Range 时从头写入。遇到 403 会回镜像刷新地址，429 按 `Retry-After` 等待，网络中断、临时服务错误和校验失败最多重试 5 次。校验通过后复制为普通文件，兼容不支持重命名的桶挂载。复制大权重时需要约 6.61 GB 临时总空间。已有正式文件校验不通过时会停止并保留原文件。
+普通下载中断后，重跑不带 `--force` 的命令可复用已完成的分片或续传单流 `.part`。每次使用 `--force` 都会重新开始。遇到 403 会回镜像刷新地址，429 按 `Retry-After` 等待，网络中断和临时服务错误最多重试 5 次。
+
+分片按顺序计算整文件 SHA-256，核对无误后复制到正式路径，兼容不支持重命名的桶挂载。除正式文件外，通常需为分片再预留约 3.30 GB，合计约 6.61 GB。如果已有正式文件未通过校验，默认停止并保留原件，请确认后使用 `--force` 重新下载。
 
 将该目录整体复制到离线作业相同位置，或用 `LLA_NATIVE_DIR` 指定所有节点可见的模型目录。ModelArts 每节点只启动一次。正式评测只跑 32K、256K、1M，各档按原顺序先长文任务再 RULER，共 54 个入口，每任务最多 100 条，无独立 main。启动时每节点按内容复核七个固定文件，允许拷贝导致时间戳改变。阶段间若文件身份变化则停止。
 

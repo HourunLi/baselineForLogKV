@@ -155,3 +155,65 @@ def test_explicit_insecure_mode_warns_and_still_checks_hash(tmp_path, monkeypatc
         download.download(tmp_path, verify_ssl=False)
     assert "TLS certificate verification is disabled" in capsys.readouterr().out
     assert not (tmp_path / NAME).exists() and not (tmp_path / "hattention_source.json").exists()
+
+
+@pytest.mark.parametrize("start,end", [(0, 0), (2, 5)])
+def test_bounded_range_on_mirror_and_signed_cdn(mirror, start, end):
+    replies, sent = mirror
+    replies.extend([reply(302, Location="https://cdn-lfs.hf.co/file?Signature=private"), reply(206)])
+    with download._open(URL, start, True, end) as response:
+        assert response.status_code == 206
+    assert [request.headers["Range"] for request in sent] == [f"bytes={start}-{end}"] * 2
+
+
+@pytest.mark.parametrize("previous", [DATA, b"bad"])
+def test_force_bypasses_complete_target_cache_and_part(tmp_path, mirror, previous):
+    path = tmp_path / NAME
+    path.write_bytes(previous)
+    part = tmp_path / f"{NAME}.part"
+    part.write_bytes(DATA)
+    blob = tmp_path / "hub" / "models--hanguo--log-linear-attention" / "blobs" / hashlib.sha256(DATA).hexdigest()
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(DATA)
+    replies, sent = mirror
+    replies.append(reply(200, DATA))
+    download.download(tmp_path, workers=8, force=True)
+    assert len(sent) == 1 and sent[0].url == URL and "Range" not in sent[0].headers
+    assert path.read_bytes() == DATA and blob.read_bytes() == DATA and not part.exists()
+
+
+def test_force_preserves_old_file_on_bad_digest_and_rejects_symlink(tmp_path, mirror):
+    path = tmp_path / NAME
+    path.write_bytes(DATA)
+    replies, sent = mirror
+    replies.extend(reply(200, b"broken") for _ in range(6))
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        download.download(tmp_path, workers=1, force=True)
+    assert path.read_bytes() == DATA and len(sent) == 6
+    path.rename(tmp_path / "original")
+    path.symlink_to(tmp_path / "original")
+    with pytest.raises(ValueError, match="ordinary file"):
+        download.download(tmp_path, force=True)
+    assert path.is_symlink() and path.read_bytes() == DATA and len(sent) == 6
+
+
+def test_ranges_used_only_for_fresh_download(tmp_path, mirror, monkeypatch):
+    from lla_bench import range_download
+
+    path = tmp_path / NAME
+
+    def segments(url, target, size, digest, workers, verify_ssl, force, opener):
+        assert (url, target, size, digest) == (URL, path, len(DATA), hashlib.sha256(DATA).hexdigest())
+        assert (workers, verify_ssl, force, opener) == (4, True, False, download._open)
+        target.write_bytes(DATA)
+        return True
+
+    transfer = Mock(side_effect=segments)
+    monkeypatch.setattr(range_download, "download_ranges", transfer)
+    download.download(tmp_path)
+    assert json.loads((tmp_path / "hattention_source.json").read_text()) == download.published_source(tmp_path)
+    path.unlink()
+    (tmp_path / f"{NAME}.part").write_bytes(DATA[:2])
+    mirror[0].append(reply(206, DATA[2:], **{"Content-Range": "bytes 2-5/6"}))
+    download.download(tmp_path)
+    assert transfer.call_count == 1 and path.read_bytes() == DATA
