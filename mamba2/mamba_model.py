@@ -187,6 +187,9 @@ class MambaLM(nn.Module):
             x = block(x, cached)
         if cached:
             self.position += idx.size(1)
+            if lm_head_start == idx.size(1):
+                # Context-only chunks update the recurrent state without reading the vocabulary head.
+                return x.new_empty((idx.size(0), 0, self.config.padded_vocab_size))
         x = self.transformer.ln_f(x[:, lm_head_start:])
         if targets is not None:
             from litgpt.chunked_loss import chunked_linear_cross_entropy

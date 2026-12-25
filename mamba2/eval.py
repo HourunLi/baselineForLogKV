@@ -1317,18 +1317,19 @@ class MambaEval(LM):
         """``self.model`` on ``tokens`` at positions start..start+T-1, logits from ``lm_head_start`` on, in chunks
         of ``_prefill_chunk()`` tokens when the input is longer."""
         T, chunk = int(tokens.numel()), self._prefill_chunk()
-        if not chunk or T <= chunk:
-            return self.model(tokens[None], input_pos=torch.arange(start, start + T, device=self._device),
+        # SSD tracks positions as a contiguous counter. No GPU position tensor is needed.
+        if T <= chunk:
+            return self.model(tokens[None], input_pos=range(start, start + T),
                               input_pos_maxp1=start + T, lm_head_start=lm_head_start)
         kept = []
         for a in range(0, T, chunk):
             b = min(a + chunk, T)
-            first = min(max(lm_head_start - a, 0), b - a - 1)  # a chunk before the scored span keeps one row
-            out = self.model(tokens[None, a:b], input_pos=torch.arange(start + a, start + b, device=self._device),
+            first = min(max(lm_head_start - a, 0), b - a)
+            out = self.model(tokens[None, a:b], input_pos=range(start + a, start + b),
                              input_pos_maxp1=start + b, lm_head_start=first)
             if b > lm_head_start:
-                kept.append(out[:, max(lm_head_start - a, 0) - first:])
-        return torch.cat(kept, dim=1)
+                kept.append(out)
+        return torch.cat(kept, dim=1) if len(kept) > 1 else out
 
     def _generate_chunked(self, prompt, max_returned_tokens, temperature, top_k, top_p, *, timing=None):
         """litgpt's generate for a prompt prefilled in chunks (_forward): the same tokens, the prompt included and
@@ -1343,8 +1344,7 @@ class MambaEval(LM):
         logits, pos = self._forward(prompt, 0, prompt.numel() - 1), int(prompt.numel())
         for step in range(max_returned_tokens - pos):
             if step:
-                logits = self.model(token.view(1, 1), input_pos=torch.tensor([pos], device=self._device),
-                                    input_pos_maxp1=pos + 1, lm_head_start=0)
+                logits = self._forward(token.view(-1), pos, 0)
                 pos += 1
             token = sample(logits, temperature=temperature, top_k=top_k, top_p=top_p).to(dtype=torch.int64)
             out.append(token.view(-1))

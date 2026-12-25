@@ -66,6 +66,19 @@ def test_verified_native_adapter(tmp_path, monkeypatch):
     assert adapter.loglikelihood([SimpleNamespace(args=("word", "answer"))])[0][0] < 0
     assert len(adapter.generate_until([SimpleNamespace(args=("word", {"max_gen_toks": 2}))])) == 1
     assert adapter.model.position == 0
+    adapter.chunk = 3
+    prompt = torch.tensor([4, 5, 4, 4, 5, 4, 5, 4])
+    with torch.no_grad():
+        expected = adapter.model(prompt[None])
+        projected = []
+        hook = adapter.model.lm_head.register_forward_pre_hook(lambda _, args: projected.append(args[0].size(1)))
+        for first, lengths in [(7, [1]), (4, [2, 2]), (8, [])]:
+            adapter.model.reset_cache()
+            projected.clear()
+            actual = adapter._forward(prompt, 0, first)
+            assert projected == lengths and adapter.model.position == len(prompt)
+            torch.testing.assert_close(actual, expected[:, first:], atol=.01, rtol=.01)
+        hook.remove()
     stamps = release.file_stamps(tmp_path)
     (tmp_path / "tokenizer.json").write_text("tampered")
     with pytest.raises(ValueError, match="SHA256"):
