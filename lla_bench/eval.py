@@ -988,7 +988,17 @@ class NativeLM(LM):
         self.tokenizer = Tokenizer(resolved)
         self.checkpoint_source = None
         manifest = Path(checkpoint_dir) / "hattention_source.json"
-        if manifest.is_file():
+        self.dense_geometry = self.config.dense_geometry
+        if os.getenv("LLA_ULYSSES") in ("native", "calibration"):
+            from .budget import QWEN8B
+            from .download import published_source
+
+            if not resolved.samefile(checkpoint_dir):
+                raise ValueError("native 825M evaluation requires the published tokenizer")
+            verified = os.environ.get("LLA_NATIVE_MANIFEST")
+            self.checkpoint_source = published_source(Path(checkpoint_dir), verified=json.loads(verified) if verified else None)
+            self.dense_geometry = QWEN8B.dense_geometry
+        elif manifest.is_file():
             source = json.loads(manifest.read_text())
             # If a prepared file was subsequently replaced, drop its published identity.
             if all((Path(checkpoint_dir) / name).is_file()
@@ -1023,10 +1033,14 @@ class NativeLM(LM):
                                  trained_read_levels=self.config.trained_levels,
                                  state_dtype="float32", conv_dtype=str(caches[0].conv.dtype),
                                  window=self.model.max_seq_length)
-        if os.getenv("LLA_ULYSSES"):
-            from .budget import ulysses_budget
+        if mode := os.getenv("LLA_ULYSSES"):
+            from .budget import PUBLISHED, native_bytes, ulysses_budget
 
-            self.cache_budget.update(ulysses_budget(self.model.max_seq_length, allocated))
+            if mode == "calibration":
+                if allocated != native_bytes(PUBLISHED, self.model.max_seq_length):
+                    raise ValueError("native 825M calibration cache allocation mismatch")
+            else:
+                self.cache_budget.update(ulysses_budget(self.model.max_seq_length, allocated, published=mode == "native"))
             self.cache_budget["matrix_state_bytes"] = sum(c.states.nbytes for c in caches)
             self.cache_budget["conv_state_bytes"] = sum(c.conv.nbytes for c in caches)
             if _is_main():
@@ -1197,7 +1211,7 @@ class NativeLM(LM):
                 self.compression_metrics.append({
                     "request_type": request_type, "rank": _global_rank(), "sample_id": sample_id,
                     "context_len": ctx_len, "cont_len": len(cont_enc),
-                    **cache_compression_snapshot(self.model, seq_len),
+                    **cache_compression_snapshot(self.model, seq_len, self.dense_geometry),
                 })
             finally:
                 # In-place state reset (defensive: the next request resets again
@@ -1339,7 +1353,7 @@ class NativeLM(LM):
                     answers.append(self.tokenizer.decode(torch.tensor(answer, dtype=torch.long)))
                 self.compression_metrics.append({
                     "request_type": "generate_turns", "rank": _global_rank(), "sample_id": sample_id,
-                    "prompt_len": context_len, "turns": len(asked), **cache_compression_snapshot(self.model, pos),
+                    "prompt_len": context_len, "turns": len(asked), **cache_compression_snapshot(self.model, pos, self.dense_geometry),
                 })
             finally:
                 self._reset_eval_cache()
@@ -1416,7 +1430,7 @@ class NativeLM(LM):
                     self.compression_metrics.append({
                         "request_type": "generate_until", "rank": dp_rank, "sample_id": sample_id,
                         "prompt_len": prompt_len, "generated_tokens": int(out.numel()) - prompt_len,
-                        **cache_compression_snapshot(self.model, int(out.numel()) - 1),
+                        **cache_compression_snapshot(self.model, int(out.numel()) - 1, self.dense_geometry),
                     })
                 finally:
                     self._reset_eval_cache()
@@ -1661,7 +1675,7 @@ def main(
                 "measurement_point": "request_end_before_cache_reset",
                 "slot_definition": "matrix states do not retain discrete KV pairs; slot ratios are null",
                 "byte_definition": "live FP32 matrices + BF16 convolution history / reference dense BF16 KV bytes at the same token count",
-                "dense_reference_layers_groups_head_dim": lm_model.config.dense_geometry,
+                "dense_reference_layers_groups_head_dim": lm_model.dense_geometry,
                 "summary": compression_summary,
                 "common_byte_budget": allocated_byte_ratios(lm_model.cache_budget, compression_summary),
                 "by_request_type": {

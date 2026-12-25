@@ -1,0 +1,8 @@
+config: lla_825m_3.yaml
+output_path: ${LLA_OUTPUT_DIR:-results/hattention}/native-825m-calibration
+eval_main: true
+eval_lengths: []
+eval_max_seq_lengths: [4096, 8192, 16384]
+config_overrides: {block_size: 16384}
+benchmark: none
+niah_benchmark: [niah_single_1, niah_single_2, niah_single_3, niah_multikey_1, niah_multiquery, niah_multivalue]

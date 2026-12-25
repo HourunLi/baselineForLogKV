@@ -25,8 +25,8 @@ def with_ratios(counts):
             "kv_saving_ratio": None, "kv_compression_factor": None}
 
 
-def cache_compression_snapshot(model, processed_tokens):
-    layers, groups, width = model.config.dense_geometry
+def cache_compression_snapshot(model, processed_tokens, dense_geometry=None):
+    layers, groups, width = dense_geometry or model.config.dense_geometry
     live_bytes = live_matrices = conv_bytes = 0
     for block in model.backbone.layers:
         cache = block.mixer.cache

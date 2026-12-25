@@ -23,6 +23,11 @@ ULYSSES_BYTES = {
     525312: 6_233_698_944,
     1049600: 6_233_698_944,
 }
+# Ulysses@37df00c P3 K24/P2048, excluding shared RoPE, all 36 Qwen3-8B layers.
+P3_BYTES = {33792: 3_233_008_512, 263168: 5_474_874_240, 1049600: 6_222_144_384}
+PUBLISHED = HConfig(hidden_size=1536, num_heads=48, num_hidden_layers=21, vocab_size=32000,
+                    n_groups=1, state_size=128, head_dim=64, expand=2, conv_kernel=4,
+                    layer_norm_epsilon=1e-5, use_bias=False, use_conv_bias=True)
 QWEN8B = HConfig(hidden_size=4096, num_heads=32, num_hidden_layers=36, vocab_size=151936,
                  n_groups=8, state_size=128, head_dim=128, expand=1, conv_kernel=4,
                  layer_norm_epsilon=1e-6, use_bias=False, use_conv_bias=True,
@@ -52,12 +57,13 @@ def native_bytes(cfg, window):
     return cfg.num_hidden_layers * (conv + matrix)
 
 
-def ulysses_budget(window, measured=None):
-    """Compare one native student cache to dense BF16 Qwen at the full window."""
-    if window not in ULYSSES_BYTES:
+def ulysses_budget(window, measured=None, *, published=False):
+    """Compare the active architecture to dense BF16 Qwen3-8B at the full window."""
+    limits = P3_BYTES if published else ULYSSES_BYTES
+    if window not in limits:
         raise ValueError(f"no Ulysses reference for window {window}")
-    target = ULYSSES_BYTES[window]
-    allocated = native_bytes(QWEN8B, window)
+    target = limits[window]
+    allocated = native_bytes(PUBLISHED if published else QWEN8B, window)
     if measured is not None and measured != allocated:
         raise ValueError(f"HAttention cache allocation mismatch: measured {measured} B, expected {allocated} B")
     if allocated > target:
@@ -65,7 +71,8 @@ def ulysses_budget(window, measured=None):
     layers, groups, width = QWEN8B.dense_geometry
     dense = window * layers * groups * width * 2 * 2
     return dict(
-        budget_source=ULYSSES, reference_logkv_bytes=target, target_cache_bytes=target,
+        budget_source="Ulysses@37df00c P3 K24 P2048" if published else ULYSSES,
+        reference_logkv_bytes=target, target_cache_bytes=target,
         dense_reference_window_tokens=window, dense_persistent_cache_bytes=dense,
         persistent_cache_bytes=allocated, unused_reference_bytes=target - allocated,
         reference_kv_byte_compression_factor=dense / target, kv_byte_compression_factor=dense / allocated,

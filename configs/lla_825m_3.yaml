@@ -1,0 +1,7 @@
+config: hattention.yaml
+native_825m: true
+checkpoint_dir: ${LLA_NATIVE_DIR:-checkpoints/hattention-mamba2}
+output_path: ${LLA_OUTPUT_DIR:-results/hattention}/native-825m-p3
+eval_main: false
+eval_lengths: [32k, 256k, 1m]
+eval_suites: [ruler, babilong, ppl, books, turns, longbench2, infinitebench]

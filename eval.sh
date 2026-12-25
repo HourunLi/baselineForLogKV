@@ -3,10 +3,6 @@
 set -e
 cd "$(dirname "$0")"
 source scripts/hattention_env.sh
-if [[ -n ${LLA_ULYSSES:-} ]]; then
-    export LONG_PPL_DATA=${LONG_PPL_DATA:-$HF_HOME/long_ppl_data/emozilla--pg19-test}
-    export LONG_PPL_BOOKS=${LONG_PPL_BOOKS:-$HF_HOME/long_ppl_books_1m/emozilla--pg19}
-fi
 preflight=0
 if [[ ${1:-} == --preflight ]]; then
     preflight=1
@@ -32,13 +28,17 @@ for package, expected in (("lm-eval", "0.4.11"), ("datasets", "4.8.4")):
         raise SystemExit(f"{package} {actual}, expected {expected} for the pinned evaluation protocol")
 def emit(name, value):
     print(name+'='+shlex.quote(str(value)))
-mode = os.getenv("LLA_ULYSSES")
-if mode:
+published = cfg.get("native_825m", False)
+mode = ("native" if cfg["eval_lengths"] else "calibration") if published else os.getenv("LLA_ULYSSES")
+if published:
+    emit("export LLA_ULYSSES", mode)
+if mode and mode != "calibration":
     from lla_bench.budget import ULYSSES, ulysses_budget
     from lla_bench.long_eval_plan import LENGTHS, MARGIN
-    cfg["output_path"] = os.path.join(cfg["output_path"], ULYSSES)
-    windows = [LENGTHS[name] + MARGIN for name in cfg["eval_lengths"]] if mode == "long" else [32768]
-    emit("BUDGET_PREVIEW", "\n".join(json.dumps(ulysses_budget(w)) for w in windows))
+    if not published:
+        cfg["output_path"] = os.path.join(cfg["output_path"], ULYSSES)
+    windows = [32768] if mode == "main" else [LENGTHS[name] + MARGIN for name in cfg["eval_lengths"]]
+    emit("BUDGET_PREVIEW", "\n".join(json.dumps(ulysses_budget(w, published=published)) for w in windows))
 emit("SAVE_DIR", cfg["checkpoint_dir"])
 emit("EVAL_OUTPUT_DIR", cfg["output_path"])
 emit("CONFIG_EVAL_LENGTHS", ",".join(cfg["eval_lengths"]))
@@ -57,7 +57,13 @@ emit("CONFIG_NIAH_BENCHMARKS", task_list(cfg.get("niah_benchmark")))
 PYCONFIG
 )
 eval "${eval_settings}"
-if [[ -n ${LLA_ULYSSES:-} ]]; then
+if [[ $LLA_ULYSSES == native || $LLA_ULYSSES == calibration ]]; then
+    unset LIMIT LONG_EVAL_LIMIT EVAL_MAIN EVAL_LENGTHS EVAL_SUITES LLA_NIAH_DATA_TOKENIZER_DIR RULER_LONG_SAMPLES
+    export NIAH_ONLY=0 RULER_SSL_NO_VERIFY=0 LONG_PPL_DOCS=100
+fi
+if [[ -n ${LLA_ULYSSES:-} && $LLA_ULYSSES != calibration ]]; then
+    export LONG_PPL_DATA=${LONG_PPL_DATA:-$HF_HOME/long_ppl_data/emozilla--pg19-test}
+    export LONG_PPL_BOOKS=${LONG_PPL_BOOKS:-$HF_HOME/long_ppl_books_1m/emozilla--pg19}
     printf '%s\n' "$BUDGET_PREVIEW"
 fi
 # Each selected length gets its own window and output_path/long<L> directory.
@@ -194,8 +200,8 @@ for file in config.json tokenizer.json tokenizer_config.json; do
     fi
 done
 if [[ -n ${LLA_ULYSSES:-} ]]; then
-    "${PYTHON_BIN}" - "${SAVE_DIR}" <<'PY_STUDENT'
-import sys
+    verified=$("${PYTHON_BIN}" - "${SAVE_DIR}" <<'PY_CHECKPOINT'
+import json, os, sys
 from pathlib import Path
 import nltk
 from lla_bench.budget import verify_ulysses_checkpoint
@@ -203,8 +209,24 @@ try:
     nltk.data.find("tokenizers/punkt_tab/english/")
 except LookupError:
     raise SystemExit("Offline RULER needs tokenizers/punkt_tab/english/ in NLTK_DATA") from None
-verify_ulysses_checkpoint(Path(sys.argv[1]))
-PY_STUDENT
+folder = Path(sys.argv[1])
+if os.environ["LLA_ULYSSES"] in ("native", "calibration"):
+    from lla_bench.download import published_source
+    from lla_bench.budget import PUBLISHED
+    from lla_bench.model import HAttentionLM
+    source = published_source(folder)
+    HAttentionLM.load(folder, PUBLISHED, "cpu", dtype=None)
+    print(json.dumps(source))
+else:
+    verify_ulysses_checkpoint(folder)
+PY_CHECKPOINT
+)
+    if [[ $LLA_ULYSSES == native || $LLA_ULYSSES == calibration ]]; then
+        export LLA_NATIVE_MANIFEST="$verified"
+        echo "Verified published HAttention 825M checkpoint and tokenizer in $SAVE_DIR"
+    else
+        printf '%s\n' "$verified"
+    fi
 elif [[ -f "${SAVE_DIR}/model.safetensors.index.json" ]]; then
     "${PYTHON_BIN}" - "${SAVE_DIR}" <<'PY_SHARDS'
 import json, sys

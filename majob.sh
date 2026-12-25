@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -e
 cd "$(dirname "$0")" || exit 1
+if [[ ${1:-} -ef configs/lla_825m_3.yaml || ${1:-} -ef configs/lla_825m_calibration.yaml ]]; then
+    config=$1
+    shift
+    if [[ $# -gt 1 || ( $# == 1 && $1 != --print-config && $1 != --preflight ) ]]; then
+        echo "Usage: bash majob.sh $config [--print-config|--preflight]" >&2
+        exit 2
+    fi
+    exec bash eval.sh "$@" "$config"
+fi
 config=configs/qwen8b_hattention_eval.yaml
 if [[ ${1:-} -ef configs/lla_3.yaml ]]; then
     config=$1

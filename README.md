@@ -2,6 +2,32 @@
 
 默认配置使用作者发布的 **HAttention Mamba-2** 权重（825,465,312 个参数）和原配 tokenizer，接入 `niahLogKV` 的 lm-eval 流程。模型保留因果深度卷积、逐头选择性衰减、base-2 weak 层级矩阵状态、按输入计算的层级读出、门控 RMSNorm 和 SwiGLU。作者发布的 Gated DeltaNet 是另一套模型，本分支选用 Mamba-2 版本。权重、架构和 tokenizer 均与 Qwen3-1.7B-Base 不同。[来源及提交](lla_bench/SOURCES.md)
 
+## 作者发布的 825M 权重与三档长评
+
+联网准备机在本分支根目录执行一次，约 3.30 GB。下载器通过固定版本和逐文件 SHA-256 验证 Mamba-2 权重、模型配置及原配 tokenizer，无需训练或安装第三方内核。
+
+```bash
+python -m lla_bench.download checkpoints/hattention-mamba2 --verify-ssl
+```
+
+将该目录整体复制到离线作业相同位置，或用 `LLA_NATIVE_DIR` 指定所有节点可见的模型目录。ModelArts 每节点只启动一次。正式评测只跑 32K、256K、1M，各档按原顺序先长文任务再 RULER，共 54 个入口，每任务最多 100 条，无独立 main。启动时每节点按内容复核七个固定文件，允许拷贝导致时间戳改变。阶段间若文件身份变化则停止。
+
+```bash
+bash majob.sh configs/lla_825m_3.yaml
+```
+
+可先做 4K、8K、16K 校准，使用原生模型的六项检索任务，与论文表 4 的任务类型对应。样本生成、评分仍沿用本项目协议。
+
+```bash
+bash majob.sh configs/lla_825m_calibration.yaml
+```
+
+两条命令可追加 `--print-config` 预览或 `--preflight` 检查权重、离线 NLTK 与启动条件。实际数据在进入任务时读取。两套预设各有独立结果目录，位于 `${LLA_OUTPUT_DIR:-results/hattention}/native-825m-p3` 和 `native-825m-calibration`。旧 `configs/lla_3.yaml` 保留给 Qwen 学生。新预设不继承学生权重、问题生成 tokenizer 或部分任务开关。
+
+- 模型为 21 层、32,000 词表、15 级读取权重。使用原配 tokenizer，BOS=1，EOS=2。权重加载后转 BF16，矩阵状态为 FP32。训练长度 16K，三档长评均属外推，继续沿用最深层读出系数，未加 RoPE 或 YaRN。
+- 三档常驻状态预计为 529,041,408 / 628,131,840 / 694,192,128 B，按运行时底层存储校验。P3 K24/P2048 上限为 3,233,008,512 / 5,474,874,240 / 6,222,144,384 B。新预设使用 Qwen3-8B 同窗 BF16 K/V 作为共同资源分母，区别于原有通用 1.7B 参考入口。该模型与 Qwen 的权重、参数量、tokenizer 均不同，需单列公开模型的成绩。
+- 长文数据路径及 1M 覆盖变量同下文学生长评。使用原配 tokenizer 单独筛选 PPL 文档。100 是上限，可选文档数视原始语料而定。实测公开 emozilla/pg19-test 快照的 100 篇中，仅 1 篇达到该 tokenizer 的 1M 阈值。核对本地实际样本数，缺数据时不要自动换源。跨 tokenizer 比较优先核对相同原文和计分字节范围。
+
 ## Qwen3-8B 学生模型按 Ulysses 预算评测
 
 在 ModelArts 仓库根目录任选一条命令，每个节点执行一次。各命令只评测已有的 32K CPT 学生，启动时检查训练阶段、文件 SHA-256、模型结构和离线 NLTK 数据。默认读取 `/home/ma-user/work/bucket-pangu-green/lihourun/baselineForLogKV/checkpoints/qwen8b-hattention/cpt`。可用 `LLA_STUDENT_ROOT` 指定其父目录，或用 `LLA_CHECKPOINT_DIR` 直接指定 CPT 目录，后者优先。

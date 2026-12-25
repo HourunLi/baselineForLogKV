@@ -4,15 +4,52 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Event, Thread
 from time import monotonic
 
-from .unused.fetch_long_eval_data import patch_requests
-
 REPO = "hanguo/log-linear-attention"
 REVISION = "29374fef386e0b8dcce9bfbd14cbcee8334954a1"
-FILES = ("config.json", "generation_config.json", "special_tokens_map.json", "tokenizer.json",
-         "tokenizer_config.json", "LICENSE", "model.safetensors")
+# Pinned mamba-2 files, independent of the download mirror and copied file mtimes.
+FILES = {
+    "config.json": (972, "2f8efa96dede9223eddcaacd3529b2784bcea1730f8e5bdcd15d4a7c79086c48"),
+    "generation_config.json": (132, "8e70fb898d6262c85f9c3d6116658cce9f4e83ed241bcfafa44824ca480b4b2b"),
+    "special_tokens_map.json": (414, "6fa06efa2785e450051989a6f8fb4416b10149ded485ddd3f127a40734f5cfd0"),
+    "tokenizer.json": (3505751, "1d5b9634c23bdd4540f633d327120e1fa4b57a2a723a56d7a92debfc4d15c061"),
+    "tokenizer_config.json": (1025, "bc2780865d5242dcc7b117c30ddd86c98768cef4e596179b5de26e45ee1ea379"),
+    "LICENSE": (1084, "5460751695e4edd39d460a00ee2391389e928a7aad1538c3604257dae0ae2277"),
+    "model.safetensors": (3301893488, "b53e4e85b6cfe2d55824940625e2e30fb259339c4b1c786bf0c38a9661d1ac4c"),
+}
+
+
+def _matches(path, size, expected):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(4 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest() == expected
+
+
+def published_source(folder, *, verified=None):
+    """Hash once per node. Workers check files still match the just-verified local snapshot."""
+    for extra in ("model.safetensors.index.json", "added_tokens.json", "tokenizer.model"):
+        if (folder / extra).exists():
+            raise ValueError(f"unexpected asset in native 825M directory: {folder / extra}")
+    files = {}
+    for name, (size, digest) in FILES.items():
+        path = folder / name
+        if verified is None and not _matches(path, size, digest):
+            raise ValueError(f"missing or invalid {REPO}@{REVISION}/mamba-2 file: {path}")
+        stat = path.stat()
+        files[name] = {"size": size, "mtime_ns": stat.st_mtime_ns, "digest": digest}
+        if stat.st_size != size or path.is_symlink():
+            raise ValueError(f"checkpoint changed: {path}")
+    source = {"repository": REPO, "revision": REVISION, "subfolder": "mamba-2", "files": files}
+    if verified is not None and source != verified:
+        raise ValueError("native 825M checkpoint changed after launch verification")
+    return source
 
 
 class TransferProgress:
@@ -54,55 +91,37 @@ class TransferProgress:
 
 
 def download(folder, verify_ssl):
-    patch_requests(verify_ssl)
+    # This helper enables network access for data preparation. Never import it during evaluation.
+    from .unused.fetch_long_eval_data import patch_requests
     import requests
 
+    patch_requests(verify_ssl)
     endpoint = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
-    print(f"Fetching checkpoint metadata from {endpoint} ...", flush=True)
-    response = requests.get(f"{endpoint}/api/models/{REPO}/revision/{REVISION}", params={"blobs": "true"}, timeout=60)
-    response.raise_for_status()
-    info = response.json()
-    if info["sha"] != REVISION:
-        raise ValueError("unexpected checkpoint revision")
-    entries = {item["rfilename"]: item for item in info["siblings"]}
     folder.mkdir(parents=True, exist_ok=True)
-    verified_files = {}
-    for name in FILES:
-        remote = "mamba-2/" + name
-        item = entries[remote]
+    for name, (size, digest) in FILES.items():
         path = folder / name
-        if path.is_symlink():
-            raise ValueError(f"expected an ordinary file: {path}")
-        size = item["size"]
-        def valid():
-            if not path.is_file() or path.stat().st_size != size:
-                return False
-            print(f"Checking file digest: {path} ({size / 2**20:.2f} MiB)", flush=True)
-            lfs = item.get("lfs")
-            digest = hashlib.sha256() if lfs else hashlib.sha1(f"blob {size}\0".encode())
-            with path.open("rb") as source:
-                for block in iter(lambda: source.read(4 << 20), b""):
-                    digest.update(block)
-            return digest.hexdigest() == (lfs["sha256"] if lfs else item["blobId"])
-        if not valid():
-            url = f"{endpoint}/{REPO}/resolve/{REVISION}/{remote}"
-            with TransferProgress(name, size) as progress:
-                with requests.get(url, stream=True, timeout=(60, 300)) as response:
-                    response.raise_for_status()
-                    with path.open("wb") as dest:
-                        for block in response.iter_content(256 << 10):
-                            dest.write(block)
-                            progress.received += len(block)
-            if not valid():
-                raise IOError(f"incomplete or corrupt download: {path}")
-        stat = path.stat()
-        verified_files[name] = {"size": size, "mtime_ns": stat.st_mtime_ns,
-                                "digest": item.get("lfs", {}).get("sha256") or item["blobId"]}
+        if path.is_symlink() or path.exists():
+            if not _matches(path, size, digest):
+                raise ValueError(f"unexpected existing file, use a clean checkpoint directory: {path}")
+            continue
+        url = f"{endpoint}/{REPO}/resolve/{REVISION}/mamba-2/{name}"
+        with TransferProgress(name, size) as progress, requests.get(url, stream=True, timeout=(60, 300)) as response:
+            response.raise_for_status()
+            dest = NamedTemporaryFile(dir=folder, delete=False)
+            temp = Path(dest.name)
+            try:
+                with dest:
+                    for block in response.iter_content(256 << 10):
+                        dest.write(block)
+                        progress.received += len(block)
+                if not _matches(temp, size, digest):
+                    raise IOError(f"incomplete or corrupt download: {path}")
+                temp.replace(path)
+            finally:
+                temp.unlink(missing_ok=True)
         print(f"verified {path} ({size} bytes)", flush=True)
 
-    (folder / "hattention_source.json").write_text(json.dumps({
-        "repository": REPO, "revision": REVISION, "subfolder": "mamba-2", "files": verified_files
-    }, indent=2) + "\n")
+    (folder / "hattention_source.json").write_text(json.dumps(published_source(folder), indent=2) + "\n")
 
 
 if __name__ == "__main__":
