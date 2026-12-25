@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import py_compile
 import shutil
 import socket
 import subprocess
@@ -16,6 +17,7 @@ def test_ulysses_preview(tmp_path, mode):
         (tmp_path / name).parent.mkdir(exist_ok=True)
         shutil.copy(repo / name, tmp_path / name)
     (tmp_path / "scripts").mkdir()
+    shutil.copy(repo / "scripts/node_pycache.sh", tmp_path / "scripts")
     (tmp_path / "scripts/hattention_env.sh").write_text('PYTHON_BIN="$TEST_PYTHON"\n')
     env = dict(os.environ, PYTHONPATH=str(repo), TEST_PYTHON=sys.executable,
                EVAL_LENGTHS="512k", EVAL_SUITES="books", LIMIT="1", NIAH_ONLY="1",
@@ -51,15 +53,18 @@ def test_ulysses_preview(tmp_path, mode):
 def test_modelarts_entrypoint(tmp_path, mode, fail):
     repo = Path(__file__).resolve().parents[1]
     (tmp_path / "scripts").mkdir()
+    shutil.copy(repo / "scripts/node_pycache.sh", tmp_path / "scripts")
     (tmp_path / "configs").mkdir()
     shutil.copy(repo / "configs/infini_cpt.yaml", tmp_path / "configs")
     shutil.copy(repo / "configs/infini_cpt_v2.yaml", tmp_path / "configs")
     shutil.copy(repo / "majob.sh", tmp_path)
     (tmp_path / "scripts/hattention_env.sh").write_text('PYTHON_BIN="$TEST_PYTHON"\n')
     (tmp_path / "scripts/train_infini.sh").write_text(
+        'echo "$PYTHONPYCACHEPREFIX" >> "cache.$NODE_RANK"\n'
         'echo "$1" >> "stages.$NODE_RANK"\n[[ "$1:$NODE_RANK" != "$FAIL_STAGE" ]]\n')
     (tmp_path / "eval.sh").write_text(
         '[[ "$INFINI_CHECKPOINT_DIR" == "$INFINI_OUTPUT_ROOT/cpt" ]] || exit 1\n'
+        'echo "$PYTHONPYCACHEPREFIX" >> "cache.$NODE_RANK"\n'
         'echo "${1:-eval}" >> "stages.$NODE_RANK"\n')
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -77,6 +82,7 @@ def test_modelarts_entrypoint(tmp_path, mode, fail):
         for worker in workers:
             worker.kill()
             worker.wait()
+    caches = set()
     for rank in range(2):
         v2 = mode.endswith(".yaml")
         expected = ["check"] if v2 else ["check", "--check-runtime"]
@@ -89,3 +95,38 @@ def test_modelarts_entrypoint(tmp_path, mode, fail):
             if not fail and not v2:
                 expected.append("eval")
         assert (tmp_path / f"stages.{rank}").read_text().splitlines() == expected
+        paths = (tmp_path / f"cache.{rank}").read_text().splitlines()
+        assert len(paths) == len(expected) and len(set(paths)) == 1
+        assert paths[0].startswith("/tmp/infini-pyc.") and not Path(paths[0]).exists()
+        caches.add(paths[0])
+    assert len(caches) == 2
+
+
+def test_train_ignores_damaged_shared_bytecode(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    for name in ("majob.sh", "scripts/train_infini.sh", "scripts/nccl_env.sh", "scripts/node_pycache.sh"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        shutil.copy(repo / name, tmp_path / name)
+    package = tmp_path / "infini_attention"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    module = package / "train.py"
+    module.write_text(
+        "import sys, pathlib\n"
+        "assert pathlib.Path(__cached__).is_file()\n"
+        "assert __cached__.startswith(sys.pycache_prefix + '/')\n"
+        "print(sys.pycache_prefix)\n")
+    cache = package / "__pycache__" / f"train.{sys.implementation.cache_tag}.pyc"
+    py_compile.compile(str(module), cfile=str(cache), doraise=True)
+    broken = cache.read_bytes()[:16] + b"?"
+    cache.write_bytes(broken)
+    env = dict(os.environ, INFINI_TRAIN_PYTHON=sys.executable, TMPDIR=str(tmp_path))
+    for key in ("PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "INFINI_NODE_PYCACHE"):
+        env.pop(key, None)
+    raw = subprocess.run([sys.executable, "-m", "infini_attention.train"], cwd=tmp_path,
+                         env=env, capture_output=True, text=True)
+    assert raw.returncode and "bad marshal data" in raw.stderr
+    prefix = subprocess.check_output(["bash", "majob.sh", "--train", "cpt", "--print-config"],
+                                     cwd=tmp_path, env=env, text=True).strip()
+    assert prefix.startswith("/tmp/infini-pyc.") and not Path(prefix).exists()
+    assert cache.read_bytes() == broken

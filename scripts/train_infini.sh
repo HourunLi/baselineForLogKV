@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "$0")/node_pycache.sh"
 cd "$(dirname "$0")/.."
 source scripts/nccl_env.sh
 python_bin=${INFINI_TRAIN_PYTHON:-python}

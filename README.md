@@ -14,6 +14,8 @@ bash majob.sh configs/infini_cpt_v2.yaml
 bash majob.sh configs/infini_3.yaml
 ```
 
+每个节点启动时在本地 `/tmp/infini-pyc.*` 创建独立的 Python 字节码缓存。该次启动的各阶段和本机各 rank 共用它，退出时清理。遇到共享目录中损坏的 `.pyc` 时无需手动删除。
+
 仅缺底模时可在联网准备机下载 [Qwen 官方 HF 原始权重](https://huggingface.co/Qwen/Qwen3-8B-Base/tree/49e3418fbbbca6ecbdf9608b4d22e5a407081db4)，把完整目录上传到 `/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-8B-Base` 或指定 `INFINI_QWEN_BASE`。保留 safetensors 分片、索引和原始 tokenizer。训练与评测作业均离线。
 
 ```bash

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -eu
+source "$(dirname "$0")/scripts/node_pycache.sh"
 cd "$(dirname "$0")"
 if [[ ${1:-} == configs/infini_cpt_v2.yaml ]]; then
     shift

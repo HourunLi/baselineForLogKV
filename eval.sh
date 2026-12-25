@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Baseline evaluation. Run once per node, as in niahLogKV.
 set -e
+source "$(dirname "$0")/scripts/node_pycache.sh"
 cd "$(dirname "$0")"
 source scripts/hattention_env.sh
 preflight=0
