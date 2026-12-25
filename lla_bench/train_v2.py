@@ -70,7 +70,8 @@ def preflight(config, base, cache, world, rank, *, formal):
         raise ValueError("Qwen3 teacher weights or tokenizer differ across nodes")
     runtime = runtime_report()
     runtime["versions"]["numpy"] = version("numpy")
-    for source in ("train_v2.py", "v2_data.py", "v2_checkpoint.py", "v2_loss.py", "litgpt/chunked_loss.py"):
+    for source in ("train_v2.py", "v2_data.py", "v2_checkpoint.py", "v2_loss.py", "litgpt/chunked_loss.py",
+                   "triton_runtime.py", "triton_local.py", "triton_scan.py", "triton_decode.py"):
         runtime["source_sha256"][source] = file_hash(Path(__file__).parent / source)
     identity = dict(recipe=config, world_size=world, teacher_sha256=hashes, index_sha256=plan["index_sha256"],
                     selection_sha256=plan["selection_sha256"], source_sha256=runtime["source_sha256"],
@@ -264,6 +265,8 @@ def run(config, base, cache, root, device, *, formal=True):
         # must fit before accounting for activations and temporary all-gathers.
         if formal and 8_876_197_248 * 16 >= total_bytes * world:
             raise ValueError("Insufficient aggregate GPU memory for V2 FP32 AdamW states and gradients")
+        from .triton_runtime import prepare
+        runtime["attention_backend"] = prepare(device)
         runtime["gpu"] = torch.cuda.get_device_name(device)
     generation, folder, progress = primary_value(v2_checkpoint.latest(root, identity) if rank == 0 else None)
     output, marker = root / "cpt", root / "EXPORTING"

@@ -33,10 +33,11 @@ def latest(root, identity):
                 continue
             old = meta["identity"]
             if old != identity:
-                # 36f1a3c stored the same named FP32 tensors before the FSDP boundary change.
+                # 36f1a3c and eb42af7 store the same named FP32 tensors and recipe.
                 source = old.get("source_sha256")
                 digest = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
-                if (digest != "b599f05639c331858c6a9e87ed7ed862faa4fee65d075b6f291046cd430c5478"
+                if (digest not in {"b599f05639c331858c6a9e87ed7ed862faa4fee65d075b6f291046cd430c5478",
+                                    "7af6eb706e99df4c3b9c1cc579305acdd37061d91c3dc882da7c08eea28a7a25"}
                         or old != dict(identity, source_sha256=source)):
                     raise ValueError(f"V2 recipe, data, teacher, world size or code changed since {folder}")
             candidates.append((meta["generation"], folder, meta))

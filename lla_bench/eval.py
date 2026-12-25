@@ -1031,6 +1031,7 @@ class NativeLM(LM):
             self.dense_geometry = QWEN8B.dense_geometry
         elif mode == "v2":
             from .budget import v2_manifest
+            from .triton_runtime import prepare
 
             folder = Path(checkpoint_dir)
             if not self.config.v2 or not resolved.samefile(folder):
@@ -1041,6 +1042,7 @@ class NativeLM(LM):
             hashes = self.checkpoint_source["files_sha256"]
             if hashes != _broadcast_obj(hashes, group=process_group):
                 raise ValueError("V2 checkpoint differs across evaluation nodes")
+            self.attention_backend = prepare(device)
         elif manifest.is_file():
             source = json.loads(manifest.read_text())
             # If a prepared file was subsequently replaced, drop its published identity.
@@ -1086,6 +1088,8 @@ class NativeLM(LM):
             else:
                 self.cache_budget.update(ulysses_budget(self.model.max_seq_length, allocated,
                                                         published=mode == "native", v2=mode == "v2"))
+            if mode == "v2":
+                self.cache_budget["attention_backend"] = self.attention_backend
             self.cache_budget["matrix_state_bytes"] = sum(c.states.nbytes for c in caches)
             self.cache_budget["conv_state_bytes"] = sum(c.conv.nbytes for c in caches)
             if _is_main():

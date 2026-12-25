@@ -51,6 +51,22 @@ def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128, *, split_t
         raise ValueError("recurrent cache window exceeded")
     if cache is not None and torch.is_grad_enabled():
         raise ValueError("a persistent inference cache requires no_grad")
+    fused = False
+    if (split_training and q.is_cuda and q.shape[0] == 1 and tile == 128 and query_heads == k.size(1) == 8
+            and heads == groups == 32 and q.size(-1) == k.size(-1) == v.size(-1) == 128
+            and q.dtype == k.dtype == torch.bfloat16
+            and v.dtype == log_decay.dtype == weights.dtype == torch.float32):
+        from .triton_runtime import enabled
+        fused = enabled(q.device)
+    return _run(q, k, v, log_decay, weights, cache, tile, split_training, fused)
+
+
+def _run(q, k, v, log_decay, weights, cache, tile, split_training, fused):
+    length = q.size(2)
+    start = 0 if cache is None else cache.count
+    if fused and cache is not None and length == 1:
+        from .triton_decode import decode
+        return decode(q, k, v, log_decay, weights, cache)
     live = {j: cache.states[j] for j in range(start.bit_length()) if start & (1 << j)}
     inputs = (q, k, v, weights, log_decay)
     tile_indices = {}
@@ -60,16 +76,16 @@ def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128, *, split_t
         outputs = []
         for parts in zip(*(x.split(16 * tile, dim=2) for x in inputs)):
             if length < 32768:
-                y, live = _scan(parts, live, None, tile, tile_indices, training=True)
+                y, live = _scan(parts, live, None, tile, tile_indices, training=True, fused=fused)
             else:
-                y, levels, *states = _Replay.apply(tuple(live), tile, tile_indices, *parts, *live.values())
+                y, levels, *states = _Replay.apply(tuple(live), tile, tile_indices, fused, *parts, *live.values())
                 live = dict(zip(levels, states, strict=True))
             outputs.append(y)
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=2)
-    return _scan(inputs, live, cache, tile, tile_indices)[0]
+    return _scan(inputs, live, cache, tile, tile_indices, fused=fused)[0]
 
 
-def _scan(inputs, live, cache, tile, tile_indices, training=False):
+def _scan(inputs, live, cache, tile, tile_indices, training=False, fused=False):
     q, k, v, weights, _ = inputs
     batch, query_heads, length, key_dim = q.shape
     heads, groups, value_dim = weights.size(1), v.size(1), v.size(-1)
@@ -83,8 +99,11 @@ def _scan(inputs, live, cache, tile, tile_indices, training=False):
         width = 1 << j
         # Aligned full tiles have independent local terms. Bound their temporary
         # workspaces and retain the original order for all inter-tile operations.
+        fast = fused and width == tile
         if training:
             n = length // tile
+        elif fast:
+            n = min(16, (end - pos) // width)
         else:
             n = min(4, (end - pos) // width) if width == tile and cache is not None else 1
         span = slice(pos - start, pos - start + n * width)
@@ -109,7 +128,11 @@ def _scan(inputs, live, cache, tile, tile_indices, training=False):
             scores = _tile_heads(shared_scores, heads).reshape(n * batch, groups, heads // groups, width, width)
         else:
             scores = query @ key.unsqueeze(2).transpose(-2, -1)
-        if width == 1 and cache is not None:
+        if fast:
+            from .triton_local import local_scores
+            from .triton_scan import scan
+            y = local_scores(scores, lam, decay) @ value.unsqueeze(2)
+        elif width == 1 and cache is not None:
             # The lone diagonal pair has level 0 and unit decay.
             y = (scores * lam[..., :1]) @ value.unsqueeze(2)
         else:
@@ -132,6 +155,13 @@ def _scan(inputs, live, cache, tile, tile_indices, training=False):
 
         last = decay[..., -1:]
         read_decay = decay.exp().unsqueeze(2)
+        if fast:
+            decayed = key * (last - decay).exp().unsqueeze(-1)
+            states = decayed.transpose(-2, -1) @ value
+            out, live = scan(query, states, last.exp(), lam, read_decay, y, live)
+            outputs.append(out)
+            pos += n * width
+            continue
         if cache is None:
             # Preserve separate read and carry gradient paths during training.
             carry = last.exp().unsqueeze(-1)
@@ -175,13 +205,13 @@ class _Replay(torch.autograd.Function):
     """Bound 32K backward memory to one group without a second per-op checkpoint graph."""
 
     @staticmethod
-    def forward(ctx, levels, tile, indices, *args):
+    def forward(ctx, levels, tile, indices, fused, *args):
         # All tensors are positional so the outer decoder checkpoint can
         # release them. Only level IDs and the shared local mask are metadata.
         ctx.save_for_backward(*args)
-        ctx.levels, ctx.tile, ctx.indices = levels, tile, indices
+        ctx.levels, ctx.tile, ctx.indices, ctx.fused = levels, tile, indices, fused
         state = dict(zip(levels, args[5:], strict=True))
-        out, state = _scan(args[:5], state, None, tile, indices, training=True)
+        out, state = _scan(args[:5], state, None, tile, indices, training=True, fused=fused)
         return out, tuple(state), *state.values()
 
     @staticmethod
@@ -191,6 +221,6 @@ class _Replay(torch.autograd.Function):
         args = tuple(t.detach().requires_grad_() for t in ctx.saved_tensors)
         state = dict(zip(ctx.levels, args[5:], strict=True))
         with torch.enable_grad(), torch.autocast(args[0].device.type, enabled=False):
-            out, state = _scan(args[:5], state, None, ctx.tile, ctx.indices, training=True)
+            out, state = _scan(args[:5], state, None, ctx.tile, ctx.indices, training=True, fused=ctx.fused)
         grads = torch.autograd.grad((out, *state.values()), args, (dy, *dstate))
-        return None, None, None, *grads
+        return None, None, None, None, *grads
