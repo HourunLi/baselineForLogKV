@@ -76,10 +76,15 @@ def test_expired_redirect_rate_limit_and_interrupted_archive(release, tmp_path, 
     "https://huggingface.co/file", "https://hf-mirror.com.invalid/file", "http://hf-mirror.com/file",
     "https://user@hf-mirror.com/file", "https://hf-mirror.com:8080/file",
     "https://cdn-lfs.hf.co.invalid/file?Signature=signed", "https://cdn-lfs.hf.co/file",
+    "https://us.aws.cdn.hf.co/file", "https://us.aws.cdn.hf.co/file?Signature=",
+    "https://us.aws.cdn.hf.co/file?X-Amz-Signature=%20",
+    "https://us.aws.cdn.hf.co.invalid/file?Signature=signed", "https://eu.aws.cdn.hf.co/file?Signature=signed",
+    "http://us.aws.cdn.hf.co/file?Signature=signed", "https://user@us.aws.cdn.hf.co/file?Signature=signed",
+    "https://us.aws.cdn.hf.co:8443/file?Signature=signed",
 ])
 def test_block_redirect_before_request(release, tmp_path, location):
     _, urls, replies = release
-    replies.append(reply(308, Location=location + "?secret=PRIVATE"))
+    replies.append(reply(308, Location=location + ("&" if "?" in location else "?") + "secret=PRIVATE"))
     with pytest.raises(RuntimeError, match="Blocked HTTP 308 redirect") as exc:
         nv.prepare(tmp_path)
     assert len(urls) == 1 and "PRIVATE" not in str(exc.value)
@@ -147,6 +152,40 @@ def test_zero_based_range_follows_signed_redirect(release):
     with nv._open(url, 0, True, end=3) as response:
         assert response.content == b"mega"
     assert urls == [(url, "bytes=0-3"), (signed, "bytes=0-3")]
+
+
+@pytest.mark.parametrize("key", ["Signature", "X-Amz-Signature"])
+def test_signed_aws_redirect_preserves_range(release, key):
+    _, urls, replies = release
+    url = f"{nv.MIRROR}/{nv.REPO}/resolve/{nv.REVISION}/{nv.MODEL}"
+    signed = f"https://us.aws.cdn.hf.co:443/file?{key}=PRIVATE"
+    replies.extend([reply(302, Location=signed), reply(206, b"tron")])
+    log = []
+    with nv._open(url, 4, True, end=7, log=log) as response:
+        assert response.content == b"tron"
+    assert urls == [(url, "bytes=4-7"), (signed, "bytes=4-7")]
+    assert "PRIVATE" not in str(log)
+
+
+def test_failed_single_stream_fallback_keeps_previous_ranges(release, tmp_path, monkeypatch):
+    import range_download as ranges
+
+    monkeypatch.setattr(ranges, "MIN_BYTES", 8)
+    monkeypatch.setattr(ranges, "PARTS", 2)
+    _, urls, replies = release
+    (tmp_path / nv.SPM).write_bytes(b"spm")
+    folder = ranges.range_folder(tmp_path / nv.MODEL, nv.FILES[nv.MODEL][1])
+    folder.mkdir(parents=True)
+    (folder / "0").write_bytes(b"mega")
+    replies.extend([reply(200), reply(200, b"me"), reply(404)])
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        nv.prepare(tmp_path)
+    assert (folder / "0").read_bytes() == b"mega"
+    replies.extend([reply(200), reply(206, b"gatron", **{"Content-Range": "bytes 2-7/8"})])
+    nv.prepare(tmp_path)
+    assert [r for _, r in urls] == ["bytes=0-0", None, "bytes=2-", "bytes=0-0", "bytes=2-"]
+    assert not folder.exists()
+    nv.verify(tmp_path)
 
 
 @pytest.mark.parametrize("old", [b"megatron", b"partial"])

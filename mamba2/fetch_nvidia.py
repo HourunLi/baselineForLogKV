@@ -79,9 +79,10 @@ def _open(url, offset, verify_ssl, end=None, log=None):
             url = urljoin(url, response.headers["Location"])
             parts = urlsplit(url)
             host = parts.hostname or ""
-            cdn = host == "cas-bridge.xethub.hf.co" or re.fullmatch(
+            cdn = host in {"cas-bridge.xethub.hf.co", "us.aws.cdn.hf.co"} or re.fullmatch(
                 r"cdn-lfs(?:-[a-z0-9-]+)?\.(?:hf|huggingface)\.co", host)
-            signed = {"Signature", "X-Amz-Signature"}.intersection(parse_qs(parts.query))
+            query = parse_qs(parts.query)
+            signed = any(value.strip() for key in ("Signature", "X-Amz-Signature") for value in query.get(key, ()))
             if (parts.scheme != "https" or parts.username is not None or parts.port not in (None, 443)
                     or (host != "hf-mirror.com" and not (cdn and signed))):
                 raise RuntimeError(f"Blocked HTTP {response.status_code} redirect to {host}. Only hf-mirror.com "
@@ -93,18 +94,21 @@ def _open(url, offset, verify_ssl, end=None, log=None):
 
 
 def _transfer(name, target, verified, *, log, verify_ssl, workers, force):
-    from range_download import download_ranges
+    from range_download import clear_ranges, download_ranges, range_folder
 
     url = f"{MIRROR}/{REPO}/resolve/{REVISION}/{name}"
     size, digest = FILES[name]
     offset = target.stat().st_size if target.is_file() else 0
-    if force or not 0 < offset < size:
+    folder = range_folder(target, digest)
+    if force or not 0 < offset < size or folder.exists():
         if download_ranges(url, target, size, digest, workers, verify_ssl, force, _open):
             if not verified(target):
                 raise ValueError(f"SHA256 mismatch after joining ranges: {target}")
             return
     if not force or not target.exists():
-        return _single(url, name, target, verified, log, verify_ssl)
+        _single(url, name, target, verified, log, verify_ssl)
+        clear_ranges(folder)
+        return
 
     # Bucket mounts may lack rename. Verify the replacement before touching the old file.
     with NamedTemporaryFile(dir=target.parent, delete=False) as temp:
@@ -117,6 +121,7 @@ def _transfer(name, target, verified, *, log, verify_ssl, workers, force):
             shutil.copyfileobj(source, dest, length=4 << 20)
         if not verified(target):
             raise ValueError(f"SHA256 mismatch after copying: {target}")
+        clear_ranges(folder)
     finally:
         staged.unlink(missing_ok=True)
 
