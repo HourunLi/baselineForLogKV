@@ -1004,7 +1004,8 @@ class NativeLM(LM):
     def __init__(self, checkpoint_dir, device="cuda", config_overrides=None, tokenizer_dir=None, process_group=None):
         super().__init__()
         self.process_group = process_group
-        self.single_driver = os.getenv("LLA_ULYSSES") == "native"
+        mode = os.getenv("LLA_ULYSSES")
+        self.single_driver = mode in ("native", "v2")
         self._device = device
         self.checkpoint_dir = checkpoint_dir
         self.cache_budget = {}
@@ -1016,11 +1017,10 @@ class NativeLM(LM):
         _configure_inference_memory(self.config, options)
         resolved = _find_tokenizer_dir(checkpoint_dir, tokenizer_dir, group=process_group)
         self.resolved_tokenizer_dir = str(resolved)
-        self.tokenizer = Tokenizer(resolved)
         self.checkpoint_source = None
         manifest = Path(checkpoint_dir) / "hattention_source.json"
         self.dense_geometry = self.config.dense_geometry
-        if os.getenv("LLA_ULYSSES") in ("native", "calibration"):
+        if mode in ("native", "calibration"):
             from .budget import QWEN8B
             from .download import published_source
 
@@ -1029,6 +1029,18 @@ class NativeLM(LM):
             verified = os.environ.get("LLA_NATIVE_MANIFEST")
             self.checkpoint_source = published_source(Path(checkpoint_dir), verified=json.loads(verified) if verified else None)
             self.dense_geometry = QWEN8B.dense_geometry
+        elif mode == "v2":
+            from .budget import v2_manifest
+
+            folder = Path(checkpoint_dir)
+            if not self.config.v2 or not resolved.samefile(folder):
+                raise ValueError("V2 evaluation requires the exported student and its Qwen3 tokenizer")
+            self.checkpoint_source = json.loads((folder / "training.json").read_text())
+            if v2_manifest(folder, self.checkpoint_source) != os.getenv("LLA_V2_MANIFEST"):
+                raise ValueError("V2 preflight missing or checkpoint changed after verification")
+            hashes = self.checkpoint_source["files_sha256"]
+            if hashes != _broadcast_obj(hashes, group=process_group):
+                raise ValueError("V2 checkpoint differs across evaluation nodes")
         elif manifest.is_file():
             source = json.loads(manifest.read_text())
             # If a prepared file was subsequently replaced, drop its published identity.
@@ -1037,9 +1049,10 @@ class NativeLM(LM):
                    and (Path(checkpoint_dir) / name).stat().st_mtime_ns == entry["mtime_ns"]
                    for name, entry in source["files"].items()):
                 self.checkpoint_source = source
-        if self.config.student:
+        if self.config.student and mode != "v2":
             from .student import checkpoint_report
             self.checkpoint_source = checkpoint_report(Path(checkpoint_dir))
+        self.tokenizer = Tokenizer(resolved)
         self.model = HAttentionLM.load(checkpoint_dir, self.config, device)
         # 推理时延指标收集
         self.gen_metrics: list[dict] = []      # generate_until
@@ -1071,7 +1084,8 @@ class NativeLM(LM):
                 if allocated != native_bytes(PUBLISHED, self.model.max_seq_length):
                     raise ValueError("native 825M calibration cache allocation mismatch")
             else:
-                self.cache_budget.update(ulysses_budget(self.model.max_seq_length, allocated, published=mode == "native"))
+                self.cache_budget.update(ulysses_budget(self.model.max_seq_length, allocated,
+                                                        published=mode == "native", v2=mode == "v2"))
             self.cache_budget["matrix_state_bytes"] = sum(c.states.nbytes for c in caches)
             self.cache_budget["conv_state_bytes"] = sum(c.conv.nbytes for c in caches)
             if _is_main():

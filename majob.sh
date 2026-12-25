@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -e
+if [[ ${1:-} == configs/lla_8b_v2_train.yaml || ${1:-} == configs/lla_8b_v2_3.yaml ]]; then
+    source "$(dirname "$0")/scripts/node_pycache.sh"
+fi
 cd "$(dirname "$0")" || exit 1
-if [[ ${1:-} -ef configs/lla_825m_3.yaml || ${1:-} -ef configs/lla_825m_calibration.yaml ]]; then
+if [[ ${1:-} -ef configs/lla_8b_v2_train.yaml ]]; then
+    exec bash scripts/train_hattention.sh v2 --config "$@"
+fi
+if [[ ${1:-} -ef configs/lla_825m_3.yaml || ${1:-} -ef configs/lla_825m_calibration.yaml || ${1:-} -ef configs/lla_8b_v2_3.yaml ]]; then
     config=$1
     shift
     if [[ $# -gt 1 || ( $# == 1 && $1 != --print-config && $1 != --preflight ) ]]; then

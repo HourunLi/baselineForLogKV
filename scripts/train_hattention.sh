@@ -14,17 +14,29 @@ export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TOKENIZERS_PARALLELISM=false LITDA
 export PATH=/usr/local/cuda-12.8/bin:${PATH}
 export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/local/cuda-12.8/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
-for arg in "$@"; do
-    if [[ $arg == --print-config ]]; then exec "$python_bin" -m lla_bench.train_student "$@"; fi
-done
-case "${1:-}" in
-    pipeline) exec "$python_bin" -m lla_bench.pipeline ;;
-    convert|prepare|probe)
-        if [[ ${VC_TASK_INDEX:-${NODE_RANK:-0}} != 0 ]]; then exit 0; fi
-        exec "$python_bin" -m lla_bench.train_student "$@" ;;
-    distill|cpt) ;;
-    *) echo "Usage: bash majob.sh --train {convert|prepare|probe|distill|cpt} [--config FILE] [--steps N]" >&2; exit 2 ;;
-esac
+module=lla_bench.train_student
+if [[ ${1:-} == v2 ]]; then
+    shift
+    module=lla_bench.train_v2
+    export NCCL_NVLS_ENABLE=0 NCCL_NET_PLUGIN=none NCCL_IB_TIMEOUT=22 NCCL_NET_GDR_LEVEL=2 NCCL_MIN_NCHANNELS=4
+    for arg in "$@"; do
+        if [[ $arg == --print-config || $arg == --preflight || $arg == --help ]]; then
+            exec "$python_bin" -m "$module" "$@"
+        fi
+    done
+else
+    for arg in "$@"; do
+        if [[ $arg == --print-config ]]; then exec "$python_bin" -m lla_bench.train_student "$@"; fi
+    done
+    case "${1:-}" in
+        pipeline) exec "$python_bin" -m lla_bench.pipeline ;;
+        convert|prepare|probe)
+            if [[ ${VC_TASK_INDEX:-${NODE_RANK:-0}} != 0 ]]; then exit 0; fi
+            exec "$python_bin" -m lla_bench.train_student "$@" ;;
+        distill|cpt) ;;
+        *) echo "Usage: bash majob.sh --train {convert|prepare|probe|distill|cpt} [--config FILE] [--steps N]" >&2; exit 2 ;;
+    esac
+fi
 gpus=${GPUS_PER_NODE:-${MA_NUM_GPUS:-$("$python_bin" -c 'import torch; print(torch.cuda.device_count())')}}
 nodes=${MA_NUM_HOSTS:-1}
 addr=${MASTER_ADDR:-localhost}
@@ -36,4 +48,4 @@ if [[ $nodes != 1 && $addr == localhost ]]; then
 fi
 exec "$python_bin" -m torch.distributed.run --nproc_per_node "$gpus" --nnodes "$nodes" \
     --node_rank "${VC_TASK_INDEX:-${NODE_RANK:-0}}" --master_addr "$addr" --master_port "${MASTER_PORT:-6000}" \
-    -m lla_bench.train_student "$@"
+    -m "$module" "$@"

@@ -29,16 +29,18 @@ for package, expected in (("lm-eval", "0.4.11"), ("datasets", "4.8.4")):
 def emit(name, value):
     print(name+'='+shlex.quote(str(value)))
 published = cfg.get("native_825m", False)
-mode = ("native" if cfg["eval_lengths"] else "calibration") if published else os.getenv("LLA_ULYSSES")
-if published:
+v2 = cfg.get("student_v2", False)
+mode = os.getenv("LLA_ULYSSES")
+if published or v2:
+    mode = "v2" if v2 else ("native" if cfg["eval_lengths"] else "calibration")
     emit("export LLA_ULYSSES", mode)
 if mode and mode != "calibration":
     from lla_bench.budget import ULYSSES, ulysses_budget
     from lla_bench.long_eval_plan import LENGTHS, MARGIN
-    if not published:
+    if not (published or v2):
         cfg["output_path"] = os.path.join(cfg["output_path"], ULYSSES)
     windows = [32768] if mode == "main" else [LENGTHS[name] + MARGIN for name in cfg["eval_lengths"]]
-    emit("BUDGET_PREVIEW", "\n".join(json.dumps(ulysses_budget(w, published=published)) for w in windows))
+    emit("BUDGET_PREVIEW", "\n".join(json.dumps(ulysses_budget(w, published=published, v2=v2)) for w in windows))
 emit("SAVE_DIR", cfg["checkpoint_dir"])
 emit("EVAL_OUTPUT_DIR", cfg["output_path"])
 emit("CONFIG_EVAL_LENGTHS", ",".join(cfg["eval_lengths"]))
@@ -57,7 +59,7 @@ emit("CONFIG_NIAH_BENCHMARKS", task_list(cfg.get("niah_benchmark")))
 PYCONFIG
 )
 eval "${eval_settings}"
-if [[ $LLA_ULYSSES == native || $LLA_ULYSSES == calibration ]]; then
+if [[ $LLA_ULYSSES == native || $LLA_ULYSSES == calibration || $LLA_ULYSSES == v2 ]]; then
     unset LIMIT LONG_EVAL_LIMIT EVAL_MAIN EVAL_LENGTHS EVAL_SUITES LLA_NIAH_DATA_TOKENIZER_DIR RULER_LONG_SAMPLES
     export NIAH_ONLY=0 RULER_SSL_NO_VERIFY=0 LONG_PPL_DOCS=100
 fi
@@ -217,6 +219,8 @@ if os.environ["LLA_ULYSSES"] in ("native", "calibration"):
     source = published_source(folder)
     HAttentionLM.load(folder, PUBLISHED, "cpu", dtype=None)
     print(json.dumps(source))
+elif os.environ["LLA_ULYSSES"] == "v2":
+    print(verify_ulysses_checkpoint(folder, v2=True))
 else:
     verify_ulysses_checkpoint(folder)
 PY_CHECKPOINT
@@ -224,6 +228,9 @@ PY_CHECKPOINT
     if [[ $LLA_ULYSSES == native || $LLA_ULYSSES == calibration ]]; then
         export LLA_NATIVE_MANIFEST="$verified"
         echo "Verified published HAttention 825M checkpoint and tokenizer in $SAVE_DIR"
+    elif [[ $LLA_ULYSSES == v2 ]]; then
+        export LLA_V2_MANIFEST="$verified"
+        echo "Verified Qwen3-8B HAttention V2 CPT, training record and tokenizer in $SAVE_DIR"
     else
         printf '%s\n' "$verified"
     fi

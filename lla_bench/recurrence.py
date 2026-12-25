@@ -33,7 +33,7 @@ def _tile_heads(tensor, heads):
     return tensor.repeat_interleave(heads // groups, dim=1)
 
 
-def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128):
+def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128, *, split_training=False):
     """q/k [B,Q/KG,T,K], v [B,G,T,V], log_decay [B,G,T], positive weights [B,H,T,L].
 
     FP32 states and sums. Tiles are aligned powers of two so outside prefix
@@ -55,6 +55,12 @@ def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128):
     live = {j: cache.states[j] for j in range(start.bit_length()) if start & (1 << j)}
     outputs = []
     tile_indices = {}
+    inputs = (q, k, v, weights, log_decay)
+    chunks = None
+    if split_training and cache is None and torch.is_grad_enabled() and tile.bit_count() == 1 and length % tile == 0:
+        # One split backward concatenates disjoint gradients once. A slice per
+        # tile would allocate a full-length zero gradient on every iteration.
+        chunks = zip(*(x.split(tile, dim=2) for x in inputs))
     pos = start
     while pos < end:
         limit = min(tile, end - pos, (pos & -pos) if pos else end)
@@ -71,11 +77,14 @@ def weak_attention(q, k, v, log_decay, weights, cache=None, tile=128):
                 x = x.unflatten(2, (n, width)).movedim(2, 0).flatten(0, 1)
             return x.float()
 
-        q_tile, k_tile = tiles(q), tiles(k)
+        if chunks is None:
+            q_tile, k_tile, value, lam, decay = map(tiles, inputs)
+        else:
+            q_tile, k_tile, value, lam, decay = (x.float() for x in next(chunks))
         query = _tile_heads(q_tile, heads).reshape(n * batch, groups, heads // groups, width, key_dim)
-        key, value = _tile_heads(k_tile, groups), tiles(v)
-        lam = tiles(weights).reshape(n * batch, groups, heads // groups, width, -1)
-        decay = tiles(log_decay).cumsum(-1)
+        key = _tile_heads(k_tile, groups)
+        lam = lam.reshape(n * batch, groups, heads // groups, width, -1)
+        decay = decay.cumsum(-1)
 
         if query_heads == k.size(1):
             # Mamba-2 shares B and C within a projection group. QK is identical

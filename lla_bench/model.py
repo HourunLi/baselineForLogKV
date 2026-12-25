@@ -31,6 +31,13 @@ class HConfig:
     inference_mlp_chunk_size: int = 2048
     student: bool = False
     mlp_width: int = 0
+    v2: bool = False
+
+    def checkpoint_dtype(self, name, dtype):
+        # Preserve learned time constants and read/skip coefficients across BF16 exports.
+        if self.v2 and name.endswith((".mixer.A_log", ".mixer.dt_bias", ".mixer.D", ".mixer.L")):
+            return torch.float32
+        return dtype
 
     @property
     def dense_geometry(self):
@@ -42,11 +49,12 @@ class HConfig:
         if data["model_type"] == "qwen3_hattention":
             if not data["student"] or data["mlp_width"] <= 0:
                 raise ValueError("invalid converted Qwen student configuration")
+            data.setdefault("v2", False)
             saved = {field.name: data[field.name] for field in fields(cls)}
             if window is not None:
                 saved["block_size"] = window
             return cls(**saved)
-        if (data["model_type"] != "hattention" or data["hidden_act"] not in ("swish", "silu")
+        if (data["model_type"] != "hattention" or data.get("v2") or data["hidden_act"] not in ("swish", "silu")
                 or data["residual_in_fp32"] or data["tie_word_embeddings"]
                 or data.get("time_step_limit", [0, float("inf")]) != [0, float("inf")]):
             raise ValueError("expected the native HAttention Mamba-2 architecture")
@@ -112,7 +120,8 @@ class Mixer(nn.Module):
             # Documented length extrapolation: preserve all learned read weights.
             lam = torch.cat([lam, lam[..., -1:].expand(*lam.shape[:-1], extra)], -1)
         with torch.autocast(device_type=hidden.device.type, enabled=False):
-            y = weak_attention(heads(query), heads(key), x * dt.unsqueeze(-1), log_decay, lam, self.cache)
+            y = weak_attention(heads(query), heads(key), x * dt.unsqueeze(-1), log_decay, lam, self.cache,
+                               split_training=c.v2)
         y = y + x * self.D[None, :, None, None]
         y = y.transpose(1, 2).reshape(b, t, h*d)
         # Upstream RMSNormGated(norm_before_gate=False), full intermediate dimension.
@@ -133,16 +142,27 @@ class GatedMLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+class _V2RMSNorm(nn.RMSNorm):
+    def forward(self, hidden):
+        # Keep FP32 master weights, but let BF16 residuals use the fused norm path.
+        return F.rms_norm(hidden, self.normalized_shape, self.weight.to(hidden.dtype), self.eps)
+
+
 class Block(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.mixer = Mixer(cfg)
-        self.mixer_norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.layer_norm_epsilon)
-        self.mlp_norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.layer_norm_epsilon)
+        norm = _V2RMSNorm if cfg.v2 else nn.RMSNorm
+        self.mixer_norm = norm(cfg.hidden_size, eps=cfg.layer_norm_epsilon)
+        self.mlp_norm = norm(cfg.hidden_size, eps=cfg.layer_norm_epsilon)
         self.mlp = GatedMLP(cfg.hidden_size, cfg.mlp_width)
 
     def forward(self, hidden, chunk):
         if self.training and self.mixer.cfg.student:
+            # A separate BF16 weight cast is saved per MLP chunk during recomputation.
+            # Four chunks at 32K avoid retaining sixteen copies with FSDP AMP.
+            if self.mixer.cfg.v2:
+                chunk = 8192
             return checkpoint(self._forward, hidden, chunk, use_reentrant=False)
         return self._forward(hidden, chunk)
 
@@ -162,7 +182,8 @@ class HAttentionLM(nn.Module):
         self.backbone = nn.Module()
         self.backbone.embeddings = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
         self.backbone.layers = nn.ModuleList(Block(cfg) for _ in range(cfg.num_hidden_layers))
-        self.backbone.norm_f = nn.RMSNorm(cfg.hidden_size, eps=cfg.layer_norm_epsilon)
+        norm = _V2RMSNorm if cfg.v2 else nn.RMSNorm
+        self.backbone.norm_f = norm(cfg.hidden_size, eps=cfg.layer_norm_epsilon)
         self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
 
     @classmethod
@@ -182,8 +203,13 @@ class HAttentionLM(nn.Module):
                 state.update(tensors)
         else:
             state = load_file(str(folder / "model.safetensors"))
+        if cfg.v2:
+            for name, tensor in state.items():
+                state[name] = tensor.to(device=device, dtype=cfg.checkpoint_dtype(name, dtype))
         model.load_state_dict(state, assign=True, strict=True)
-        return model.to(device=device, dtype=dtype).eval()
+        if not cfg.v2:
+            model.to(device=device, dtype=dtype)
+        return model.eval()
 
     def set_cache(self, batch=1):
         p = self.lm_head.weight
@@ -194,7 +220,8 @@ class HAttentionLM(nn.Module):
         for layer in self.backbone.layers:
             layer.mixer.cache.reset()
 
-    def forward(self, idx, input_pos=None, input_pos_maxp1=None, lm_head_start=None, targets=None):
+    def forward(self, idx, input_pos=None, input_pos_maxp1=None, lm_head_start=None, targets=None,
+                *, teacher_hidden=None, teacher_head=None, alpha=0.5, temperature=1.0):
         cache = self.backbone.layers[0].mixer.cache
         if cache is not None:
             end = cache.count + idx.size(1)
@@ -205,9 +232,21 @@ class HAttentionLM(nn.Module):
         elif input_pos is not None:
             raise ValueError("initialize the recurrent cache before scoring or generating")
         hidden = self.backbone.embeddings(idx)
+        if self.config.v2 and torch.is_autocast_enabled(hidden.device.type):
+            # Keep each checkpointed residual in the activation dtype, even with FP32 embeddings.
+            hidden = hidden.to(torch.get_autocast_dtype(hidden.device.type))
         for layer in self.backbone.layers:
             hidden = layer(hidden, self.config.inference_mlp_chunk_size)
+        if teacher_hidden is not None or teacher_head is not None:
+            from .v2_loss import chunked_distillation_loss
+            if targets is None or teacher_hidden is None or teacher_head is None:
+                raise ValueError("distillation requires targets, teacher_hidden and teacher_head")
+            return chunked_distillation_loss(self.backbone.norm_f(hidden), self.lm_head.weight, targets,
+                                             teacher_hidden, teacher_head, alpha, temperature, chunk_size=512)
         if targets is not None:
             from .litgpt.chunked_loss import chunked_linear_cross_entropy
-            return chunked_linear_cross_entropy(self.backbone.norm_f(hidden), self.lm_head.weight, targets)
+            # Limit projection activations while avoiding a full weight cast and
+            # a vocabulary-sized weight gradient for every 128-token fragment.
+            return chunked_linear_cross_entropy(self.backbone.norm_f(hidden), self.lm_head.weight, targets,
+                                                chunk_size=1024 if self.config.v2 else 128)
         return self.lm_head(self.backbone.norm_f(hidden[:, lm_head_start or 0:]))

@@ -30,10 +30,12 @@ def distill_backward(teacher, mixers, ids, accumulation):
         def align(module, args, kwargs, output):
             hidden = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
             target = output[0].detach().float()
-            with torch.enable_grad():
+            with torch.set_grad_enabled(accumulation is not None):
                 predicted = mixer(hidden.detach())
                 loss = F.mse_loss(predicted.float(), target) / target.square().mean().clamp_min(1e-12)
-                (loss / (len(mixers) * accumulation)).backward()
+                if accumulation is not None:
+                    with torch.autocast(hidden.device.type, enabled=False):
+                        (loss / (len(mixers) * accumulation)).backward()
             losses.append(loss.detach())
         return align
 
@@ -45,7 +47,7 @@ def distill_backward(teacher, mixers, ids, accumulation):
     finally:
         for hook in hooks:
             hook.remove()
-    return torch.stack(losses).mean()
+    return torch.stack(losses) if accumulation is None else torch.stack(losses).mean()
 
 
 def token_batches(data, length, window):

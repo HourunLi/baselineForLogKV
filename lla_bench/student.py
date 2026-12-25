@@ -1,6 +1,7 @@
 """Qwen3 backbone transfer and standalone HAttention checkpoint export."""
 import hashlib
 import json
+import math
 import shutil
 from dataclasses import asdict
 from pathlib import Path
@@ -37,7 +38,40 @@ def load_teacher(folder):
     return model.eval().requires_grad_(False)
 
 
-def convert(teacher, context):
+@torch.no_grad()
+def _initialize_v2(mixer, attn, dt):
+    """Initialize the grouped HAttention projections from the corresponding Qwen GQA layer."""
+    cfg = mixer.cfg
+    h, d, g = cfg.num_heads, cfg.head_dim, cfg.n_groups
+    gate, x, key, query, time, levels = mixer.in_proj.weight.split(
+        [h*d, h*d, g*d, g*d, h, h*cfg.trained_levels], dim=0)
+    q = attn.q_proj.weight.float()
+    v = attn.v_proj.weight.float()
+    # Unit-RMS inputs give a per-channel scale equal to the projection row norm.
+    gate.copy_(torch.nn.functional.normalize(q, dim=1))
+    x.copy_(v.view(g, d, -1).repeat_interleave(h // g, dim=0).flatten(0, 1))
+    # The grouped queries cannot retain all independent Qwen heads. Share their mean,
+    # scale Q and K for dot products and compensate for the slope of SiLU near zero.
+    folded = q.view(g, h // g, d, -1).mean(1).flatten(0, 1)
+    scale = 2 * d ** -0.25
+    query.copy_(torch.nn.functional.normalize(folded, dim=1) * scale)
+    key.copy_(torch.nn.functional.normalize(attn.k_proj.weight.float(), dim=1) * scale)
+    mixer.conv1d.weight.zero_()
+    mixer.conv1d.weight[..., -1] = 1
+    mixer.conv1d.bias.zero_()
+    # Restore the projected value scale after the gated RMSNorm.
+    mixer.out_proj.weight.copy_(attn.o_proj.weight.float() * (v.norm() / math.sqrt(g*d)))
+    levels.mul_(0.1)
+    time.zero_()
+    # One head per four covers longer e-fold times. Split its decay rate between
+    # A and dt, as shrinking dt alone would suppress writes to memory.
+    tau = torch.logspace(math.log10(min(32, cfg.block_size)), math.log10(cfg.block_size),
+                         dt[::4].numel(), device=dt.device)
+    dt[::4] = tau.rsqrt()
+    mixer.A_log[::4] = -0.5 * tau.log()
+
+
+def convert(teacher, context, *, v2=False):
     c = teacher.config
     if (c.model_type != "qwen3" or c.hidden_act != "silu" or c.tie_word_embeddings
             or c.num_attention_heads * c.head_dim != c.hidden_size):
@@ -45,24 +79,35 @@ def convert(teacher, context):
     cfg = HConfig(c.hidden_size, c.num_attention_heads, c.num_hidden_layers, c.vocab_size,
                   c.num_key_value_heads, c.head_dim, c.head_dim, 1, 4, c.rms_norm_eps, False, True,
                   trained_levels=(context - 1).bit_length() + 1, block_size=context,
-                  student=True, mlp_width=c.intermediate_size)
+                  student=True, mlp_width=c.intermediate_size, v2=v2)
     with torch.device("meta"):
         student = HAttentionLM(cfg)
-    student.backbone.embeddings.load_state_dict(teacher.model.embed_tokens.state_dict(), assign=True)
-    student.backbone.norm_f.load_state_dict(teacher.model.norm.state_dict(), assign=True)
-    student.lm_head.load_state_dict(teacher.lm_head.state_dict(), assign=True)
-    for block, source in zip(student.backbone.layers, teacher.model.layers):
-        block.mixer = Mixer(cfg)
-        # Spread initial decay timescales; dt=softplus(1) would erase most distant history at step zero.
-        with torch.no_grad():
+
+    def transfer(dest, origin):
+        state = origin.state_dict()
+        if v2:  # The teacher stays live during end-to-end KD.
+            state = {name: value.clone() for name, value in state.items()}
+        dest.load_state_dict(state, assign=True)
+
+    transfer(student.backbone.embeddings, teacher.model.embed_tokens)
+    transfer(student.backbone.norm_f, teacher.model.norm)
+    transfer(student.lm_head, teacher.lm_head)
+    for block, source in zip(student.backbone.layers, teacher.model.layers, strict=True):
+        with torch.no_grad(), torch.device(source.self_attn.q_proj.weight.device if v2 else "cpu"):
+            block.mixer = Mixer(cfg)
             dt = torch.empty(cfg.num_heads).uniform_(-6.9, -2.3).exp()
-            # Start the new residual branch at zero; its first update fits the teacher output scale.
-            block.mixer.out_proj.weight.zero_()
+            if v2:
+                _initialize_v2(block.mixer, source.self_attn, dt)
+                for child in block.mixer.children():
+                    child.to(dtype=teacher.dtype)
+            else:
+                block.mixer.out_proj.weight.zero_()
             block.mixer.dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
-        block.mixer.to(dtype=teacher.dtype)
+            if not v2:
+                block.mixer.to(dtype=teacher.dtype)
         for dest, origin in ((block.mixer_norm, source.input_layernorm),
                              (block.mlp_norm, source.post_attention_layernorm), (block.mlp, source.mlp)):
-            dest.load_state_dict(origin.state_dict(), assign=True)
+            transfer(dest, origin)
     return student
 
 
@@ -89,15 +134,17 @@ def checkpoint_report(folder, *, verify_all=False):
     return report
 
 
-def export_checkpoint(out, cfg, state, tokenizer_dir, report):
-    if out.exists():
+def export_checkpoint(out, cfg, state, tokenizer_dir, report, *, retry_incomplete=False):
+    if (out / "training.json").exists():
         raise FileExistsError(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.mkdir()
+    out.mkdir(parents=True, exist_ok=retry_incomplete)
     folder = out
-    save_torch_state_dict({k: v.detach().to(device="cpu", dtype=torch.bfloat16) for k, v in state.items()},
-                          folder, max_shard_size="2GB")
-    (folder / "config.json").write_text(json.dumps(dict(model_type="qwen3_hattention", **asdict(cfg)), indent=2))
+    save_torch_state_dict({k: v.detach().to(device="cpu", dtype=cfg.checkpoint_dtype(k, torch.bfloat16))
+                           for k, v in state.items()}, folder, max_shard_size="2GB")
+    saved = asdict(cfg)
+    if not cfg.v2:
+        del saved["v2"]
+    (folder / "config.json").write_text(json.dumps(dict(model_type="qwen3_hattention", **saved), indent=2))
     for name in ("tokenizer.json", "tokenizer_config.json", "generation_config.json", "special_tokens_map.json",
                  "vocab.json", "merges.txt", "added_tokens.json", "tokenizer.model"):
         source = tokenizer_dir / name

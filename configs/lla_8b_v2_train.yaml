@@ -1,0 +1,21 @@
+# Pure 36-layer HAttention student, initialized from Qwen3-8B-Base.
+base: /home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-8B-Base
+prolong: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/data
+output_root: /home/ma-user/work/bucket-pangu-green/lihourun/baselineForLogKV/checkpoints/qwen8b-hattention-v2
+context_length: 32768
+seed: 42
+num_workers: 0
+validation_blocks: 128
+save_interval: 800
+weight_decay: 0.1
+grad_clip: 1.0
+lr: 5.0e-6
+mixer_lr: 5.0e-5
+dynamics_lr: 1.0e-4
+min_lr_ratio: 0.6
+stages:
+  align4k:  {window: 4096,  steps: 512,  global_batch_size: 32, warmup_steps: 32}
+  align16k: {window: 16384, steps: 128,  global_batch_size: 32, warmup_steps: 8}
+  align32k: {window: 32768, steps: 64,   global_batch_size: 32, warmup_steps: 4}
+  kd: {window: 8192, steps: 2048, global_batch_size: 32, warmup_steps: 100, alpha: 0.5, temperature: 1.0}
+  cpt: {window: 32768, steps: 4000, global_batch_size: 32, warmup_steps: 200}

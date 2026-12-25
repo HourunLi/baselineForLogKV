@@ -1,0 +1,5 @@
+config: lla_3.yaml
+student_v2: true
+checkpoint_dir: ${LLA_V2_ROOT:-/home/ma-user/work/bucket-pangu-green/lihourun/baselineForLogKV/checkpoints/qwen8b-hattention-v2}/cpt
+output_path: ${LLA_OUTPUT_DIR:-results/qwen8b-hattention}/v2-p3
+eval_suites: [ruler, babilong, ppl, books, turns, longbench2, infinitebench]
