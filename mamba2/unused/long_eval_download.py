@@ -30,11 +30,8 @@ def hub_info(repo):
     return HfApi().dataset_info(repo, files_metadata=True, timeout=60)
 
 
-def download_plain(repo, name, folder, lines, *, model_info=None):
+def download_plain(repo, name, folder, lines, *, model_info=None, transfer=None):
     """Fetch a pinned resolve URL directly; verify Hub size and SHA256 before using the file."""
-    import requests
-    from huggingface_hub import hf_hub_url
-
     info = model_info or run_stage(lines, f"Hub metadata {repo}", hub_info, repo)
     repo_type = "model" if model_info else "dataset"
     item = next((entry for entry in info.siblings if entry.rfilename == name), None)
@@ -84,7 +81,15 @@ def download_plain(repo, name, folder, lines, *, model_info=None):
                 break
             except (OSError, ValueError) as error:
                 lines.append(f"cached source unusable {candidate}: {error}")
-    if not complete:
+    if not complete and transfer is not None:
+        with stage(lines, f"download {repo}/{name} ({size} bytes) -> {target}"):
+            transfer(name, target, verified)
+        if not digest or digest != expected_hash:
+            raise ValueError(f"Incomplete download or SHA256 mismatch: {target}")
+    elif not complete:
+        import requests
+        from huggingface_hub import hf_hub_url
+
         url = hf_hub_url(repo, name, repo_type=repo_type, revision=info.sha)
         total = f"{size / 1e6:.1f} MB" if size is not None else "unknown size"
         with stage(lines, f"download {repo}/{name} ({total}) -> {target}"):

@@ -2,13 +2,18 @@
 import argparse
 import json
 import os
+import re
+import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from unused.long_eval_download import sha256
 
 REPO = "nvidia/mamba2-8b-3t-4k"
 REVISION = "b915550c63ba9359f88f44d1f6a600d85af27302"
+MIRROR = "https://hf-mirror.com"
 MODEL = "release/mp_rank_00/model_optim_rng.pt"
 SPM = "mt_nlg_plus_multilingual_ja_zh_the_stack_frac_015_256k.model"
 FILES = {
@@ -54,7 +59,99 @@ def prepare_tokenizer(folder):
     (folder / "generation_config.json").write_text(json.dumps({"bos_token_id": 2, "eos_token_id": 3, "pad_token_id": 0}))
 
 
-def prepare(folder):
+def _open(url, offset, log, verify_ssl):
+    import requests
+
+    headers = {"Accept-Encoding": "identity", "Cache-Control": "no-cache", "Pragma": "no-cache"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    for _ in range(8):
+        # Public files never need a Hub token or ~/.netrc credentials.
+        response = requests.get(url, headers=headers, stream=True, timeout=(60, 300), auth=lambda r: r,
+                                allow_redirects=False, verify=verify_ssl)
+        if not response.is_redirect:
+            return response
+        with response:
+            url = urljoin(url, response.headers["Location"])
+            parts = urlsplit(url)
+            host = parts.hostname or ""
+            cdn = host == "cas-bridge.xethub.hf.co" or re.fullmatch(
+                r"cdn-lfs(?:-[a-z0-9-]+)?\.(?:hf|huggingface)\.co", host)
+            signed = {"Signature", "X-Amz-Signature"}.intersection(parse_qs(parts.query))
+            if (parts.scheme != "https" or parts.username is not None or parts.port not in (None, 443)
+                    or (host != "hf-mirror.com" and not (cdn and signed))):
+                raise RuntimeError(f"Blocked HTTP {response.status_code} redirect to {host}. Only hf-mirror.com "
+                                   "and signed HTTPS CDN URLs are allowed. Use a preparation node where the mirror "
+                                   "serves these files or a verified local copy.")
+            log.append(f"Following HTTPS redirect to {host}")
+    raise RuntimeError("Too many mirror redirects")
+
+
+def _transfer(name, target, verified, *, log, verify_ssl):
+    """Resume ordinary files in place; the bucket cannot publish by rename."""
+    import requests
+
+    url = f"{MIRROR}/{REPO}/resolve/{REVISION}/{name}"
+    size = FILES[name][0]
+    offset = target.stat().st_size if target.is_file() else 0
+    retries = 5
+    for attempt in range(retries + 1):
+        if offset >= size:
+            offset = 0
+        address = f"{url}?_retry={time.time_ns()}" if attempt else url
+        wait = 2 ** attempt
+        try:
+            with _open(address, offset, log, verify_ssl) as response:
+                status = response.status_code
+                host = urlsplit(response.url).hostname
+                failure = f"HTTP {status} from {host}"
+                if status == 429:
+                    after = response.headers.get("Retry-After", "")
+                    wait = min(int(after), 300) if after.isdigit() else 60
+                elif status == 416 and offset:
+                    offset = 0
+                elif status in (200, 206):
+                    if status == 200:
+                        offset = 0
+                    elif not offset or response.headers.get("Content-Range") != f"bytes {offset}-{size-1}/{size}":
+                        offset = 0
+                        raise ValueError("Unexpected Content-Range")
+                    if response.headers.get("Content-Type", "").lower().startswith(("text/html", "application/json")):
+                        raise ValueError("Unexpected response type for binary checkpoint")
+                    log.append(f"download {name} from {host} at byte {offset} of {size}")
+                    start = offset
+                    last = started = time.monotonic()
+                    with target.open("ab" if offset else "wb") as stream:
+                        for block in response.iter_content(1024 * 1024):
+                            if offset + len(block) > size:
+                                offset = 0
+                                raise ValueError("Response exceeds pinned file size")
+                            stream.write(block)
+                            offset += len(block)
+                            now = time.monotonic()
+                            if now - last >= 5:
+                                speed = (offset - start) / (now - started) / 1e6
+                                log.append(f"download {name}: {offset / 1e6:.1f} / {size / 1e6:.1f} MB, {speed:.2f} MB/s")
+                                last = now
+                    if verified(target):
+                        return
+                    failure = f"received {offset}/{size} bytes, incomplete or SHA256 mismatch"
+                elif status not in (403, 408, 500, 502, 503, 504):
+                    raise RuntimeError(f"Cannot download {name}: {failure}")
+        except requests.exceptions.SSLError:
+            raise RuntimeError("TLS verification failed. Set REQUESTS_CA_BUNDLE to the trusted proxy CA bundle.") from None
+        except requests.RequestException as error:
+            # The exception URL can contain a signed CDN query string.
+            failure = type(error).__name__
+        except ValueError as error:
+            failure = str(error)
+        if attempt == retries:
+            raise RuntimeError(f"Cannot download {name} from {MIRROR}: {failure}")
+        log.append(f"{name}: {failure}. Retrying via {MIRROR} in {wait}s ({attempt + 1}/{retries})")
+        time.sleep(wait)
+
+
+def prepare(folder, *, verify_ssl=True):
     from unused.fetch_progress import ProgressLines
     from unused.long_eval_download import download_plain
 
@@ -66,9 +163,12 @@ def prepare(folder):
         for name, (size, digest) in FILES.items()
     ])
     with ProgressLines(folder / "download.log") as log:
-        download_plain(REPO, SPM, folder, log, model_info=info)
+        if not verify_ssl:
+            log.append("WARNING: TLS certificate verification disabled. Prefer --verify-ssl with a trusted CA.")
+        transfer = partial(_transfer, log=log, verify_ssl=verify_ssl)
+        download_plain(REPO, SPM, folder, log, model_info=info, transfer=transfer)
         prepare_tokenizer(folder)
-        download_plain(REPO, MODEL, folder, log, model_info=info)
+        download_plain(REPO, MODEL, folder, log, model_info=info, transfer=transfer)
     meta = dict(repo=REPO, revision=REVISION, sha256={name: digest for name, (_, digest) in FILES.items()})
     meta["sha256"].update({name: sha256(folder / name) for name in TOKENIZER_FILES})
     (folder / "nvidia.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -107,6 +207,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=os.environ.get("NVIDIA_MAMBA_DIR") or DEFAULT_DIR)
     parser.add_argument("--verify", action="store_true", help="Verify a prepared offline directory only")
+    parser.add_argument("--verify-ssl", action=argparse.BooleanOptionalAction, default=True,
+                        help="Check TLS certificates (default). Use REQUESTS_CA_BUNDLE for a trusted proxy CA.")
     args = parser.parse_args()
     if args.verify:
         os.environ.pop("NVIDIA_VERIFIED_FILES", None)
@@ -116,4 +218,4 @@ if __name__ == "__main__":
             raise ValueError("NVIDIA files changed during verification")
         print(json.dumps(before))
     else:
-        prepare(args.out)
+        prepare(args.out, verify_ssl=args.verify_ssl)

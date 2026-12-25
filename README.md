@@ -4,11 +4,16 @@
 
 本入口只读取 [NVIDIA 原生 56 层模型](https://huggingface.co/nvidia/mamba2-8b-3t-4k/tree/b915550c63ba9359f88f44d1f6a600d85af27302)，使用独立输出目录。其 4K 训练窗口、专用词表和公开权重与下方 Qwen3 迁移版不同。三个长测档都属于外推。跨模型比较请一并报告实际文本、样本数、状态字节和峰值。不同分词器的逐 token PPL 不宜直接比较。
 
-从本分支根目录，在联网准备机执行一次。环境需有现有的 huggingface-hub、requests、Transformers 4.51.3、tokenizers 和 protobuf。该命令不会安装依赖。下载工具按固定 revision 校验原始 Megatron 单分片（16,474,189,490 B）及 SentencePiece 文件，生成用于离线任务和模型的同一份快速分词器与校验清单。
+从本分支根目录，在联网准备机执行一次。环境需有现有的 requests、Transformers 4.51.3、tokenizers 和 protobuf。该命令不会安装依赖。下载工具按固定 revision 校验原始 Megatron 单分片（16,474,189,490 B）及 SentencePiece 文件，生成用于离线任务和模型的同一份快速分词器与校验清单。
 
 ```bash
-python mamba2/fetch_nvidia.py --out mamba2-8b-3t-4k
+python mamba2/fetch_nvidia.py --out mamba2-8b-3t-4k --verify-ssl
+python mamba2/fetch_nvidia.py --out mamba2-8b-3t-4k --verify
 ```
+
+下载固定从 `https://hf-mirror.com` 发起，忽略 `HF_ENDPOINT`，只跟随同站 HTTPS 跳转和镜像返回的 Hugging Face 签名 CDN 链接。若出现 `Blocked HTTP 308 redirect to huggingface.co`，说明该网络下镜像把请求转回了原站，脚本会停止。可在镜像能提供文件的准备机运行，再复制整个目录。TLS 校验默认开启，代理重签证书时可用 `REQUESTS_CA_BUNDLE` 指向可信 CA 证书包。显式使用 `--no-verify-ssl` 会失去对服务器身份的校验，文件大小和 SHA256 检查仍然执行。
+
+中断后重跑第一条命令。已有文件和 Hub 缓存通过校验后可复用，未完成的普通文件会请求 Range 续传。服务器忽略 Range 时从头写入。403 会回到镜像刷新地址，429 按 `Retry-After` 等待，超时、临时服务错误或校验失败最多重试 5 次。进度见输出目录的 `download.log`。两个原始文件及分词器准备完成后才写 `nvidia.json`，第二条命令只做离线校验。
 
 把整个 `mamba2-8b-3t-4k` 文件夹放到 ModelArts 的 `/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/nvidia/` 下，或让 `NVIDIA_MAMBA_DIR` 指向包含 `nvidia.json` 的目录。若准备机可直接写上述共享位置，省略 `--out` 即可。原文件需为普通文件，挂载需支持只读 mmap。可用 `python mamba2/fetch_nvidia.py --verify` 在目标机单独检查完整性，评测启动器也会在各节点启动时校验。此流程不读 Qwen 权重，不安装 Megatron 或 mamba-ssm。
 
