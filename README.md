@@ -97,11 +97,11 @@ python -m lla_bench.download checkpoints/hattention-mamba2 --verify-ssl
 python -m lla_bench.download checkpoints/hattention-mamba2 --workers 8 --force --verify-ssl
 ```
 
-未指定 `--force` 时，下载器先核对目标目录和本地 Hugging Face 缓存（`HF_HUB_CACHE`、`HUGGINGFACE_HUB_CACHE`、`$HF_HOME/hub` 依次优先）。仅复用与固定版本 `29374fe` 的大小和 SHA-256 都一致的内容。缺失文件从 `https://hf-mirror.com` 请求，忽略 `HF_ENDPOINT`，只跟随镜像站内跳转和带签名的 Hugging Face CDN 链接。若镜像返回指向 `huggingface.co` 原站的 308，下载器会停止。此时可在能正常访问该镜像和签名 CDN 的准备节点执行同一命令，再复制完整目录。
+未指定 `--force` 时，下载器先核对目标目录和本地 Hugging Face 缓存（`HF_HUB_CACHE`、`HUGGINGFACE_HUB_CACHE`、`$HF_HOME/hub` 依次优先）。仅复用与固定版本 `29374fe` 的大小和 SHA-256 都一致的内容。缺失文件从 `https://hf-mirror.com` 请求，忽略 `HF_ENDPOINT`，只跟随镜像站内跳转和带签名的 Hugging Face CDN 链接，包括 `us.aws.cdn.hf.co`。若镜像返回指向 `huggingface.co` 原站的 308，下载器会停止。此时可在能正常访问该镜像和签名 CDN 的准备节点执行同一命令，再复制完整目录。
 
 默认校验 TLS。平台代理使用自签 CA 时，优先将 `REQUESTS_CA_BUNDLE` 指向受信任的 PEM 证书包。显式使用 `--no-verify-ssl` 会关闭服务器身份校验，存在中间人风险。所有模式均强制校验文件 SHA-256。
 
-普通下载中断后，重跑不带 `--force` 的命令可复用已完成的分片或续传单流 `.part`。每次使用 `--force` 都会重新开始。遇到 403 会回镜像刷新地址，429 按 `Retry-After` 等待，网络中断和临时服务错误最多重试 5 次。
+下载中断后请保留原目录中的隐藏分片和 `.part` 文件。执行 `python -m lla_bench.download checkpoints/hattention-mamba2 --workers 8 --verify-ssl` 可按分片字节进度续传，单流回退失败也会保留分片。每次使用 `--force` 都会重新开始。遇到 403 会回镜像刷新地址，429 按 `Retry-After` 等待，网络中断和临时服务错误最多重试 5 次。
 
 分片按顺序计算整文件 SHA-256，核对无误后复制到正式路径，兼容不支持重命名的桶挂载。除正式文件外，通常需为分片再预留约 3.30 GB，合计约 6.61 GB。如果已有正式文件未通过校验，默认停止并保留原件，请确认后使用 `--force` 重新下载。
 

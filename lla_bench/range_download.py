@@ -58,10 +58,15 @@ def _receive(opener, url, verify_ssl, size, path, start, end):
         time.sleep(delay)
 
 
-def _clear(parts):
-    for path in parts:
-        path.unlink(missing_ok=True)
-    folder = parts[0].parent
+def range_folder(target, digest):
+    return target.with_name(f".{target.name}.{digest[:16]}.ranges")
+
+
+def clear_ranges(folder):
+    if folder.is_symlink() or not folder.is_dir():
+        return
+    for i in range(PARTS):
+        (folder / str(i)).unlink(missing_ok=True)
     if not any(folder.iterdir()):
         folder.rmdir()
 
@@ -70,7 +75,7 @@ def download_ranges(url, target, size, digest, workers, verify_ssl, force, opene
     """Return False to use the caller's verified single-stream downloader."""
     if workers == 1 or size < MIN_BYTES:
         return False
-    folder = target.with_name(f".{target.name}.{digest[:16]}.ranges")
+    folder = range_folder(target, digest)
     if folder.is_symlink() or target.is_symlink():
         raise ValueError(f"Expected ordinary files for {target}")
     folder.mkdir(mode=0o700, exist_ok=True)
@@ -92,6 +97,8 @@ def download_ranges(url, target, size, digest, workers, verify_ssl, force, opene
 
     started = time.monotonic()
     try:
+        if resumed:
+            print(f"{target.name}: resuming {resumed}/{size} bytes from ranges", flush=True)
         if pending:
             _receive(opener, url, verify_ssl, size, None, 0, 0)
             count = min(workers, len(pending))
@@ -111,7 +118,9 @@ def download_ranges(url, target, size, digest, workers, verify_ssl, force, opene
                     for job in jobs:
                         job.cancel()
     except _NoRange as exc:
-        _clear(parts)
+        # Keep partial ranges until the single-stream fallback verifies successfully.
+        if not any(folder.iterdir()):
+            folder.rmdir()
         print(f"{target.name}: {exc}, falling back to a single stream", flush=True)
         return False
 
@@ -138,5 +147,5 @@ def download_ranges(url, target, size, digest, workers, verify_ssl, force, opene
             raise
     else:
         print(f"{target.name}: range SHA-256 mismatch, retrying as a single stream", flush=True)
-    _clear(parts)
+    clear_ranges(folder)
     return valid

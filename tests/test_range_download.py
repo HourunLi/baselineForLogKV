@@ -69,4 +69,8 @@ def test_protect_previous_file_and_clean_up(checkpoint, mode):
     result = ranges.download_ranges(str(target.parent), target, len(DATA), SHA, 2, False, mode == "force", serve)
     assert result == (mode == "force")
     assert target.read_bytes() == (DATA if result else b"previous")
-    assert cached.read_bytes() == b"previous" and not folder.exists()
+    assert cached.read_bytes() == b"previous"
+    if mode in ("ignore", "misaligned"):
+        assert (folder / "0").read_bytes() == b"x" * (len(DATA) // ranges.PARTS)
+    else:
+        assert not folder.exists()

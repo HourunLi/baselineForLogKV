@@ -121,9 +121,10 @@ def _open(url, offset, verify_ssl, end=None):
             url = urljoin(url, response.headers["Location"])
             target = urlsplit(url)
             host = target.hostname or ""
-            cdn = host == "cas-bridge.xethub.hf.co" or re.fullmatch(
+            cdn = host in {"cas-bridge.xethub.hf.co", "us.aws.cdn.hf.co"} or re.fullmatch(
                 r"cdn-lfs(?:-[a-z0-9-]+)?\.(?:hf|huggingface)\.co", host)
-            signed = {"Signature", "X-Amz-Signature"}.intersection(parse_qs(target.query))
+            query = parse_qs(target.query)
+            signed = any(value.strip() for key in ("Signature", "X-Amz-Signature") for value in query.get(key, ()))
             allowed = host == "hf-mirror.com" or (cdn and signed)
             if not allowed or target.scheme != "https" or target.netloc.lower() not in {host, f"{host}:443"}:
                 raise RuntimeError(f"{MIRROR} returned HTTP {response.status_code} redirect to {host}, redirect blocked. "
@@ -184,7 +185,7 @@ def _fetch(url, part, name, size, digest, verify_ssl, retries=5):
 
 
 def download(folder, verify_ssl=True, *, workers=4, force=False):
-    from .range_download import download_ranges
+    from .range_download import clear_ranges, download_ranges, range_folder
 
     if not 1 <= workers <= 16:
         raise ValueError("workers must be between 1 and 16")
@@ -206,13 +207,16 @@ def download(folder, verify_ssl=True, *, workers=4, force=False):
                 raise ValueError(f"unexpected existing file, use --force to replace it: {path}")
             print(f"verified existing {path} ({size} bytes)", flush=True)
             continue
+        ranges = range_folder(path, digest)
         source = None if force else _cached(name, size, digest)
         if source is None:
             print(f"Fetching {name} from {MIRROR}", flush=True)
             url = f"{MIRROR}/{REPO}/resolve/{REVISION}/mamba-2/{name}"
             if force:
                 part.unlink(missing_ok=True)
-            if not part.exists() and download_ranges(url, path, size, digest, workers, verify_ssl, force, _open):
+            use_ranges = not part.exists() or (ranges.exists() and part.stat().st_size < size)
+            if use_ranges and download_ranges(url, path, size, digest, workers, verify_ssl, force, _open):
+                part.unlink(missing_ok=True)
                 continue
             _fetch(url, part, name, size, digest, verify_ssl)
             source = part
@@ -230,6 +234,7 @@ def download(folder, verify_ssl=True, *, workers=4, force=False):
             raise
         if source == part:
             part.unlink()
+        clear_ranges(ranges)
         print(f"verified {path} ({size} bytes)", flush=True)
 
     manifest.write_text(json.dumps(published_source(folder), indent=2) + "\n")

@@ -66,6 +66,12 @@ def test_retry_from_mirror_and_verify_offline(tmp_path, mirror, capsys, cdn):
     "https://huggingface.co/file?Signature=secret", "https://evil.example/file?Signature=secret",
     "http://hf-mirror.com/file", "https://user@hf-mirror.com/file", "https://cdn-lfs.hf.co/file",
     "https://cas-bridge.xethub.hf.co:8080/file?Signature=secret",
+    "https://us.aws.cdn.hf.co/file", "https://us.aws.cdn.hf.co/file?Signature=",
+    "https://us.aws.cdn.hf.co/file?X-Amz-Signature=%20",
+    "https://us.aws.cdn.hf.co.invalid/file?Signature=secret",
+    "http://us.aws.cdn.hf.co/file?Signature=secret",
+    "https://user@us.aws.cdn.hf.co/file?Signature=secret",
+    "https://us.aws.cdn.hf.co:8080/file?Signature=secret",
 ])
 def test_reject_redirect_before_request(tmp_path, mirror, redirect):
     replies, sent = mirror
@@ -158,9 +164,11 @@ def test_explicit_insecure_mode_warns_and_still_checks_hash(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("start,end", [(0, 0), (2, 5)])
-def test_bounded_range_on_mirror_and_signed_cdn(mirror, start, end):
+@pytest.mark.parametrize("cdn", ["cdn-lfs.hf.co/file?Signature", "us.aws.cdn.hf.co/file?Signature",
+                                  "us.aws.cdn.hf.co:443/file?X-Amz-Signature"])
+def test_bounded_range_on_mirror_and_signed_cdn(mirror, start, end, cdn):
     replies, sent = mirror
-    replies.extend([reply(302, Location="https://cdn-lfs.hf.co/file?Signature=private"), reply(206)])
+    replies.extend([reply(302, Location=f"https://{cdn}=private"), reply(206)])
     with download._open(URL, start, True, end) as response:
         assert response.status_code == 206
     assert [request.headers["Range"] for request in sent] == [f"bytes={start}-{end}"] * 2
@@ -217,3 +225,22 @@ def test_ranges_used_only_for_fresh_download(tmp_path, mirror, monkeypatch):
     mirror[0].append(reply(206, DATA[2:], **{"Content-Range": "bytes 2-5/6"}))
     download.download(tmp_path)
     assert transfer.call_count == 1 and path.read_bytes() == DATA
+
+
+def test_interrupted_range_fallback_keeps_parts(tmp_path, mirror, monkeypatch):
+    from lla_bench import range_download as ranges
+
+    monkeypatch.setattr(ranges, "MIN_BYTES", 6)
+    monkeypatch.setattr(ranges, "PARTS", 2)
+    folder = ranges.range_folder(tmp_path / NAME, hashlib.sha256(DATA).hexdigest())
+    folder.mkdir()
+    (folder / "0").write_bytes(DATA[:3])
+    replies, sent = mirror
+    replies.extend([reply(200), reply(200, DATA[:2]), reply(404)])
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        download.download(tmp_path)
+    assert (folder / "0").read_bytes() == DATA[:3]
+    replies.extend([reply(200), reply(206, DATA[2:], **{"Content-Range": "bytes 2-5/6"})])
+    download.download(tmp_path)
+    assert [r.headers.get("Range") for r in sent] == ["bytes=0-0", None, "bytes=2-", "bytes=0-0", "bytes=2-"]
+    assert not folder.exists() and (tmp_path / NAME).read_bytes() == DATA
