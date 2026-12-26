@@ -74,6 +74,7 @@ class Mamba2Mixer(nn.Module):
     def __init__(self, config, *, fused_rounding=False):
         super().__init__()
         self.fused_rounding = fused_rounding
+        self.use_triton = False
         self.inner = config.mamba_inner
         self.head_dim = config.mamba_head_dim
         self.groups = config.mamba_groups
@@ -130,6 +131,12 @@ class Mamba2Mixer(nn.Module):
         b = b.reshape(batch, length, self.groups, self.state_dim).transpose(1, 2)
         c = c.reshape(batch, length, self.groups, self.state_dim).transpose(1, 2)
         dt = F.softplus(dt.float() + self.dt_bias.float()).transpose(1, 2)
+        if (self.use_triton and self.fused_rounding and cached and not torch.is_grad_enabled()
+                and batch == 1 and (length == 1 or 64 <= length <= 2048)
+                and hidden.dtype == torch.bfloat16):
+            from triton_ssd import mix
+            return self.out_proj(mix(x, b, c, dt, -self.A_log.float().exp(), state,
+                                     z, self.D, self.norm_weight))
         if self.fused_rounding:
             # NVIDIA's fused scan adds D*x and its gated norm applies the
             # scale in FP32. Round only at the two kernel output boundaries.

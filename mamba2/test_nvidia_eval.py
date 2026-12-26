@@ -17,10 +17,11 @@ import nvidia_model as nv
 from test_nvidia_model import _tiny_release
 
 
-def test_three_stage_plan_and_legacy(monkeypatch, tmp_path):
+def test_four_length_plan_and_legacy(monkeypatch, tmp_path):
     root = Path(__file__).resolve().parents[1]
     monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}:{os.environ['PATH']}")
     monkeypatch.setenv("NVIDIA_MAMBA_DIR", str(tmp_path))
+    monkeypatch.delenv("NVIDIA_MAMBA_RESULTS", raising=False)
     monkeypatch.setenv("EVAL_MAIN", "1")
     monkeypatch.setenv("LIMIT", "2")
     monkeypatch.setenv("EVAL_LENGTHS", "64k")
@@ -29,8 +30,13 @@ def test_three_stage_plan_and_legacy(monkeypatch, tmp_path):
                                       cwd=root, text=True)
     assert f"Checkpoint: {tmp_path}" in preview and "Main line: 0. Per-task limit: 100" in preview
     rows = [line.split("|") for line in preview.splitlines() if "|" in line]
-    assert [json.loads(row[2])[0] for row in rows] == [32768, 262144, 1048576]
-    assert [len(row[3].split(",")) + len(row[4].split(",")) for row in rows] == [19, 18, 17]
+    lengths = [32768, 131072, 262144, 1048576]
+    assert [json.loads(row[2]) for row in rows] == [[length] for length in lengths]
+    assert [json.loads(row[1])["block_size"] for row in rows] == [length + 1024 for length in lengths]
+    assert rows[1][0].endswith("/long-4/long128k")
+    assert rows[1][3] == rows[0][3].replace("_32k", "_128k")
+    assert rows[1][4] == rows[0][4] and "ruler_qa_squad" in rows[1][4]
+    assert [len(row[3].split(",")) + len(row[4].split(",")) for row in rows] == [19, 19, 18, 17]
     assert all(not row[5] and "long_ppl_books" in row[3] and "niah_turns" in row[3] for row in rows)
     assert not (tmp_path / "release").exists()
     old = subprocess.check_output(["bash", "eval.sh", "exp/eval_full.yaml", "--print-config"],
@@ -38,7 +44,10 @@ def test_three_stage_plan_and_legacy(monkeypatch, tmp_path):
     assert "Architecture: Qwen/Qwen3-8B-Base." in old
 
 
-def test_verified_native_adapter(tmp_path, monkeypatch):
+@pytest.mark.parametrize("window,reference", [
+    (33792, 3233008512), (132096, 4731709824), (263168, 5474874240), (1049600, 6222144384),
+])
+def test_verified_native_adapter(tmp_path, monkeypatch, window, reference):
     from eval import MambaEval
 
     monkeypatch.delenv("NVIDIA_VERIFIED_FILES", raising=False)
@@ -58,10 +67,10 @@ def test_verified_native_adapter(tmp_path, monkeypatch):
         release.verify(tmp_path)
     monkeypatch.setattr(release, "FILES", {n: ((tmp_path/n).stat().st_size, files[n]) for n in release.FILES})
     monkeypatch.setattr("eval.NvidiaTokenizer.vocab_size", property(lambda self: 256000))
-    config = nv.NvidiaConfig(33792, 1, 32, 33, 64, 4, 8, 3)
+    config = nv.NvidiaConfig(window, 1, 32, 33, 64, 4, 8, 3)
     monkeypatch.setattr(nv, "NvidiaConfig", lambda block_size: config)
-    adapter = MambaEval(str(tmp_path), "cpu", str(tmp_path), {"block_size": 33792}, None, release.REPO)
-    assert adapter.cache_budget["reference_logkv_bytes"] == 3233008512
+    adapter = MambaEval(str(tmp_path), "cpu", str(tmp_path), {"block_size": window}, None, release.REPO)
+    assert adapter.cache_budget["reference_logkv_bytes"] == reference
     assert adapter.cache_budget["extrapolation"] and adapter.tok_encode("word") == [4]
     assert adapter.loglikelihood([SimpleNamespace(args=("word", "answer"))])[0][0] < 0
     assert len(adapter.generate_until([SimpleNamespace(args=("word", {"max_gen_toks": 2}))])) == 1

@@ -2,7 +2,7 @@
 
 ## NVIDIA 纯 Mamba-2 8B，无需训练
 
-本入口只读取 [NVIDIA 原生 56 层模型](https://huggingface.co/nvidia/mamba2-8b-3t-4k/tree/b915550c63ba9359f88f44d1f6a600d85af27302)，使用独立输出目录。其 4K 训练窗口、专用词表和公开权重与下方 Qwen3 迁移版不同。三个长测档都属于外推。跨模型比较请一并报告实际文本、样本数、状态字节和峰值。不同分词器的逐 token PPL 不宜直接比较。
+本入口只读取 [NVIDIA 原生 56 层模型](https://huggingface.co/nvidia/mamba2-8b-3t-4k/tree/b915550c63ba9359f88f44d1f6a600d85af27302)，使用独立输出目录。其 4K 训练窗口、专用词表和公开权重与下方 Qwen3 迁移版不同。四个长测档都属于外推。跨模型比较请一并报告实际文本、样本数、状态字节和峰值。不同分词器的逐 token PPL 不宜直接比较。
 
 从本分支根目录，在联网准备机执行一次。环境需有现有的 requests、Transformers 4.51.3、tokenizers 和 protobuf。该命令不会安装依赖。下载工具按固定 revision 校验原始 Megatron 单分片（16,474,189,490 B）及 SentencePiece 文件，生成用于离线任务和模型的同一份快速分词器与校验清单。
 
@@ -31,9 +31,23 @@ python mamba2/fetch_nvidia.py --workers 8 --verify-ssl
 bash majob.sh exp/nvidia_3.yaml
 ```
 
-附加 `--print-config` 可在无 GPU、无权重时检查计划。正式预设在 torch218 下只跑 32K、256K、1M 各自支持的全部长测，使用 19、18、17 个入口，长测 main 与 NIAH 分阶段运行。每任务上限 100，SQuAD 至 128K，InfiniteBench 至 256K，缺少必需数据会失败。默认读 `HF_HOME/long_ppl_data/emozilla--pg19-test` 和 `HF_HOME/long_ppl_books_1m/emozilla--pg19`，接受 `LONG_PPL_DATA`、`LONG_PPL_BOOKS` 以及 1M 专用的 `LONG_PPL_DATA_1M`、`LONG_PPL_BOOKS_1M`。按原分词器的实际文档长度选文。从头生成 RULER 数据时保留离线的源文件，避免将 `RULER_DATASET_CACHE_DIR` 指向只有 Qwen 缓存的目录。
+保留原启动文件名 `nvidia_3.yaml`。附加 `--print-config` 可在无 GPU、无权重时检查计划。正式预设在 torch218 下依次运行 32K、128K、256K、1M 各自支持的全部长测，分别为 19、19、18、17 个入口，合计 73 个。每档的长测 main 与 NIAH 分阶段运行，不启动独立 main。每任务上限 100，SQuAD 至 128K，InfiniteBench 至 256K，缺少必需数据会失败。默认读 `HF_HOME/long_ppl_data/emozilla--pg19-test` 和 `HF_HOME/long_ppl_books_1m/emozilla--pg19`，接受 `LONG_PPL_DATA`、`LONG_PPL_BOOKS` 以及 1M 专用的 `LONG_PPL_DATA_1M`、`LONG_PPL_BOOKS_1M`。按原分词器的实际文档长度选文。从头生成 RULER 数据时保留离线的源文件，避免将 `RULER_DATASET_CACHE_DIR` 指向只有 Qwen 缓存的目录。
 
-结果写入 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-mamba2/nvidia-8b-3t-4k/long-3`，可用 `NVIDIA_MAMBA_RESULTS` 自定义。单序列 SSD 和卷积缓存共 238,321,664 字节。报告中的 P3 字节仅供参照，不将状态矩阵换算为留存 KV 数量。
+结果写入 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-mamba2/nvidia-8b-3t-4k/long-4`，与原三档的 `long-3` 目录分开。可用 `NVIDIA_MAMBA_RESULTS` 自定义。单序列 SSD 和卷积缓存共 238,321,664 字节。报告中的 P3 字节仅供参照，不将状态矩阵换算为留存 KV 数量。128K 对应 131,072 个上下文位置和 1,024 个生成位置，P3 参照为 4,731,709,824 字节。
+
+### A800 上的 NVIDIA 8B 融合评测
+
+原命令默认使用 `MAMBA2_TRITON=auto`。在 SM80 上，各 rank 用独立张量对照 PyTorch，检查 513-token 跨窗预填、单步解码和两次 FP32 状态。所有 rank 自检通过并使用同版本 Triton 后，日志会打印 `[NVIDIA Mamba2] triton-… SM80 self-check passed`。如果缺少 Triton、设备不匹配或自检失败，全组使用 PyTorch 并打印原因。可选 `MAMBA2_TRITON=1` 要求通过自检，`MAMBA2_TRITON=0` 使用原路径。选用的后端记录在 `cache_budget.ssd_backend`。真实状态更新中发生错误会停止作业，防止重复推进缓存。
+
+单序列 BF16 评测时，单 token 状态更新和门控分组 RMSNorm 由[官方 Mamba 内核适配](mamba2/SOURCE.md)。64 至 2,048 token 预填沿用原来每 64 个 token 一块、每 8 块汇总一次的 FP32 计算，按组共用 B、C 矩阵。其余长度保留 PyTorch 路径。原生评测默认预填块为 2,048。保留卷积、两处 BF16 舍入和缓存布局，归约与指数计算允许浮点舍入误差。自检相对 L2 阈值为输出 `3e-3`、FP32 状态 `2e-4`。
+
+可选单卡对照无需权重和评测数据。在 torch218 中从分支根目录运行
+
+```bash
+python mamba2/bench_triton.py
+```
+
+按 NVIDIA 8B 真实头数核验 2,048-token 预填和连续 32 次解码，输出相对 L2 误差、预热后的中位耗时、峰值 allocated 与加速比。范围为单层 SSD、跳连及门控归一化，不含线性层、卷积、词表和数据读取。整场耗时以正式作业为准。
 
 ## Qwen3-8B-Base 初始化的 Mamba-2 baseline
 

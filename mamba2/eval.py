@@ -1260,6 +1260,8 @@ class MambaEval(LM):
             if overrides or window < 1:
                 raise ValueError("NVIDIA Mamba-2 only accepts a positive block_size")
             self.model = load_nvidia_model(folder / MODEL, device, window)
+            from triton_runtime import prepare
+            self.ssd_backend = prepare(self.model, device, process_group)
             self.config = self.model.config
         else:
             self.config = _config_from_yaml_and_overrides(str(Path(checkpoint_dir) / "model_config.yaml"), overrides)
@@ -1284,8 +1286,8 @@ class MambaEval(LM):
         if self.native_source:
             # Ulysses P3 K24/P2048, 36 Qwen3-8B layers. External byte reference
             # only: NVIDIA has a different tokenizer and no token-level KV.
-            reference = {33792: 3233008512, 263168: 5474874240, 1049600: 6222144384}
-            self.cache_budget.update(trained_context=4096, window=self.max_length,
+            reference = {33792: 3233008512, 132096: 4731709824, 263168: 5474874240, 1049600: 6222144384}
+            self.cache_budget.update(ssd_backend=self.ssd_backend, trained_context=4096, window=self.max_length,
                                      extrapolation=self.max_length > 4096,
                                      reference_logkv_bytes=reference.get(self.max_length))
 
