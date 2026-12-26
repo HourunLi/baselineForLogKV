@@ -2,6 +2,8 @@
 import json
 import os
 from pathlib import Path
+import py_compile
+import shutil
 import subprocess
 import sys
 
@@ -9,6 +11,24 @@ from kvbench import method, run
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = f"configs/{method.NAME.lower()}_8b.yaml"
+
+
+def test_launcher_ignores_corrupt_bytecode(tmp_path, monkeypatch):
+    shutil.copy(ROOT / "majob.sh", tmp_path)
+    package = tmp_path / "kvbench"
+    shutil.copytree(ROOT / "kvbench", package, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+    cache = Path(py_compile.compile(str(package / "method.py"), doraise=True))
+    broken = cache.read_bytes()[:16] + b"?"  # Valid CPython header, invalid marshal payload.
+    cache.write_bytes(broken)
+    env = dict(os.environ, BASELINE_PYTHON=sys.executable)
+    env.pop("PYTHONPYCACHEPREFIX", None)
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    plan = subprocess.check_output(["bash", "majob.sh", ROOT / CONFIG, "--lengths", "128k", "--print-config"],
+                                   cwd=tmp_path, env=env)
+    assert [s["folder"] for s in json.loads(plan)["stages"]] == ["long128k/main", "long128k/niah"]
+    assert cache.read_bytes() == broken
+    assert list(package.rglob("*.pyc")) == [cache]
 
 
 def test_modelarts_long_plan():

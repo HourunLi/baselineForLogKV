@@ -6,6 +6,8 @@ if [[ $# == 0 ]]; then
     echo 'Usage: bash majob.sh configs/<method>_8b.yaml [--lengths 128k] [--suites ruler] [--print-config]' >&2
     exit 2
 fi
+# Disabling writes alone still lets every rank read corrupt .pyc files from the shared checkout.
+export PYTHONPYCACHEPREFIX=/dev/null PYTHONDONTWRITEBYTECODE=1
 # Conda activation scripts may read unset variables; enable nounset afterwards.
 if [[ -z "${BASELINE_PYTHON:-}" ]]; then
     source /home/ma-user/anaconda3/bin/activate "${BASELINE_CONDA_ENV:-torch218}"
