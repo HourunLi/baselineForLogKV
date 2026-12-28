@@ -6,6 +6,30 @@ set -eo pipefail
 source "$(dirname "$0")/scripts/node_pycache.sh"
 cd "$(dirname "$0")"
 set -u
+first3_usage() {
+    echo "Usage: bash lla_first3.sh [socket|ib-no-ece|ib-no-runtime-connect]" >&2
+    exit 2
+}
+if [[ ${1:-} == --worker ]]; then
+    [[ $# == 2 ]] || first3_usage
+    mode=$2
+else
+    [[ $# -le 1 ]] || first3_usage
+    mode=${1-socket}
+fi
+case "$mode" in
+    socket) export NCCL_IB_DISABLE=1 NCCL_NET=Socket ;;
+    ib-no-ece|ib-no-runtime-connect)
+        export NCCL_IB_DISABLE=0 NCCL_NET=IB NCCL_IB_TIMEOUT=20 NCCL_NET_GDR_LEVEL=2
+        export NCCL_DEBUG_SUBSYS=${NCCL_DEBUG_SUBSYS:-INIT,NET,ENV}
+        if [[ $mode == ib-no-ece ]]; then
+            export NCCL_IB_ECE_ENABLE=0 NCCL_RUNTIME_CONNECT=1
+        else
+            export NCCL_IB_ECE_ENABLE=1 NCCL_RUNTIME_CONNECT=0
+        fi
+        ;;
+    *) first3_usage ;;
+esac
 py=${LLA_TRAIN_PYTHON:-python}
 if [[ -z ${LLA_TRAIN_PYTHON:-} && -d /home/ma-user/anaconda3 ]]; then
     py=/home/ma-user/anaconda3/envs/torch218/bin/python
@@ -17,7 +41,6 @@ export PATH="/usr/local/cuda-12.8/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda-12.8/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 export NCCL_NVLS_ENABLE=0 NCCL_NET_PLUGIN=none NCCL_MIN_NCHANNELS=4
-export NCCL_IB_DISABLE=1 NCCL_NET=Socket
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 export NCCL_DEBUG=${NCCL_DEBUG:-INFO} NCCL_DEBUG_SUBSYS=${NCCL_DEBUG_SUBSYS:-INIT,NET}
 export TORCH_NCCL_TRACE_BUFFER_SIZE=2048 TORCH_NCCL_DUMP_ON_TIMEOUT=1 PYTHONFAULTHANDLER=1
@@ -33,14 +56,15 @@ if [[ ${1:-} != --worker ]]; then
     fi
     exec "$py" -m torch.distributed.run --nnodes "$nodes" --nproc_per_node "$gpus" \
         --node_rank "${VC_TASK_INDEX:-${NODE_RANK:-0}}" --master_addr "$host" --master_port "${MASTER_PORT:-6000}" \
-        --no-python bash "$PWD/lla_first3.sh" --worker
+        --no-python bash "$PWD/lla_first3.sh" --worker "$mode"
 fi
 
-exec "$py" -u - <<'PY'
+exec "$py" -u - "$mode" <<'PY'
 import faulthandler
 import gc
 import os
 import socket
+import sys
 from datetime import timedelta
 from pathlib import Path
 
@@ -127,17 +151,33 @@ def run_three(cfg, base, cache, device, group, *, formal=True):
 
 
 if __name__ == "__main__":
-    ib, net = os.getenv("NCCL_IB_DISABLE"), os.getenv("NCCL_NET")
+    mode = sys.argv[1]
+    nccl = torch.cuda.nccl.version()
+    expected = dict(NCCL_NET_PLUGIN="none", NCCL_NVLS_ENABLE="0", NCCL_MIN_NCHANNELS="4")
+    if mode == "socket":
+        expected.update(NCCL_IB_DISABLE="1", NCCL_NET="Socket")
+    else:
+        ece, runtime = {"ib-no-ece": ("0", "1"), "ib-no-runtime-connect": ("1", "0")}[mode]
+        expected.update(NCCL_IB_DISABLE="0", NCCL_NET="IB", NCCL_IB_TIMEOUT="20", NCCL_NET_GDR_LEVEL="2",
+                        NCCL_IB_ECE_ENABLE=ece, NCCL_RUNTIME_CONNECT=runtime)
+    switches = ("NCCL_IB_DISABLE", "NCCL_NET", "NCCL_IB_ECE_ENABLE", "NCCL_RUNTIME_CONNECT", "NCCL_CUMEM_ENABLE")
+    settings = " ".join(f"{key}={os.getenv(key, 'unset')}" for key in switches)
     print(f"[first3 {socket.gethostname()} rank={os.environ['RANK']}/{os.environ['WORLD_SIZE']}] "
-          f"start world={os.environ['WORLD_SIZE']} NCCL_IB_DISABLE={ib} NCCL_NET={net} pid={os.getpid()}", flush=True)
-    if (ib, net) != ("1", "Socket"):
-        raise RuntimeError("lla_first3 requires NCCL_IB_DISABLE=1 and NCCL_NET=Socket")
+          f"start world={os.environ['WORLD_SIZE']} {settings} mode={mode} pid={os.getpid()} nccl_build={nccl}", flush=True)
+    for key, value in expected.items():
+        if os.getenv(key) != value:
+            raise RuntimeError(f"{mode} requires {key}={value}")
+    if mode != "socket" and nccl[:2] < (2, 23):
+        raise RuntimeError("The IB comparison requires PyTorch built with NCCL >= 2.23 for NCCL_IB_ECE_ENABLE")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     timeout = timedelta(minutes=15)
     dist.init_process_group("nccl", timeout=timeout)
     try:
         group = dist.new_group(backend="gloo", timeout=timeout)
         with train._preflight_step("config", group):
+            reference = train.primary_value((mode, nccl), group)
+            if (mode, nccl) != reference:
+                raise ValueError(f"mode/NCCL build version mismatch: rank 0 {reference}, local {(mode, nccl)}")
             cfg = yaml.safe_load(Path("configs/lla_8b_v2_train.yaml").read_text())
             train.budget.verify_v2_recipe(cfg)
             base = Path(os.getenv("LLA_QWEN_BASE") or cfg["base"])
