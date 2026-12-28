@@ -43,6 +43,10 @@ bash majob.sh configs/lla_8b_v2_3.yaml
 
 ### A800 训练资源核查
 
+V2 训练用 Gloo 在 CPU 上交换预检信息。各节点需能通过 TCP 互通。先核对 ProLong、底模、运行环境和断点，再选择 GPU。教师权重从 safetensors 按分片逐张量移到目标卡。FSDP 训练继续使用 NCCL，训练启动器设置 `NCCL_IB_TIMEOUT=20`，每进程的 OpenMP 和 BLAS 线程数为 1。原训练命令、数据选块和全局 batch 不变。
+
+每个节点的本地 rank 0 打印 `[preflight]`。先对照各节点最后完成的阶段和最早报错的 rank。`peak_rss_bytes` 是单进程历史峰值。系统支持时还会显示当前进程 `rss_bytes`、容器用量 `memory.current`、上限 `memory.max` 和累计 `oom_kill`。比较同一作业中计数的增量。只看 NCCL 重试或 watchdog 超时无法判定内存不足。单独运行 `--preflight` 只检查本地输入，不测试跨节点通信或实际模型加载。
+
 正式命令自动打印每阶段首步、每 10 步及末步的统计。`global_tok_s` 是本次启动以来该阶段的全局训练输入吞吐，含数据读取及期间的断点写入。`peak_allocated` 和 `peak_reserved` 分别是各 rank 中最大的阶段 CUDA 张量峰值与分配器保留峰值。`local_peak_rss` 是打印日志的 rank 0 进程历史峰值，`max_rank_peak_rss` 是最大单进程历史峰值，整节点用量另看 ModelArts。`[saved]` 和 `[export]` 记录落盘后的峰值。阶段验证结束时的快照写入 `training.json`。
 
 以下为 PyTorch 路径在 `eb42af7` 相对 `36f1a3c` 的本地估计，未包含 Triton 临时张量。单层数据来自 PyTorch 2.11 FakeTensor 与 MemTracker，在 8B 形状下追踪 BF16 自动混合精度前反向。统计没有覆盖 CUDA 工作区、通信、分配器碎片及完整模型，不能据此保证整卡不会 OOM。
@@ -57,7 +61,7 @@ bash majob.sh configs/lla_8b_v2_3.yaml
 - 32K CPT 的参数、梯度及两份 AdamW 矩按 FP32 全分片估算，8、16、32 卡每卡约 16.53、8.27、4.13 GiB。36 层 BF16 残差输入约 9 GiB。不同组件的峰值时刻不同，以上数据不宜直接相加。
 - 对齐只读共享教师的 BF16 存储，进入全参数训练时转成学生独立的 FP32 主权重。恢复 CPT 仍校验原始底模，省去每个 rank 加载教师。教师使用 PyTorch 融合 SDPA，禁用可能展开 32K 全矩阵的 math 后端。
 - 32K 递归按 2,048 token 分组重算中间量，保持跨组状态与梯度连续。词表投影分块次序和 FP32 梯度累积不变。两处优化只用于一阶训练。重算会增加部分计算量，整机速度以作业日志为准。
-- 支持从 `36f1a3c`、`eb42af7` 同配方断点恢复，仍校验原始源码指纹、底模、ProLong 选块、依赖版本和卡数。不要在同一目录同时运行两个训练作业。
+- 支持从 `36f1a3c`、`eb42af7`、`12fc039` 和 `00747ab` 同配方断点恢复，仍校验原始源码指纹、底模、ProLong 选块、依赖版本和卡数。不要在同一目录同时运行两个训练作业。
 
 ### V2 在 A800 上的 Triton 路径
 

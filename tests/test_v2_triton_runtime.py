@@ -35,15 +35,17 @@ def test_rank_consensus_and_required_backend(monkeypatch):
     assert runtime.prepare(device) == "torch" and not runtime.enabled(device)
     monkeypatch.setattr(runtime.dist, "is_initialized", lambda: True)
     monkeypatch.setattr(runtime.dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(runtime.dist, "get_world_size", lambda: 2)
-    def gather(out, value):
+    control = object()
+    monkeypatch.setattr(runtime.dist, "get_world_size", lambda group: 2)
+    def gather(out, value, *, group):
+        assert group is control
         out[:] = [value, "RuntimeError: failed on rank 1"]
     monkeypatch.setattr(runtime.dist, "all_gather_object", gather)
     monkeypatch.setenv("LLA_TRITON", "auto")
-    assert runtime.prepare(device) == "torch" and not runtime.enabled(device)
+    assert runtime.prepare(device, group=control) == "torch" and not runtime.enabled(device)
     monkeypatch.setenv("LLA_TRITON", "1")
     with pytest.raises(RuntimeError, match="failed on rank 1"):
-        runtime.prepare(device)
+        runtime.prepare(device, group=control)
 
 
 def _device():

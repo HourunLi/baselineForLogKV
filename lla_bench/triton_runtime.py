@@ -60,7 +60,7 @@ def check(device, *, heads=32, groups=8):
                     _compare(b.states[level], a.states[level], f"state {level}")
 
 
-def prepare(device):
+def prepare(device, *, group=None):
     """All workers use one backend. Never retry an in-flight mutable cache operation."""
     device = torch.device(device)
     mode = os.getenv("LLA_TRITON", "auto")
@@ -86,8 +86,8 @@ def prepare(device):
             status = f"{type(exc).__name__}: {exc}"
     results = [status]
     if dist.is_initialized():
-        results = [None] * dist.get_world_size()
-        dist.all_gather_object(results, status)
+        results = [None] * dist.get_world_size(group)
+        dist.all_gather_object(results, status, group=group)
     if status.startswith("triton-") and len(set(results)) == 1:
         _active.add(device)
         message = f"{status} SM80 self-check passed (forward/backward, prefill, decode)"

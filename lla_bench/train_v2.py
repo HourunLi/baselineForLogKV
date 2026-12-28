@@ -8,6 +8,7 @@ import os
 import resource
 import sys
 import time
+from contextlib import contextmanager
 from datetime import timedelta
 from importlib.metadata import version
 from pathlib import Path
@@ -25,10 +26,63 @@ from .student import base_identity, convert, export_checkpoint, file_hash, load_
 from .train_student import distill_backward, runtime_report
 
 
-def primary_value(value):
+def _peak_rss_bytes():
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+
+
+def _log_preflight(rank, stage, status, started):
+    if int(os.getenv("LOCAL_RANK", 0)) != 0:
+        return
+    memory = [f"peak_rss_bytes={_peak_rss_bytes()}"]
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                memory.append(f"rss_bytes={int(line.split()[1]) * 1024}")
+                break
+    except OSError:
+        pass
+    for name in ("memory.current", "memory.max", "memory.events"):
+        try:
+            value = (Path("/sys/fs/cgroup") / name).read_text().strip()
+        except OSError:
+            continue
+        if name == "memory.events":
+            memory.extend(line.replace(" ", "=") for line in value.splitlines() if line.startswith("oom_kill "))
+        else:
+            memory.append(f"{name}={value}")
+    print(f"[preflight] rank={rank} {stage} {status} seconds={time.monotonic()-started:.1f} "
+          + " ".join(memory), flush=True)
+
+
+@contextmanager
+def _preflight_step(stage, group):
+    # All ranks report local failures before any worker enters the next collective.
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    started = time.monotonic()
+    log = stage in ("ProLong", "teacher_hash", "identity", "GPU", "load_teacher")
+    if log:
+        _log_preflight(rank, stage, "start", started)
+    error = None
+    try:
+        yield
+    except (Exception, SystemExit) as exc:
+        if not dist.is_initialized():
+            raise
+        error = f"rank={rank} {type(exc).__name__}: {exc}"
+    if dist.is_initialized():
+        errors = [None] * dist.get_world_size(group)
+        dist.all_gather_object(errors, error, group=group)
+        if any(errors):
+            _log_preflight(rank, stage, "failed", started)
+            raise RuntimeError(f"{stage} failed: " + " | ".join(filter(None, errors)))
+    if log:
+        _log_preflight(rank, stage, "done", started)
+
+
+def primary_value(value, group):
     if dist.is_initialized():
         obj = [value]
-        dist.broadcast_object_list(obj, src=0)
+        dist.broadcast_object_list(obj, src=0, group=group)
         return obj[0]
     return value
 
@@ -46,38 +100,44 @@ def planned_world_size():
     return int(os.getenv("WORLD_SIZE") or torch.cuda.device_count() or 1)
 
 
-def preflight(config, base, cache, world, rank, *, formal):
-    if formal:
-        budget.verify_v2_recipe(config)
-        qwen = json.loads((base / "config.json").read_text())
-        expected = dict(model_type="qwen3", rms_norm_eps=1e-6, num_hidden_layers=36, hidden_size=4096, intermediate_size=12288,
-                        num_attention_heads=32, num_key_value_heads=8, head_dim=128, vocab_size=151936)
-        if not expected.items() <= qwen.items() or qwen["max_position_embeddings"] < config["context_length"]:
-            raise ValueError(f"Expected original Qwen3-8B-Base config at {base}")
-    if world < 1 or config["validation_blocks"] % world or any(
-            s["global_batch_size"] % world for s in config["stages"].values()):
-        raise ValueError(f"world size {world} must divide each global batch and the validation split")
-    leader = int(os.getenv("LOCAL_RANK", 0)) == 0 or rank == 0
-    local = v2_data.inspect_cache(cache, config) if leader else None
-    plan = primary_value(local)
-    if local is not None and local != plan:
-        raise ValueError("inconsistent ProLong cache across nodes")
-    if rank == 0:
-        print(f"[ProLong] world={world} {cache} {json.dumps(plan)}", flush=True)
-    local_hashes = base_identity(base) if leader else None
-    hashes = primary_value(local_hashes)
-    if leader and hashes != local_hashes:
-        raise ValueError("Qwen3 teacher weights or tokenizer differ across nodes")
-    runtime = runtime_report()
-    runtime["versions"]["numpy"] = version("numpy")
-    for source in ("train_v2.py", "v2_data.py", "v2_checkpoint.py", "v2_loss.py", "litgpt/chunked_loss.py",
-                   "triton_runtime.py", "triton_local.py", "triton_scan.py", "triton_decode.py"):
-        runtime["source_sha256"][source] = file_hash(Path(__file__).parent / source)
-    identity = dict(recipe=config, world_size=world, teacher_sha256=hashes, index_sha256=plan["index_sha256"],
-                    selection_sha256=plan["selection_sha256"], source_sha256=runtime["source_sha256"],
-                    versions=runtime["versions"])
-    if primary_value(identity) != identity:
-        raise ValueError("V2 training code, recipe or environment differs across ranks")
+def preflight(config, base, cache, world, rank, *, formal, group=None):
+    with _preflight_step("ProLong", group):
+        if formal:
+            budget.verify_v2_recipe(config)
+            qwen = json.loads((base / "config.json").read_text())
+            expected = dict(model_type="qwen3", rms_norm_eps=1e-6, num_hidden_layers=36, hidden_size=4096, intermediate_size=12288,
+                            num_attention_heads=32, num_key_value_heads=8, head_dim=128, vocab_size=151936)
+            if (not expected.items() <= qwen.items() or qwen.get("quantization_config") is not None
+                    or qwen["max_position_embeddings"] < config["context_length"]):
+                raise ValueError(f"Expected original Qwen3-8B-Base config at {base}")
+        if world < 1 or config["validation_blocks"] % world or any(
+                s["global_batch_size"] % world for s in config["stages"].values()):
+            raise ValueError(f"world size {world} must divide each global batch and the validation split")
+        leader = int(os.getenv("LOCAL_RANK", 0)) == 0 or rank == 0
+        local = v2_data.inspect_cache(cache, config) if leader else None
+    plan = primary_value(local, group)
+    with _preflight_step("teacher_hash", group):
+        if leader and local != plan:
+            raise ValueError("inconsistent ProLong cache across nodes")
+        if rank == 0:
+            print(f"[ProLong] world={world} {cache} {json.dumps(plan)}", flush=True)
+        local_hashes = base_identity(base) if leader else None
+    hashes = primary_value(local_hashes, group)
+    with _preflight_step("runtime", group):
+        if leader and hashes != local_hashes:
+            raise ValueError("Qwen3 teacher weights or tokenizer differ across nodes")
+        runtime = runtime_report()
+        runtime["versions"]["numpy"] = version("numpy")
+        for source in ("train_v2.py", "v2_data.py", "v2_checkpoint.py", "v2_loss.py", "litgpt/chunked_loss.py",
+                       "triton_runtime.py", "triton_local.py", "triton_scan.py", "triton_decode.py"):
+            runtime["source_sha256"][source] = file_hash(Path(__file__).parent / source)
+        identity = dict(recipe=config, world_size=world, teacher_sha256=hashes, index_sha256=plan["index_sha256"],
+                        selection_sha256=plan["selection_sha256"], source_sha256=runtime["source_sha256"],
+                        versions=runtime["versions"])
+    with _preflight_step("identity", group):
+        settings = identity, os.getenv("LLA_TRITON", "auto")
+        if primary_value(settings, group) != settings:
+            raise ValueError("V2 training code, recipe or environment differs across ranks")
     return plan, identity, runtime
 
 
@@ -183,7 +243,7 @@ def validate(name, spec, model, teacher, config, cache, rank, world, device):
 
 def resources(device):
     # ru_maxrss is a process lifetime high-water mark. CUDA stats reset per stage.
-    host = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    host = _peak_rss_bytes()
     values = {"max_rank_peak_rss_bytes": host}
     if device.type == "cuda":
         values.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
@@ -254,40 +314,48 @@ def train_stage(root, config, cache, model, teacher, name, device, rank, world, 
     return generation
 
 
-def run(config, base, cache, root, device, *, formal=True):
+def run(config, base, cache, root, device, *, formal=True, group=None):
     world, rank = (dist.get_world_size(), dist.get_rank()) if dist.is_initialized() else (1, 0)
-    plan, identity, runtime = preflight(config, base, cache, world, rank, formal=formal)
+    plan, identity, runtime = preflight(config, base, cache, world, rank, formal=formal, group=group)
     if world > 1:
-        check_shared_root(root, rank, world)
+        with _preflight_step("shared_root", group):
+            check_shared_root(root, rank, world, group=group)
+    with _preflight_step("latest", group):
+        latest = v2_checkpoint.latest(root, identity) if rank == 0 else None
+    generation, folder, progress = primary_value(latest, group)
+    with _preflight_step("output", group):
+        output, marker = root / "cpt", root / "EXPORTING"
+        snapshot_id = progress["identity"] if progress and "cpt" in progress["training_stages"] else identity
+        stamp = hashlib.sha256(json.dumps(snapshot_id, sort_keys=True).encode()).hexdigest()
+        retry = (progress is not None and "cpt" in progress["training_stages"] and marker.is_file()
+                 and marker.read_text() == f"{stamp}:{generation}" and not (output / "training.json").exists())
+        if output.exists() and not retry:
+            raise FileExistsError(f"V2 output exists, refusing to overwrite: {output}")
+        if progress:
+            runtime["resume"] = dict(stage=progress["stage"], step=progress["step"], generation=generation,
+                                     source_sha256=progress["identity"]["source_sha256"])
+        records = progress["training_stages"] if progress else {}
+        names = list(config["stages"])
+        start = names.index(progress["stage"]) if progress else 0
     if device.type == "cuda":
-        total_bytes = torch.cuda.get_device_properties(device).total_memory
-        # Even with full sharding, FP32 parameters, gradients and Adam moments
-        # must fit before accounting for activations and temporary all-gathers.
-        if formal and 8_876_197_248 * 16 >= total_bytes * world:
-            raise ValueError("Insufficient aggregate GPU memory for V2 FP32 AdamW states and gradients")
+        with _preflight_step("GPU", group):
+            torch.cuda.set_device(device)
+            if not torch.cuda.is_bf16_supported():
+                raise RuntimeError("V2 requires BF16 CUDA workers")
+            total_bytes = torch.cuda.get_device_properties(device).total_memory
+            # Even with full sharding, FP32 parameters, gradients and Adam moments
+            # must fit before accounting for activations and temporary all-gathers.
+            if formal and 8_876_197_248 * 16 >= total_bytes * world:
+                raise ValueError("Insufficient aggregate GPU memory for V2 FP32 AdamW states and gradients")
+            runtime["gpu"] = torch.cuda.get_device_name(device)
         from .triton_runtime import prepare
-        runtime["attention_backend"] = prepare(device)
-        runtime["gpu"] = torch.cuda.get_device_name(device)
-    generation, folder, progress = primary_value(v2_checkpoint.latest(root, identity) if rank == 0 else None)
-    output, marker = root / "cpt", root / "EXPORTING"
-    snapshot_id = progress["identity"] if progress and "cpt" in progress["training_stages"] else identity
-    stamp = hashlib.sha256(json.dumps(snapshot_id, sort_keys=True).encode()).hexdigest()
-    retry = (progress is not None and "cpt" in progress["training_stages"] and marker.is_file()
-             and marker.read_text() == f"{stamp}:{generation}" and not (output / "training.json").exists())
-    if output.exists() and not retry:
-        raise FileExistsError(f"V2 output exists, refusing to overwrite: {output}")
-    if progress:
-        runtime["resume"] = dict(stage=progress["stage"], step=progress["step"], generation=generation,
-                                 source_sha256=progress["identity"]["source_sha256"])
-    records = progress["training_stages"] if progress else {}
-    names = list(config["stages"])
-    start = names.index(progress["stage"]) if progress else 0
+        with _preflight_step("attention", group):
+            runtime["attention_backend"] = prepare(device, group=group)
     torch.manual_seed(config["seed"])
     teacher = None
     if "kd" not in records:
-        teacher = load_teacher(base).to(device)
-        if device.type == "cpu":
-            teacher.float()
+        with _preflight_step("load_teacher", group):
+            teacher = load_teacher(base, device=device) if device.type == "cuda" else load_teacher(base).float()
     if names[start].startswith("align"):
         student = convert(teacher, config["context_length"], v2=True, borrow_frozen=True).requires_grad_(False)
     else:
@@ -342,34 +410,42 @@ def main():
     mode.add_argument("--print-config", action="store_true")
     mode.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
-    config = yaml.safe_load(args.config.read_text())
-    budget.verify_v2_recipe(config)
-    base = Path(os.getenv("LLA_QWEN_BASE") or config["base"])
-    root = Path(os.getenv("LLA_V2_ROOT") or config["output_root"])
-    data = Path(os.getenv("LLA_PROLONG_CACHE_ROOT") or os.getenv("LLA_PROLONG_DATA") or config["prolong"])
+    if args.print_config or args.preflight:
+        launch(args)
+        return
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    timeout = timedelta(hours=2)
+    dist.init_process_group("nccl", timeout=timeout)
+    try:
+        group = dist.new_group(backend="gloo", timeout=timeout)
+        launch(args, device, group)
+    finally:
+        dist.destroy_process_group()
+
+
+def launch(args, device=None, group=None):
+    with _preflight_step("config", group):
+        config = yaml.safe_load(args.config.read_text())
+        budget.verify_v2_recipe(config)
+        base = Path(os.getenv("LLA_QWEN_BASE") or config["base"])
+        root = Path(os.getenv("LLA_V2_ROOT") or config["output_root"])
+        data = Path(os.getenv("LLA_PROLONG_CACHE_ROOT") or os.getenv("LLA_PROLONG_DATA") or config["prolong"])
+        if not args.print_config:
+            cache = data / prolong.cache_name(base, config["context_length"])
     if args.print_config:
         tokens = sum(s["window"] * s["steps"] * s["global_batch_size"] for s in config["stages"].values())
         print(json.dumps(dict(config, base=str(base), output_root=str(root), prolong=str(data),
                               total_input_tokens=tokens, minimum_blocks=tokens // config["context_length"]
                               + config["validation_blocks"]), indent=2))
         return
-    cache = data / prolong.cache_name(base, config["context_length"])
     if args.preflight:
         preflight(config, base, cache, planned_world_size(), 0, formal=True)
         print("[V2] data and base preflight passed", flush=True)
         return
-    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-    torch.cuda.set_device(device)
-    if not torch.cuda.is_bf16_supported():
-        raise RuntimeError("V2 requires BF16 CUDA workers")
-    dist.init_process_group("nccl", timeout=timedelta(hours=2), device_id=device)
-    try:
-        # Qwen3 teacher attention at 32K cannot materialize a dense FP32
-        # [1,32,32768,32768] score tensor (128 GiB) on an A800.
-        torch.backends.cuda.enable_math_sdp(False)
-        run(config, base, cache, root, device)
-    finally:
-        dist.destroy_process_group()
+    # Qwen3 teacher attention at 32K cannot materialize a dense FP32
+    # [1,32,32768,32768] score tensor (128 GiB) on an A800.
+    torch.backends.cuda.enable_math_sdp(False)
+    run(config, base, cache, root, device, group=group)
 
 
 if __name__ == "__main__":

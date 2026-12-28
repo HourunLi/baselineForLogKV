@@ -79,7 +79,7 @@ def inspect_cache(cache: Path, config: dict) -> dict:
     report, _, _, chunks, _ = _plan(cache, config)
     for c in chunks:
         # Verify the record count and both outer offsets without reading the payload.
-        with (cache / c["filename"]).open("rb") as shard:
+        with (cache / c["filename"]).open("rb", buffering=0) as shard:
             header = 4 * (c["chunk_size"] + 2)
             first = shard.read(8)
             shard.seek(header - 4)

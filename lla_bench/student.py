@@ -21,14 +21,61 @@ def file_hash(path):
 
 
 def base_identity(folder):
-    index = folder / "model.safetensors.index.json"
-    files = sorted(set(json.loads(index.read_text())["weight_map"].values())) if index.exists() else ["model.safetensors"]
+    _, files = _teacher_files(folder)
     files += ["config.json", "tokenizer.json", "tokenizer_config.json"]
     return {name: file_hash(folder / name) for name in files}
 
 
-def load_teacher(folder):
+def _unique_index(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key in Qwen3 tensor index")
+    return result
+
+
+def _teacher_files(folder):
+    index = folder / "model.safetensors.index.json"
+    if not index.exists():
+        return None, ["model.safetensors"]
+    mapping = json.loads(index.read_text(), object_pairs_hook=_unique_index)["weight_map"]
+    if not mapping or any(not name or Path(name).name != name for name in mapping.values()):
+        raise ValueError("invalid Qwen3 shard name or empty tensor index")
+    return mapping, sorted(set(mapping.values()))
+
+
+def _teacher_on_device(folder, device):
+    from safetensors import safe_open
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    from transformers.integrations.accelerate import init_empty_weights
+    from transformers.modeling_utils import no_init_weights
+
+    cfg = Qwen3Config.from_pretrained(folder, local_files_only=True, torch_dtype=torch.bfloat16,
+                                      attn_implementation="sdpa")
+    if getattr(cfg, "quantization_config", None) is not None:
+        raise ValueError("V2 requires an unquantized Qwen3 teacher")
+    # Keep non-persistent RoPE buffers initialized on CPU, as in from_pretrained.
+    with no_init_weights(), init_empty_weights():
+        model = Qwen3ForCausalLM(cfg)
+    mapping, shards = _teacher_files(folder)
+    state = {}
+    for shard in shards:
+        with safe_open(folder / shard, framework="pt") as tensors:
+            if mapping is not None and set(tensors.keys()) != {k for k, v in mapping.items() if v == shard}:
+                raise ValueError(f"inconsistent tensor index for {shard}")
+            for name in tensors.keys():
+                tensor = tensors.get_tensor(name)
+                if tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+                    raise ValueError(f"unsupported Qwen3 teacher dtype {tensor.dtype} for {name}")
+                state[name] = tensor.to(device=device, dtype=torch.bfloat16)
+    model.load_state_dict(state, strict=True, assign=True)
+    return model.to(device)
+
+
+def load_teacher(folder, *, device=None):
     from transformers import Qwen3ForCausalLM
+
+    if device is not None:
+        return _teacher_on_device(Path(folder), device).eval().requires_grad_(False)
 
     model, info = Qwen3ForCausalLM.from_pretrained(
         folder, local_files_only=True, torch_dtype=torch.bfloat16,

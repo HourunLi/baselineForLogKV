@@ -27,10 +27,10 @@ def remaining_stages(root, cpt_steps=None):
     return ("convert", "prepare", "probe", "distill", "cpt", "eval")
 
 
-def check_shared_root(root, rank, nodes):
+def check_shared_root(root, rank, nodes, *, group=None):
     # Checking an existing directory cannot distinguish identical node-local copies.
     token = [uuid.uuid4().hex if rank == 0 else None]
-    dist.broadcast_object_list(token, src=0)
+    dist.broadcast_object_list(token, src=0, group=group)
     marker = root / (".visibility-" + token[0])
     error = None
     if rank == 0:
@@ -39,14 +39,14 @@ def check_shared_root(root, rank, nodes):
             marker.write_text(token[0])
         except OSError as exc:
             error = str(exc)
-    dist.barrier()
+    dist.barrier(group=group)
     try:
         if marker.read_text() != token[0]:
             error = f"unexpected marker contents in {root}"
     except OSError as exc:
         error = error or str(exc)
     errors = [None] * nodes
-    dist.all_gather_object(errors, error)
+    dist.all_gather_object(errors, error, group=group)
     if rank == 0 and marker.exists():
         marker.unlink()
     if any(errors):
