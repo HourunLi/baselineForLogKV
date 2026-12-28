@@ -15,6 +15,7 @@ def preview(*args):
     assert proc.returncode == 0, proc.stderr
     plan = json.loads(proc.stdout)
     assert plan["weight_role"] == "base" and plan["checkpoint"] == plan["tokenizer"]
+    assert plan["reference_config"]["protocol"] == "query_agnostic"
     return plan["stages"]
 
 
@@ -26,6 +27,9 @@ def test_main_and_long():
     assert len(rows) == 12
     combined = preview()
     assert combined == main + rows
+    for row in combined:
+        assert row["suffix_reserve"] == (1024 if row["folder"].endswith("niah") else 4352)
+        assert row["suffix_reserve"] < row["kv_capacity_per_layer"]
     assert len({row["folder"] for row in combined}) == len(combined)
     assert preview("--suites", "ruler") == [row for row in rows if row["folder"].endswith("/niah")]
     for level, label in enumerate(("32k", "64k", "128k", "256k", "512k", "1m")):
@@ -49,14 +53,13 @@ def test_main_and_long():
     assert preview("--lengths", "128k") == [r for r in rows if r["folder"].startswith("long128k/")]
 
 
-@torch.inference_mode()
-def test_qwen3_gqa_prefill_continuation_and_reset(tmp_path, monkeypatch):
+def tiny_lm(tmp_path, monkeypatch):
     from dataclasses import asdict
     from tokenizers import Tokenizer, models, pre_tokenizers
     from kvbench._vendor.niahlogkv import eval as ev
     from kvbench._vendor.niahlogkv.litgpt.model import GPT
     from kvbench._vendor.niahlogkv.litgpt.config import Config
-    from kvbench.adapter import install_backend, snapshot
+    from kvbench.adapter import install_backend
 
     torch.manual_seed(42)
     cfg = Config(name="tiny-qwen3", block_size=512, vocab_size=64, padded_vocab_size=64,
@@ -74,13 +77,21 @@ def test_qwen3_gqa_prefill_continuation_and_reset(tmp_path, monkeypatch):
         dict(bos_token="<bos>", eos_token="<eos>", add_bos_token=False, tokenizer_class="Fast")))
     monkeypatch.setattr(ev, "LogKVLM", ev.LogKVLM)
     monkeypatch.setattr(ev, "cache_compression_snapshot", ev.cache_compression_snapshot)
-    budget = 5 * (192 * 512 + (256 if NAME == "CascadingKV" else 0))
-    install_backend(ev, dict(kv_budget_bytes=budget, kv_capacity_per_layer=192, turn_reserve=32), {})
+    budget = 5 * 192 * 512
+    install_backend(ev, dict(kv_budget_bytes=budget, kv_capacity_per_layer=192, turn_reserve=32, suffix_reserve=64), {})
     lm = ev.LogKVLM(str(tmp_path), device="cpu", tokenizer_dir=str(tmp_path), config_overrides={"block_size": 512},
                      log_kv_B=8, log_kv_recent_size=16, log_kv_prefill_block=32, log_kv_second_order_scale=0.)
     for key, weight in original.state_dict().items():
         assert torch.equal(lm.model.state_dict()[key], weight.bfloat16())
-    original.bfloat16()
+    return lm, original.bfloat16(), budget
+
+
+@torch.inference_mode()
+def test_qwen3_gqa_prefill_continuation_and_reset(tmp_path, monkeypatch):
+    from kvbench._vendor.niahlogkv import eval as ev
+    from kvbench.adapter import snapshot
+
+    lm, original, budget = tiny_lm(tmp_path, monkeypatch)
     tokens = torch.randint(3, 64, (267,))
     lm._set_eval_cache()
     # Entire causal prefill, prior to any eviction. Also exercise nonzero starting offsets inside a layer.
@@ -96,7 +107,17 @@ def test_qwen3_gqa_prefill_continuation_and_reset(tmp_path, monkeypatch):
     assert output.shape == (1, 2, 64)
     if NAME != "TurboQuant":
         torch.testing.assert_close(output.float(), original(tokens[None, :60])[:, -2:].float(), rtol=.04, atol=.045)
+    # Splitting a short prompt must match an explicit two-stage forward.
     lm._set_eval_cache()
+    lm.suffix_tokens = 2
+    split = lm._forward(tokens[:60], 0, 58)
+    torch.testing.assert_close(split, output, rtol=0, atol=0)
+    short = snapshot(lm.model, 60)
+    assert short["document_tokens"] == short["prefill_kept"] == 58
+    assert short["first_compressed_read"] == (58 if NAME == "TurboQuant" else None)
+
+    lm._set_eval_cache()
+    lm.suffix_tokens = 0
     scores = lm.score_forward(tokens, 260)
     assert scores.shape == (1, 8, 64) and scores.isfinite().all()
     point = snapshot(lm.model, 267)
@@ -104,38 +125,74 @@ def test_qwen3_gqa_prefill_continuation_and_reset(tmp_path, monkeypatch):
     if NAME == "TurboQuant":
         assert point["retained_slots"] == 267 * 5
         assert point["persistent_cache_bytes"] == 4 * 512 * 267 + 272 * 134
-    elif NAME == "BalanceKV":
-        assert point["retained_slots"] == 5 * (64 + (260 - 64) // 4 + 7)
-        assert point["persistent_cache_bytes"] == point["retained_slots"] * 512
     else:
         assert point["retained_slots"] == 192 * 5
         assert point["persistent_cache_bytes"] == budget
     assert point["replay_tokens"] > 260
-    assert point["first_compressed_read"] == (249 if NAME == "CascadingKV" else 260)
+    assert point["first_compressed_read"] == 260
     lm.report_budget([point])
     assert lm.cache_budget["persistent_cache_bytes"] == point["persistent_cache_bytes"]
     lm._reset_eval_cache()
     assert all(b.attn.method_cache.processed_tokens == 0 for b in lm.model.transformer.h)
 
-    # Compare the original full score path to the optimized single-label call, including a shared option.
-    ctx, answer = tokens[:260].tolist(), int(tokens[260])
+    # The shared label path skips the final input but scores the same post-compression question row.
+    ctx, answer = tokens[:265].tolist(), int(tokens[265])
+    lm.suffix_tokens = 5
     lm._set_eval_cache()
-    ref = lm.score_forward(tokens[:261], 260)[0, 0].float().log_softmax(-1)
-    old_logits = ref[[answer, (answer + 1) % 64]]
+    ref = lm.score_forward(tokens[:266], 265)[0, 0].float().log_softmax(-1)
+    expected_scores = ref[[answer, (answer + 1) % 64]]
     lm._reset_eval_cache()
     actual = lm._score_tokens(ctx, [answer], choices=[answer, (answer + 1) % 64])
-    torch.testing.assert_close(torch.tensor([v for v, _ in actual]), old_logits, rtol=0, atol=0)
+    torch.testing.assert_close(torch.tensor([v for v, _ in actual]), expected_scores, rtol=0, atol=0)
     rec = lm.compression_metrics[-1]
-    assert rec["processed_tokens"] == 260
+    assert rec["processed_tokens"] == 265 and rec["appended_tokens"] == 5
+    assert rec["first_compressed_read"] == rec["document_tokens"] == 260
     assert rec["replay_tokens"] == point["replay_tokens"]
     assert lm.ppl_metrics[-1]["forwarded_tokens"] == 0
     assert lm.ppl_metrics[-2]["forwarded_tokens"] == rec["processed_tokens"]
     coverage = ev._compression_coverage([dict(rec, task="choice")])["choice"]
-    assert coverage["compressed_history"] == int(NAME == "CascadingKV")
-    assert coverage["full_prefill_only"] == int(NAME != "CascadingKV")
+    assert coverage["compressed_history"] == 1 and coverage["full_prefill_only"] == 0
     # A read on the unscored final input alone is not evidence of compression quality.
-    last = dict(rec, task="choice", first_compressed_read=260)
+    last = dict(rec, task="choice", first_compressed_read=265, processed_tokens=266)
     assert ev._compression_coverage([last])["choice"]["compressed_history"] == 0
+
+
+@torch.inference_mode()
+def test_question_swap_keeps_document_cache(tmp_path, monkeypatch):
+    from kvbench.adapter import snapshot
+
+    lm = tiny_lm(tmp_path, monkeypatch)[0]
+    doc = torch.randint(3, 64, (260,))
+    saved = None
+    for prefix, suffix in ((0, 3), (0, 11), (7, 5)):
+        lm._set_eval_cache()
+        lm.prefix_tokens, lm.suffix_tokens = prefix, suffix
+        tokens = torch.cat((torch.full((prefix,), 19), doc, torch.full((suffix,), suffix)))
+        prediction = lm._forward(tokens, 0, len(tokens) - 1)
+        assert prediction.shape == (1, 1, 64) and prediction.isfinite().all()
+        record = snapshot(lm.model, len(tokens))
+        assert record["document_tokens"] == len(doc)
+        assert record["document_slots"] == 5 * (192 - 64)
+        assert record["first_compressed_read"] == len(doc) + prefix
+        frozen = []
+        for block in lm.model.transformer.h:
+            cache = block.attn.method_cache
+            frozen.extend(t[:, :, :cache.prefill_kept].clone() for t in (cache.k, cache.v))
+        if saved is None:
+            saved, first_prediction = frozen, prediction
+        else:
+            assert all(torch.equal(a, b) for a, b in zip(saved, frozen, strict=True))
+            assert not torch.equal(prediction, first_prediction)
+
+
+@torch.inference_mode()
+def test_question_cannot_take_document_slots(tmp_path, monkeypatch):
+    import pytest
+
+    lm = tiny_lm(tmp_path, monkeypatch)[0]
+    lm.suffix_tokens = 64
+    with pytest.raises(ValueError, match="reserved"):
+        lm._score_tokens([3] * 300, [5])
 
 
 def test_job_local_checkpoint_identity(tmp_path, monkeypatch):

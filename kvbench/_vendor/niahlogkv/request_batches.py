@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from sys import getsizeof
 
+from kvbench.boundary import encode
+
 
 @dataclass
 class Job:
@@ -12,6 +14,9 @@ class Job:
     cost: int
     count: int = 1
     sample_id: str | None = None
+    suffix_tokens: int = 0
+    boundary: str = "continuation"
+    prefix_tokens: int = 0
 
 
 def encode_prompt(tokenizer, prompt, separator):
@@ -19,6 +24,16 @@ def encode_prompt(tokenizer, prompt, separator):
         return [tokenizer.encode(prompt).numpy()]
     context, *questions = prompt.split(separator)
     return [tokenizer.encode(context).numpy(), *(tokenizer.encode(q, bos=False).numpy() for q in questions)]
+
+
+def _check_room(lm, task, question, target):
+    # Fail on rank zero before sending any job whose question would be truncated.
+    required = question + target
+    if required >= lm.max_length:
+        raise ValueError(f"{task}: question and output need {required} tokens, leaving no document")
+    reserve = getattr(lm, "suffix_reserve", None)
+    if question and reserve is not None and required > reserve:
+        raise ValueError(f"{task}: question and output need {required} tokens, exceeding reserve {reserve}")
 
 
 def _jobs(lm, kind, requests):
@@ -32,9 +47,9 @@ def _jobs(lm, kind, requests):
         task = getattr(req, "task_name", None) or "unknown"
         text = req.args[0]
         if kind == "loglikelihood":
-            if i == 0 or text != previous:
-                ctx = lm.tokenizer.encode(text).numpy()
-                previous = text
+            if previous != (task, text):
+                ctx, suffix, boundary, prefix = encode(lm, req, text)
+                previous = task, text
             # As before, continuation tokenization must not introduce a second BOS.
             cont = lm.tokenizer.encode(req.args[1], bos=False).numpy()
             count = 1
@@ -51,9 +66,12 @@ def _jobs(lm, kind, requests):
                     count += 1
                 if count > 1:
                     cont = choices
-            cost = min(limit, max(len(ctx), 1) + (1 if count > 1 else len(cont)))
+            target = 1 if count > 1 else len(cont)
+            _check_room(lm, task, prefix + suffix, target)
+            cost = min(limit, max(len(ctx), 1) + target)
             size = ctx.nbytes + (4 * count if count > 1 else cont.nbytes)
-            yield Job(i, task, (ctx, cont), cost, count), size
+            yield Job(i, task, (ctx, cont), cost, count, suffix_tokens=suffix,
+                      boundary=boundary, prefix_tokens=prefix), size
             i += count
             continue
         if kind == "loglikelihood_rolling":
@@ -63,13 +81,25 @@ def _jobs(lm, kind, requests):
         else:
             args = req.args[1]
             sep = args.get("turn_separator")
-            ids = encode_prompt(lm.tokenizer, text, sep)
+            if sep:
+                ids = encode_prompt(lm.tokenizer, text, sep)
+                suffix, boundary, prefix = 0, "turn_separator", 0
+            else:
+                tokens, suffix, boundary, prefix = encode(lm, req, text)
+                ids = [tokens]
             budget = int(args.get("max_gen_toks", args.get("max_length", lm.max_gen_toks)))
+            if sep:
+                interaction = sum(len(q) + budget for q in ids[1:])
+                if interaction >= limit or interaction > getattr(lm, "turn_reserve", limit):
+                    raise ValueError(f"{task}: Turns exceed the reserved interaction budget")
+            else:
+                _check_room(lm, task, prefix + suffix, budget)
             cost = min(limit, sum(map(len, ids)) + budget * (len(ids) - 1 if sep else 1))
             # Only the LogKV query detector may need the literal text on a worker.
             prompt = text if getattr(lm, "_query_line_ends", None) is not None else None
             size = sum(part.nbytes for part in ids) + (getsizeof(prompt) if prompt else 0)
-            yield Job(i, task, (ids, args, prompt), cost), size
+            yield Job(i, task, (ids, args, prompt), cost, suffix_tokens=suffix,
+                      boundary=boundary, prefix_tokens=prefix), size
         i += 1
 
 
@@ -83,6 +113,9 @@ def _balance(jobs, world, kind):
         rank = job.index % world if sampled(job) else min(range(world), key=loads.__getitem__)
         shards[rank].append(job)
         loads[rank] += job.cost
+    # Transfer ownership to the shards. A suspended batch generator must not
+    # keep sent jobs alive after the driver releases the remote shard.
+    jobs.clear()
     for shard in shards:
         shard.sort(key=lambda job: job.index)
     return shards
@@ -95,8 +128,9 @@ def request_batches(lm, kind, requests, world):
     for job, nbytes in _jobs(lm, kind, requests):
         if jobs and (size + nbytes > world * (8 << 20) or len(jobs) >= world * 512):
             yield _balance(jobs, world, kind)
-            jobs, size = [], 0
+            size = 0
         jobs.append(job)
         size += nbytes
+        del job
     if jobs:
         yield _balance(jobs, world, kind)

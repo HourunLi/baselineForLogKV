@@ -156,8 +156,15 @@ class GPT(nn.Module):
                 raise ValueError(f"input_pos must have 1 or 2 dimensions, input_pos.shape = {input_pos.shape}")
             if input_pos.shape[-1] != T:
                 raise ValueError(f"input_pos.shape[-1] = {input_pos.shape[-1]} != {T} = idx.shape[1], must be the same")
-            cos = batched_index_select(self.cos, 0, input_pos)
-            sin = batched_index_select(self.sin, 0, input_pos)
+            # With an isolated question prefix the document always starts at RoPE position zero.
+            # Translate the full sequence equally, preserving all relative positions (including YaRN).
+            offset = getattr(self, "isolated_prefix_length", 0)
+            positions = input_pos - offset if offset else input_pos
+            indices = positions.abs() if offset else positions
+            cos = batched_index_select(self.cos, 0, indices)
+            sin = batched_index_select(self.sin, 0, indices)
+            if offset:
+                sin = torch.where((positions < 0).unsqueeze(-1), -sin, sin)
             if input_pos.dim() == 1:
                 cos = cos.unsqueeze(0)
                 sin = sin.unsqueeze(0)

@@ -32,7 +32,9 @@ def stages(args, config):
     def add(folder, tasks, overrides, lengths, limit):
         if tasks:
             rows.append(dict(folder=folder, benchmark=",".join(tasks), config_overrides=overrides,
-                             lengths=lengths, limit=limit, turn_reserve=1024, **budget_plan(overrides["block_size"])))
+                             lengths=lengths, limit=limit, turn_reserve=1024,
+                             suffix_reserve=1024 if folder.split("/")[-1] == "niah" else 4352,
+                             **budget_plan(overrides["block_size"])))
 
     # Explicit CLI selections take precedence over the YAML's combined plan.
     if args.main or (config.get("eval_main", False) and not args.lengths and not args.suites):
@@ -101,7 +103,8 @@ def run_stage(args, row, config, model, tokenizer, output):
         evaluator._configure_inference_memory(architecture, row["config_overrides"])
         tokenizer_files = {p.name: file_sha256(p) for p in Path(tokenizer).iterdir()
                            if p.is_file() and p.suffix in (".json", ".model", ".txt", ".jinja")}
-        contract = dict(protocol="niahLogKV", source_weight_sha256=digest, evaluated_model=record,
+        contract = dict(protocol="niahLogKV", query_visibility=config["protocol"],
+                        source_weight_sha256=digest, evaluated_model=record,
                         effective_model_config=asdict(architecture),
                         source_config_files={p.name: file_sha256(p) for p in [checkpoint/"model_config.yaml"]
                                              if p.is_file()}, tokenizer_files=tokenizer_files,
@@ -146,6 +149,8 @@ def main():
     config = yaml.safe_load(args.config.read_text())
     if config["method"] != NAME or config["arch_name"] != "Qwen/Qwen3-8B-Base":
         parser.error(f"Expected {NAME} on Qwen3-8B-Base")
+    if config.setdefault("protocol", "query_agnostic") != "query_agnostic":
+        parser.error("Expected the query_agnostic evaluation protocol")
     if args.suites and (args.main or TURNS_ONLY):
         parser.error("--suites is only available for full long-context methods")
     if args.long_limit is None:
@@ -157,7 +162,7 @@ def main():
     args.weight_role = "explicit" if args.model else "base"
     model = str((args.model or Path(default_checkpoint)).resolve())
     tokenizer = str((args.tokenizer or Path(config["ckpt_dir"])).resolve())
-    output = (args.output or BASELINE_ROOT / "outputs" / NAME / args.weight_role).resolve()
+    output = (args.output or BASELINE_ROOT / "outputs" / NAME / config["protocol"] / args.weight_role).resolve()
     if args.print_config:
         print(json.dumps(dict(checkpoint=model, weight_role=args.weight_role, tokenizer=tokenizer, backend=NAME,
                               reference_config=config, output=str(output), stages=rows), indent=2))

@@ -24,17 +24,17 @@ bash majob.sh configs/kvzip_8b.yaml --lengths 128k --limit 1 --output outputs/pr
 
 YAML 的 `eval_main: true` 会把主评测排在 `eval_lengths` 的六档长评之前。任一阶段失败即停止，已完成的阶段保留各自的输出。只跑六档长评可将 `eval_main` 设为 `false`，或指定 `--lengths 32k,64k,128k,256k,512k,1m`。
 
-命令末尾加 `--print-config` 可查看实际计划，无需 GPU。可用 `--lengths 128k,512k,1m` 限定档位，`--model DIR --tokenizer DIR --output DIR` 固定已有权重、分词器与输出。默认输出在 `outputs/KVzip/base` 下，指定模型时在 `outputs/KVzip/explicit` 下。可通过 `BASELINE_HF_CACHE` 选择离线缓存根，`LONG_PPL_DATA` 与 `LONG_PPL_BOOKS` 选择两个数据源。缺少注册任务资产时停止。
+命令末尾加 `--print-config` 可查看实际计划，无需 GPU。可用 `--lengths 128k,512k,1m` 限定档位，`--model DIR --tokenizer DIR --output DIR` 固定已有权重、分词器与输出。默认输出在 `outputs/KVzip/query_agnostic/base` 下，指定模型时在 `outputs/KVzip/query_agnostic/explicit` 下。可通过 `BASELINE_HF_CACHE` 选择离线缓存根，`LONG_PPL_DATA` 与 `LONG_PPL_BOOKS` 选择两个数据源。缺少注册任务资产时停止。
 
 ## 口径与预算
 
 同权重对照用 [Ulysses A6](https://github.com/HourunLi/LogKV/blob/2f81f4bc685152168db5e45f1bcfef21058ff05d/exp/qwen8b-32k/eval_ablation_a6_without_cpt.yaml)，它用原始 Base 权重运行 P3。P3 默认加载 K12 CPT，须单列权重。默认目录缺少权重或指定分词器时停止。显式传入 `--model` 才允许从训练目录解析最新 step，正式对照建议直接传导出目录。每个作业内只对权重计算一次 SHA-256，跨阶段检查文件身份。
 
-普通生成在任务提供的完整提示上预填，问题可能已经包含在内。选择题和 PPL 只在上下文上构建缓存，答案按因果顺序评分。首个目标由预填末行预测，单 token 选项不会读取压缩历史。只有 Turns 在首问未知时完成文档预填，再沿用同一缓存完成四轮。单独跑六档 Turns 可用 `--suites turns`。
-
 使用 [Ulysses P3 完整评测](https://github.com/HourunLi/LogKV/blob/37df00c50e0e1e0a1cf651f889c20cdbd7e11210/exp/qwen8b-32k/eval_ulysses_p3_full.yaml) 的窗口和任务清单。主评测长度从 1,024 到 32,768，模型窗口为 33,792。每档在标称长度外留 1,024 个位置，32K 清除 YaRN，后续按长度缩放。旧 H2O 和 ChunkKV 主评测的 32,768 窗口需先核对再合并历史分数。
 
-Turns 固定预留 1,024 个交互位置。普通生成按任务的生成上限预留，似然任务按实际目标长度预留。上下文和预留区能全部放入预算时，保留所有 KV，跳过重建，`replay_tokens` 为零。超出预算时按原规则重建、打分并淘汰。
+长评使用 `query_agnostic` 协议。沿用任务模板和分词结果，按[文档边界](kvbench/boundary.py)先处理文档，完成缓存压缩后再追加问题、选项和回答提示。LongBench v2 的四个单 token 选项共享问题末行的 logits。InfiniteBench Math.Find 的前置问题单独编码，不参与文档压缩。Turns 先缓存文档，再连续回答四轮，预留 1,024 个交互位置。PPL 和 Books 在文档缓存完成后追加最后一个条件 token，保持原评分区间。原生主评测中没有独立文档边界的任务标记为 `last_token`，只保留最后一个提示 token 用于追加，不能据此认定问题已隔离。
+
+除 Turns 外，按 H₂O 的阶段规则预留交互空间。RULER 和原生 NIAH 阶段固定预留 1,024 个位置，main 阶段预留 4,352 个位置以容纳 PPL 尾部。Turns 沿用原有的独立预留量，文档容量只扣除 1,024 个位置。文档容量等于总容量减去预留量，同一份文档的保留量不随问题长度改变。问题和目标合计超过预留量时会报错。文档能放入剩余容量时保留全部 KV，跳过重建，`replay_tokens` 为零。
 
 [预算](kvbench/budget.py) 以 P3 的 K24、P2048、逐档 B′ 为准，在保持 KV 维度的单层实例上核对注册缓存张量，排除共享 RoPE，再乘 36 层。每个 BF16 位置跨 36 层、8 个 KV 组占 147,456 字节。下表是满长输入加 1,024 个续写位置的分配推算。容量列以每层每组为单位，含续写或固定缓存容量。
 
@@ -49,7 +49,7 @@ Turns 固定预留 1,024 个交互位置。普通生成按任务的生成上限�
 
 结果 JSON 中 `comparison_contract` 记录权重文件、分词器、代码哈希和依赖，`resolved_eval` 给出任务和配置。`cache_budget` 分开记录 P3 预算与全阶段各请求实际分配的最大值，使用完整窗口作为分母。`kv_compression.samples` 保存逐请求输入 token 哈希、逻辑槽位、实分配字节及相对于实际已前向位置的压缩率。`inference_metrics` 另报各阶段耗时和 CUDA 峰值。共享模型权重、RoPE、工作区和缓存分配不能合并解读为同一个指标。
 
-结果中的 `kv_compression.coverage_by_task` 按任务汇总逻辑请求数 `requests` 和至少一次读取压缩历史的请求数 `compressed_history`。对应明细为 `kv_compression.samples[].read_compressed_history`。选择题按选项计数，共享前向的选项分别记录输入哈希。四轮 Turns 按文档计数，延迟逐轮记录。
+复核首个预测时，查看 `kv_compression.samples` 中的 `query_visibility`、`document_sha256` 和 `first_prediction_read_compressed_history`。同一文档更换问题时，在截断后的文档 token 一致的条件下，文档哈希应一致。已压缩的长文档应在首个预测前读取压缩历史。未触发压缩的短文档该标记为假。`coverage_by_task.compressed_history` 只统计至少一次读取压缩历史的请求，不能单独证明首个预测已读取。选择题按选项计数，Turns 按文档计数。新结果与旧版整段预填结果应分开统计。
 
 ## 复核
 
