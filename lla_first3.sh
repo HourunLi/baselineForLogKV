@@ -75,49 +75,16 @@ import sys
 import time
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
-from torch.distributed.fsdp import ShardingStrategy
 import yaml
 
 from lla_bench import train_v2 as train
 from lla_bench.triton_runtime import prepare
 
 
-def hybrid_groups(group):
-    world, rank = dist.get_world_size(), dist.get_rank()
-    with train._preflight_step("hybrid topology", group):
-        local = os.getenv("LOCAL_WORLD_SIZE")
-        reference = train.primary_value(local, group)
-        if not local or local != reference:
-            raise ValueError(f"LOCAL_WORLD_SIZE mismatch: rank 0 {reference}, local {local}")
-        width = int(local)
-        if width < 2 or width >= world or world % width:
-            raise ValueError(f"HYBRID_SHARD requires multiple equal nodes: world={world} LOCAL_WORLD_SIZE={width}")
-        if int(os.environ["LOCAL_RANK"]) != rank % width:
-            raise ValueError(f"LOCAL_RANK inconsistent with rank={rank} LOCAL_WORLD_SIZE={width}")
-    rows = [list(range(i, i + width)) for i in range(0, world, width)]
-    cols = [list(range(i, world, width)) for i in range(width)]
-    shard, _ = dist.new_subgroups_by_enumeration(rows)
-    replica, _ = dist.new_subgroups_by_enumeration(cols)
-    return shard, replica
-
-
-def hybrid_update(model, optimizer, cfg, spec, step, total, replicas):
-    summed = train.summed
-
-    def reduce_stats(stats):
-        if stats.shape != (2,):
-            raise ValueError("expected train.update statistics [loss, squared gradient norm]")
-        stats = summed(stats)
-        # Only the sharded gradients repeat across nodes. Loss covers distinct examples.
-        stats[1].div_(replicas)
-        return stats
-
-    with patch.object(train, "summed", reduce_stats):
-        return train.update(model, optimizer, cfg, spec, step, total)
+PROCESS_GROUP_TIMEOUT = timedelta(minutes=15)
 
 
 def run_three(cfg, base, cache, device, group, *, formal=True, mode="socket"):
@@ -131,13 +98,14 @@ def run_three(cfg, base, cache, device, group, *, formal=True, mode="socket"):
     train.preflight(cfg, base, cache, world, rank, formal=formal, group=group)
     if gpu:
         with train._preflight_step("GPU", group):
-            torch.cuda.set_device(device)
             if not torch.cuda.is_bf16_supported():
                 raise RuntimeError("V2 requires BF16 CUDA workers")
             torch.backends.cuda.enable_math_sdp(False)
         backend = prepare(device, group=group)
         mark(f"backend={backend} gpu={torch.cuda.get_device_name(device)}")
-    groups = hybrid_groups(group) if mode == "socket-hybrid" else None
+    groups = (train.shard_groups(group, require_hybrid=True, timeout=PROCESS_GROUP_TIMEOUT)
+              if mode == "socket-hybrid" else None)
+    replicas = dist.get_world_size(groups[1]) if groups else 1
     if groups:
         shard, replica = groups
         mark(f"HYBRID_SHARD shard={dist.get_process_group_ranks(shard)} "
@@ -150,12 +118,7 @@ def run_three(cfg, base, cache, device, group, *, formal=True, mode="socket"):
     student = train.convert(teacher, cfg["context_length"], v2=True, borrow_frozen=True).requires_grad_(False)
     layers = student.backbone.layers
     for layer in layers:
-        if groups:
-            layer.mixer = train.FSDP(layer.mixer.float().requires_grad_(True), device_id=device,
-                                     use_orig_params=True, limit_all_gathers=True, process_group=groups,
-                                     sharding_strategy=ShardingStrategy.HYBRID_SHARD)
-        else:
-            layer.mixer = train.wrap(layer.mixer, device, world)
+        layer.mixer = train.wrap(layer.mixer, device, world, groups)
     model = torch.nn.ModuleList([layer.mixer for layer in layers])
     gc.collect()
     if gpu:
@@ -191,10 +154,7 @@ def run_three(cfg, base, cache, device, group, *, formal=True, mode="socket"):
             mark(f"step={step} micro={micro} entering alignment")
             total += train.microstep(name, spec, model, teacher, batch.to(device), accumulation)
         mark(f"step={step} reducing loss and gradients")
-        if groups:
-            loss, norm = hybrid_update(model, optimizer, cfg, spec, step, total, dist.get_world_size(replica))
-        else:
-            loss, norm = train.update(model, optimizer, cfg, spec, step, total)
+        loss, norm = train.update(model, optimizer, cfg, spec, step, total, replicas)
         host_seconds = time.monotonic() - started
         if step == 1:
             mark("step=1 entering resource all-reduce")
@@ -240,10 +200,10 @@ if __name__ == "__main__":
     if mode not in ("socket", "socket-hybrid") and nccl[:2] < (2, 23):
         raise RuntimeError("The IB comparison requires PyTorch built with NCCL >= 2.23 for NCCL_IB_ECE_ENABLE")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-    timeout = timedelta(minutes=15)
-    dist.init_process_group("nccl", timeout=timeout)
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl", timeout=PROCESS_GROUP_TIMEOUT)
     try:
-        group = dist.new_group(backend="gloo", timeout=timeout)
+        group = dist.new_group(backend="gloo", timeout=PROCESS_GROUP_TIMEOUT)
         with train._preflight_step("config", group):
             reference = train.primary_value((mode, nccl), group)
             if (mode, nccl) != reference:

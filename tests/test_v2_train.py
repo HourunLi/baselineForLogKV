@@ -11,7 +11,7 @@ from lla_bench.model import HAttentionLM, HConfig
 from lla_bench.student import checkpoint_report
 
 
-def fixture(tmp):
+def fixture(tmp, blocks=24):
     pytest.importorskip("litdata")
     from transformers import Qwen3Config, Qwen3ForCausalLM, PreTrainedTokenizerFast
     from tokenizers import Tokenizer
@@ -30,7 +30,7 @@ def fixture(tmp):
     cache = tmp / prolong.cache_name(base, 32)
     cache.mkdir()
     writer = BinaryWriter(str(cache), chunk_size=128, item_loader=TokensLoader(block_size=33))
-    for i in range(24):
+    for i in range(blocks):
         writer.add_item(i, torch.randint(0, 32, (33,), dtype=torch.int32))
     writer.done()
     writer.merge()

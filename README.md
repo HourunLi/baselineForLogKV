@@ -4,7 +4,15 @@
 
 ## Qwen3-8B Log-Linear V2 正式训练与三档评测
 
-在 `log-linear-attention` 分支根目录提交两个独立的 ModelArts 作业，每个节点执行一次。先运行方案 B 训练。
+在 `log-linear-attention` 分支根目录运行。建议在同一套 4 节点 × 8 张 A800 资源上分别提交 smoke 和正式训练作业，每个节点执行同一条命令一次。
+
+先检查五阶段的训练资源。
+
+```bash
+bash majob.sh configs/lla_8b_v2_train.yaml --smoke
+```
+
+Smoke 从原始底模开始，按正式配方和完整 ProLong 选块计划，依次在 `align4k`、`align16k`、`align32k`、`kd`、`cpt` 各执行一次完整的优化器更新。阶段间传递更新后的参数，保留全局 batch、梯度累积和原学习率计划的首步。不读取正式断点，不运行验证集，不保存或导出。看到 `[smoke] PASS 5 stages` 后，单独提交方案 B 正式训练。
 
 ```bash
 bash majob.sh configs/lla_8b_v2_train.yaml
@@ -16,7 +24,7 @@ bash majob.sh configs/lla_8b_v2_train.yaml
 bash majob.sh configs/lla_8b_v2_3.yaml
 ```
 
-两条命令沿用 torch218、原有离线路径与数据，均支持追加 `--print-config` 预览。训练命令追加 `--preflight` 可只检查输入文件和容量，正式训练会自动执行这一步。评测命令追加 `--preflight` 可预检评测权重和离线环境。原版 825M 和旧 8B 入口独立保留。
+所有命令沿用 torch218、原有离线路径与数据。正式训练与评测命令均支持追加 `--print-config` 预览。训练命令追加 `--preflight` 可只检查输入文件和容量，正式训练和 smoke 都会自动执行这一步。评测命令追加 `--preflight` 可预检评测权重和离线环境。原版 825M 和旧 8B 入口独立保留。
 
 ### 训练配方
 
@@ -35,7 +43,7 @@ bash majob.sh configs/lla_8b_v2_3.yaml
 
 ### 输入、断点和费用
 
-- 训练全局 batch 为 32，单卡 microbatch 为 1，按总卡数自动累积。建议 16 或 32 张 A800 80GB。总卡数必须整除 32，恢复时卡数与原作业一致。尚无 8B 在 A800 的实测峰值。
+- 训练全局 batch 为 32，单卡 microbatch 为 1，按总卡数自动累积。总卡数必须整除 32。多机时每个节点使用相同卡数且至少 2 卡，新断点恢复时保留原卡数和分片拓扑。
 - 根据原始 Qwen tokenizer 内容哈希，在 `/home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/data` 下选择 `litdata_<哈希>_ctx32768`。沿用 `LLA_QWEN_BASE`、`LLA_PROLONG_DATA` 或优先的 `LLA_PROLONG_CACHE_ROOT`。只读使用现有缓存，不重建分片。逐片核对实际尺寸、头部、索引，按每片 `dim // 32769` 求和，不拼尾块。该检查不扫描全部正文，也不判断原始文档内容重复。
 - 固定种子 42 无放回分配训练块，再留 128 个不相交的验证块。最少 150,656 块，短窗口在同一块内依次切分。各 rank 按步数和全局序列位置直接读自己的块。语料不足、分片缺失或不完整都会在加载模型前停止。验证 token 不计入训练量。
 - 默认共享目录为 `/home/ma-user/work/bucket-pangu-green/lihourun/baselineForLogKV/checkpoints/qwen8b-hattention-v2`。两条命令均可用 `LLA_V2_ROOT` 指向同一专用目录。不要并发写同一目录。每 800 步及阶段末轮换保存两份分片断点，阶段内保留 AdamW，阶段结束后只需恢复模型。按两份完整断点加导出权重估算约 215 GiB，建议至少预留 250 GiB。中断后重提训练命令，校验代码、依赖、底模、数据计划、卡数与配方后恢复最近的完整断点。最终导出中断可凭同一断点和导出标志重试，拒绝覆盖已发布的权重。
@@ -43,7 +51,13 @@ bash majob.sh configs/lla_8b_v2_3.yaml
 
 ### A800 训练资源核查
 
-V2 训练用 Gloo 在 CPU 上交换预检信息。各节点需能通过 TCP 互通。先核对 ProLong、底模、运行环境和断点，再选择 GPU。教师权重从 safetensors 按分片逐张量移到目标卡。FSDP 训练继续使用 NCCL，训练启动器设置 `NCCL_IB_TIMEOUT=20`，每进程的 OpenMP 和 BLAS 线程数为 1。原训练命令、数据选块和全局 batch 不变。
+V2 正式训练和 smoke 强制 `NCCL_IB_DISABLE=1`、`NCCL_NET=Socket`、`NCCL_NET_PLUGIN=none`。Gloo 用于 CPU 预检与 smoke 统计，各节点需能通过 TCP 互通。每进程的 OpenMP 和 BLAS 线程数为 1。教师权重从 safetensors 按分片逐张量移到目标卡。
+
+多机使用 `HYBRID_SHARD`。4 × 8 时，节点内 8 卡分片，4 个节点上相同本地序号的卡同步梯度。全局范数只计一份梯度，全局损失仍计入全部样本。仅含全局 rank 0 的分片组写入断点，恢复时各组读取同一份快照。单机多卡沿用 `FULL_SHARD`。日志中的 `[V2]` 和 `[FSDP]` 显示设置和分组。
+
+Smoke 每阶段在 rank 0 打印一条 `[smoke] stage=...`。同步 CUDA 后按最慢 rank 的 `max_rank_seconds` 计算 `global_tok_s`。计时从读取批次到参数更新完成，含首步编译和优化器状态初始化，不含模型加载和重新包装。五个首步的速度仅供诊断，长期吞吐看正式训练日志。
+
+每阶段的 `max_rank_peak_allocated` 和 `max_rank_peak_reserved` 分别为各卡中最大的张量与分配器保留显存峰值。KD 峰值还覆盖转为全参数训练时的重新包装。`rank0_rss` 和 `max_rank_rss` 给出步末进程内存，`peak_rss` 为进程启动以来的历史峰值。`rank0_cgroup_current` 和 `max_rank_cgroup_current` 分别为 rank 0 所在容器的当前用量及所有可读容器用量的最大值，不可读时显示 `n/a`。
 
 每个节点的本地 rank 0 打印 `[preflight]`。先对照各节点最后完成的阶段和最早报错的 rank。`peak_rss_bytes` 是单进程历史峰值。系统支持时还会显示当前进程 `rss_bytes`、容器用量 `memory.current`、上限 `memory.max` 和累计 `oom_kill`。比较同一作业中计数的增量。只看 NCCL 重试或 watchdog 超时无法判定内存不足。单独运行 `--preflight` 只检查本地输入，不测试跨节点通信或实际模型加载。
 
@@ -58,10 +72,10 @@ V2 训练用 Gloo 在 CPU 上交换预检信息。各节点需能通过 TCP 互�
 | CPT 单个解码层的前反向峰值 | 22.18 GiB | 13.98 GiB |
 | rank 0 导出时的权重暂存 | 33.07 GiB | 单分片最大 1.86 GiB，另加序列化开销 |
 
-- 32K CPT 的参数、梯度及两份 AdamW 矩按 FP32 全分片估算，8、16、32 卡每卡约 16.53、8.27、4.13 GiB。36 层 BF16 残差输入约 9 GiB。不同组件的峰值时刻不同，以上数据不宜直接相加。
+- 32K CPT 的参数、梯度及两份 AdamW 矩按 FP32 估算，4 × 8 混合分片按节点内 8 卡分摊，每卡约 16.53 GiB。原 32 卡全分片对应约 4.13 GiB。36 层 BF16 残差输入约 9 GiB。各项峰值时刻不同，不能据此直接推算整卡峰值。
 - 对齐只读共享教师的 BF16 存储，进入全参数训练时转成学生独立的 FP32 主权重。恢复 CPT 仍校验原始底模，省去每个 rank 加载教师。教师使用 PyTorch 融合 SDPA，禁用可能展开 32K 全矩阵的 math 后端。
 - 32K 递归按 2,048 token 分组重算中间量，保持跨组状态与梯度连续。词表投影分块次序和 FP32 梯度累积不变。两处优化只用于一阶训练。重算会增加部分计算量，整机速度以作业日志为准。
-- 支持从 `36f1a3c`、`eb42af7`、`12fc039` 和 `00747ab` 同配方断点恢复，仍校验原始源码指纹、底模、ProLong 选块、依赖版本和卡数。不要在同一目录同时运行两个训练作业。
+- 可按原卡数从 `36f1a3c`、`eb42af7`、`12fc039`、`00747ab` 和 `c03f2e8` 的同配方全分片断点恢复。仍校验原始源码指纹、底模、ProLong 选块、依赖版本和卡数。新断点还校验分片拓扑。不要在同一目录同时运行两个训练作业。
 
 ### V2 在 A800 上的 Triton 路径
 

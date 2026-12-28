@@ -123,3 +123,54 @@ def test_local_lanes_match_litdata_and_reuse_files(tmp_path, monkeypatch):
     expected = (positions // 16 * 1000 + positions % 16 * 9)[:, None] + torch.arange(9)
     assert torch.equal(data, expected)
     assert 2 <= len(opened) <= 3 and all(f.closed for f in opened)
+
+
+def test_checkpoint_reclaims_only_retired_shards_before_write(tmp_path, monkeypatch):
+    slot = tmp_path / "resume-1"
+    state = slot / "state"
+    other = tmp_path / "resume-0" / "state"
+    for directory in (state, other):
+        directory.mkdir(parents=True)
+        (directory.parent / "DONE").write_text("1")
+        for i in range(4):
+            (directory / f"__{i}_0.distcp").write_bytes(b"x" * 64)
+    (state / "__0_1.distcp").touch()
+    keep = ["__2_0.distcp.bak", "__02_0.distcp", "other.distcp", "__3_a.distcp"]
+    for name in keep:
+        (state / name).touch()
+    (state / "__4_0.distcp").symlink_to(other / "__0_0.distcp")
+
+    def write(*args, **kwargs):
+        assert not (slot / "DONE").exists()
+        assert {p.name for p in state.iterdir()} == {*keep, "__0_0.distcp", "__1_0.distcp", "__4_0.distcp"}
+        for i in range(2):
+            (state / f"__{i}_0.distcp").write_bytes(b"y" * 128)
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(dist, "get_process_group_ranks", lambda group: [0, 1])
+    monkeypatch.setattr(v2_checkpoint.dcp, "save", write)
+    v2_checkpoint.save(tmp_path, 3, torch.nn.Linear(2, 2), None, dict(stage="kd", training_stages={"kd": {}}),
+                       shard_group=object())
+    assert (slot / "DONE").read_text() == "3"
+    assert sum(p.stat().st_size for p in state.iterdir() if not p.is_symlink()) == 256
+    assert (other.parent / "DONE").read_text() == "1"
+    assert all((other / f"__{i}_0.distcp").read_bytes() == b"x" * 64 for i in range(4))
+
+
+@pytest.mark.parametrize("link_slot", [True, False])
+def test_checkpoint_rejects_linked_slot_or_state(tmp_path, link_slot):
+    other = tmp_path / "resume-0"
+    (other / "state").mkdir(parents=True)
+    (other / "DONE").write_text("2")
+    shard = other / "state" / "__3_0.distcp"
+    shard.write_bytes(b"keep")
+    slot = tmp_path / "resume-1"
+    if link_slot:
+        slot.symlink_to(other)
+    else:
+        slot.mkdir()
+        (slot / "state").symlink_to(other / "state")
+    with pytest.raises(ValueError, match="symlink"):
+        v2_checkpoint.save(tmp_path, 3, torch.nn.Linear(2, 2), None, dict(stage="kd", training_stages={"kd": {}}))
+    assert shard.read_bytes() == b"keep"
+    assert (other / "DONE").read_text() == "2"

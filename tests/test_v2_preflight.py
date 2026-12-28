@@ -11,20 +11,23 @@ import torch.distributed as dist
 from lla_bench import train_v2
 
 
-def test_modelarts_launcher(tmp_path):
+@pytest.mark.parametrize("extra", [[], ["--smoke"]])
+def test_modelarts_launcher(tmp_path, extra):
     python = tmp_path / "probe"
     python.write_text(
         '#!/bin/bash\n'
-        'echo "$NCCL_IB_TIMEOUT $OMP_NUM_THREADS $MKL_NUM_THREADS $OPENBLAS_NUM_THREADS $NUMEXPR_NUM_THREADS"\n'
+        'echo "$NCCL_IB_DISABLE $NCCL_NET $NCCL_NET_PLUGIN $NCCL_IB_TIMEOUT $OMP_NUM_THREADS $MKL_NUM_THREADS $OPENBLAS_NUM_THREADS $NUMEXPR_NUM_THREADS"\n'
         'echo "$@"\n'
     )
     python.chmod(0o755)
     env = dict(os.environ, LLA_TRAIN_PYTHON=str(python), GPUS_PER_NODE="8", MA_NUM_HOSTS="4",
-               MA_VJ_NAME="", MASTER_ADDR="test-master", NCCL_IB_TIMEOUT="22", OPENBLAS_NUM_THREADS="16")
+               MA_VJ_NAME="", MASTER_ADDR="test-master", NCCL_IB_TIMEOUT="22", OPENBLAS_NUM_THREADS="16",
+               NCCL_IB_DISABLE="0", NCCL_NET="IB", NCCL_NET_PLUGIN="external")
     config = "configs/lla_8b_v2_train.yaml"
-    limits, args = subprocess.check_output(["bash", "majob.sh", config], env=env, text=True).splitlines()
-    assert limits == "20 1 1 1 1"
-    assert "--nproc_per_node 8 --nnodes 4" in args and args.endswith(f"-m lla_bench.train_v2 --config {config}")
+    limits, args = subprocess.check_output(["bash", "majob.sh", config, *extra], env=env, text=True).splitlines()
+    assert limits == "1 Socket none 20 1 1 1 1"
+    assert "--nproc_per_node 8 --nnodes 4" in args
+    assert args.endswith(" ".join(["-m", "lla_bench.train_v2", "--config", config, *extra]))
 
 
 def _worker(rank, tmp):
@@ -49,6 +52,12 @@ def _worker(rank, tmp):
                 train_v2.preflight(*args, formal=False, group=group)
             inspect.side_effect = None
             os.environ["LOCAL_RANK"] = str(rank)
+            with patch.dict(os.environ, LOCAL_WORLD_SIZE="2"):
+                with pytest.raises(RuntimeError, match="smoke mode"):
+                    train_v2.shard_groups(group, smoke=bool(rank))
+            with patch.dict(os.environ, LOCAL_WORLD_SIZE=str(2 - rank)):
+                with pytest.raises(RuntimeError, match="LOCAL_WORLD_SIZE"):
+                    train_v2.shard_groups(group)
             with patch.dict(os.environ, LLA_TRITON=str(rank)):
                 with pytest.raises(RuntimeError, match="rank=1 .*environment differs"):
                     train_v2.preflight(*args, formal=False, group=group)

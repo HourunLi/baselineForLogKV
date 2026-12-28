@@ -17,13 +17,16 @@ import torch
 import torch.distributed as dist
 import yaml
 from torch.distributed.elastic.multiprocessing.errors import record
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, ShardingStrategy
 
 from . import budget, prolong, v2_checkpoint, v2_data
 from .model import HAttentionLM, Mixer
 from .pipeline import check_shared_root
 from .student import base_identity, convert, export_checkpoint, file_hash, load_teacher, student_config
 from .train_student import distill_backward, runtime_report
+
+
+PROCESS_GROUP_TIMEOUT = timedelta(hours=2)
 
 
 def _peak_rss_bytes():
@@ -141,14 +144,44 @@ def preflight(config, base, cache, world, rank, *, formal, group=None):
     return plan, identity, runtime
 
 
-def wrap(module, device, world):
+def shard_groups(group, *, smoke=False, require_hybrid=False, timeout=PROCESS_GROUP_TIMEOUT):
+    world, rank = (dist.get_world_size(), dist.get_rank()) if dist.is_initialized() else (1, 0)
+    with _preflight_step("FSDP topology", group):
+        local = os.getenv("LOCAL_WORLD_SIZE")
+        settings = smoke, local
+        if primary_value(settings, group) != settings:
+            raise ValueError("smoke mode or LOCAL_WORLD_SIZE differs across ranks")
+        # CPU tests also launch process groups directly without torchrun.
+        if local is None and not require_hybrid and "RANK" not in os.environ:
+            return None
+        if not local:
+            raise ValueError("LOCAL_WORLD_SIZE required for torchrun")
+        width = int(local)
+        if width < 1 or world % width or (width == 1 and world > 1) or (require_hybrid and width == world):
+            raise ValueError(f"invalid FSDP topology: world={world} LOCAL_WORLD_SIZE={width}")
+        if "GROUP_RANK" in os.environ and int(os.environ["GROUP_RANK"]) != rank // width:
+            raise ValueError(f"GROUP_RANK inconsistent with rank={rank} LOCAL_WORLD_SIZE={width}")
+        if int(os.environ["LOCAL_RANK"]) != rank % width:
+            raise ValueError(f"LOCAL_RANK inconsistent with rank={rank} LOCAL_WORLD_SIZE={width}")
+    if width == world:
+        return None
+    rows = [list(range(i, i + width)) for i in range(0, world, width)]
+    cols = [list(range(i, world, width)) for i in range(width)]
+    shard, _ = dist.new_subgroups_by_enumeration(rows, timeout=timeout)
+    replica, _ = dist.new_subgroups_by_enumeration(cols, timeout=timeout)
+    return shard, replica
+
+
+def wrap(module, device, world, groups=None):
     module.float().requires_grad_(True)
     if world == 1:
         return module
-    return FSDP(module, device_id=device, use_orig_params=True, limit_all_gathers=True)
+    strategy = ShardingStrategy.HYBRID_SHARD if groups else ShardingStrategy.FULL_SHARD
+    return FSDP(module, device_id=device, use_orig_params=True, limit_all_gathers=True,
+                sharding_strategy=strategy, process_group=groups)
 
 
-def wrap_student(student, device, world):
+def wrap_student(student, device, world, groups=None):
     # Alignment mixers were independent FSDP roots. Re-materialize one at a time
     # before wrapping full decoder blocks for end-to-end training.
     restoring = student.lm_head.weight.is_meta
@@ -166,12 +199,12 @@ def wrap_student(student, device, world):
                 mixer.load_state_dict({k: v.detach().clone() for k, v in layer.mixer.module.state_dict().items()},
                                       assign=True)
             layer.mixer = mixer
-        student.backbone.layers[i] = wrap(layer, device, world)
+        student.backbone.layers[i] = wrap(layer, device, world, groups)
     # Keep the two vocabulary matrices out of the long-lived root flat parameter.
     # The head can release its full gradient before the first block is recomputed.
-    student.backbone.embeddings = wrap(student.backbone.embeddings, device, world)
-    student.lm_head = wrap(student.lm_head, device, world)
-    return wrap(student, device, world)
+    student.backbone.embeddings = wrap(student.backbone.embeddings, device, world, groups)
+    student.lm_head = wrap(student.lm_head, device, world, groups)
+    return wrap(student, device, world, groups)
 
 
 def build_optimizer(model, config, alignment, device):
@@ -185,7 +218,7 @@ def build_optimizer(model, config, alignment, device):
                               for (rate, decay), params in groups.items()], fused=device.type == "cuda")
 
 
-def update(model, optimizer, config, spec, step, total):
+def update(model, optimizer, config, spec, step, total, replicas=1):
     warmup = spec["warmup_steps"]
     if step <= warmup:
         factor = step / warmup
@@ -199,6 +232,9 @@ def update(model, optimizer, config, spec, step, total):
     # One collective and host synchronization for the loss and global norm.
     squared = torch.stack(torch._foreach_norm(grads)).square().sum()
     stats = summed(torch.stack((total, squared)))
+    if replicas > 1:
+        # Gradient shards repeat across nodes. Loss covers distinct examples.
+        stats[1].div_(replicas)
     stats[1].sqrt_()
     global_loss, norm = stats.tolist()
     if not math.isfinite(global_loss) or not math.isfinite(norm):
@@ -261,20 +297,25 @@ def memory_line(peaks):
 
 
 def train_stage(root, config, cache, model, teacher, name, device, rank, world, identity,
-                records, generation, folder, progress):
+                records, generation, folder, progress, *, groups=None, smoke=False, group=None):
     spec = config["stages"][name]
     size, window, steps = spec["global_batch_size"], spec["window"], spec["steps"]
     accumulation = size // world
     optimizer = build_optimizer(model, config, name.startswith("align"), device)
+    checkpoint_args = dict(shard_group=groups[0]) if groups else {}
+    replicas = dist.get_world_size(groups[1]) if groups else 1
     start, elapsed = 0, 0.0
     if progress is not None:
         start, elapsed = progress["step"], progress["seconds"]
-        v2_checkpoint.restore(folder, model, None if start == steps else optimizer)
+        v2_checkpoint.restore(folder, model, None if start == steps else optimizer, **checkpoint_args)
         if rank == 0:
             print(f"[resume] {name} step={start}/{steps} from {folder}", flush=True)
         if start == steps:
             return generation
     model.train()
+    if smoke:
+        from . import v2_smoke
+        started = v2_smoke.start(device, group)
     batches = v2_data.batches(cache, config, name, rank, world, start_step=start)
     t0 = time.monotonic()
     for step in range(start + 1, steps + 1):
@@ -284,7 +325,10 @@ def train_stage(root, config, cache, model, teacher, name, device, rank, world, 
             if batch.shape != (1, window + 1):
                 raise ValueError(f"bad {name} sample: {batch.shape}")
             total += microstep(name, spec, model, teacher, batch.to(device), accumulation)
-        loss, norm = update(model, optimizer, config, spec, step, total)
+        loss, norm = update(model, optimizer, config, spec, step, total, replicas)
+        if smoke:
+            v2_smoke.finish(started, device, group, name, spec, loss, norm)
+            return generation
         if step == start + 1 or step % 10 == 0 or step == steps:
             peaks = resources(device)
             if rank == 0:
@@ -306,7 +350,7 @@ def train_stage(root, config, cache, model, teacher, name, device, rank, world, 
             generation += 1
             saved_at = time.monotonic()
             v2_checkpoint.save(root, generation, model, optimizer, dict(identity=identity, step=step, stage=name,
-                               seconds=elapsed + saved_at - t0, training_stages=records))
+                               seconds=elapsed + saved_at - t0, training_stages=records), **checkpoint_args)
             peaks = resources(device)
             if rank == 0:
                 print(f"[saved] {name} step={step} seconds={time.monotonic()-saved_at:.1f} "
@@ -314,39 +358,51 @@ def train_stage(root, config, cache, model, teacher, name, device, rank, world, 
     return generation
 
 
-def run(config, base, cache, root, device, *, formal=True, group=None):
+def run(config, base, cache, root, device, *, formal=True, group=None, smoke=False):
     world, rank = (dist.get_world_size(), dist.get_rank()) if dist.is_initialized() else (1, 0)
     plan, identity, runtime = preflight(config, base, cache, world, rank, formal=formal, group=group)
-    if world > 1:
-        with _preflight_step("shared_root", group):
-            check_shared_root(root, rank, world, group=group)
-    with _preflight_step("latest", group):
-        latest = v2_checkpoint.latest(root, identity) if rank == 0 else None
-    generation, folder, progress = primary_value(latest, group)
-    with _preflight_step("output", group):
-        output, marker = root / "cpt", root / "EXPORTING"
-        snapshot_id = progress["identity"] if progress and "cpt" in progress["training_stages"] else identity
-        stamp = hashlib.sha256(json.dumps(snapshot_id, sort_keys=True).encode()).hexdigest()
-        retry = (progress is not None and "cpt" in progress["training_stages"] and marker.is_file()
-                 and marker.read_text() == f"{stamp}:{generation}" and not (output / "training.json").exists())
-        if output.exists() and not retry:
-            raise FileExistsError(f"V2 output exists, refusing to overwrite: {output}")
-        if progress:
-            runtime["resume"] = dict(stage=progress["stage"], step=progress["step"], generation=generation,
-                                     source_sha256=progress["identity"]["source_sha256"])
-        records = progress["training_stages"] if progress else {}
-        names = list(config["stages"])
-        start = names.index(progress["stage"]) if progress else 0
+    groups = shard_groups(group, smoke=smoke)
+    width = dist.get_world_size(groups[0]) if groups else world
+    topology = dict(strategy="HYBRID_SHARD" if groups else "FULL_SHARD", shard_size=width, replica_size=world // width)
+    identity["fsdp"] = runtime["fsdp"] = topology
+    runtime["nccl"] = {key: os.getenv(key) for key in ("NCCL_IB_DISABLE", "NCCL_NET", "NCCL_NET_PLUGIN")}
+    if groups:
+        print(f"[FSDP] rank={rank} HYBRID_SHARD shard={dist.get_process_group_ranks(groups[0])} "
+              f"replicate={dist.get_process_group_ranks(groups[1])}", flush=True)
+    if rank == 0:
+        print(f"[V2] smoke={smoke} fsdp={topology} nccl={runtime['nccl']}", flush=True)
+    if smoke:
+        generation, folder, progress = 0, None, None
+    else:
+        if world > 1:
+            with _preflight_step("shared_root", group):
+                check_shared_root(root, rank, world, group=group)
+        with _preflight_step("latest", group):
+            latest = v2_checkpoint.latest(root, identity) if rank == 0 else None
+        generation, folder, progress = primary_value(latest, group)
+        with _preflight_step("output", group):
+            output, marker = root / "cpt", root / "EXPORTING"
+            snapshot_id = progress["identity"] if progress and "cpt" in progress["training_stages"] else identity
+            stamp = hashlib.sha256(json.dumps(snapshot_id, sort_keys=True).encode()).hexdigest()
+            retry = (progress is not None and "cpt" in progress["training_stages"] and marker.is_file()
+                     and marker.read_text() == f"{stamp}:{generation}" and not (output / "training.json").exists())
+            if output.exists() and not retry:
+                raise FileExistsError(f"V2 output exists, refusing to overwrite: {output}")
+            if progress:
+                runtime["resume"] = dict(stage=progress["stage"], step=progress["step"], generation=generation,
+                                         source_sha256=progress["identity"]["source_sha256"])
+    records = progress["training_stages"] if progress else {}
+    names = list(config["stages"])
+    start = names.index(progress["stage"]) if progress else 0
     if device.type == "cuda":
         with _preflight_step("GPU", group):
-            torch.cuda.set_device(device)
             if not torch.cuda.is_bf16_supported():
                 raise RuntimeError("V2 requires BF16 CUDA workers")
             total_bytes = torch.cuda.get_device_properties(device).total_memory
-            # Even with full sharding, FP32 parameters, gradients and Adam moments
+            # Within one shard group, FP32 parameters, gradients and Adam moments
             # must fit before accounting for activations and temporary all-gathers.
-            if formal and 8_876_197_248 * 16 >= total_bytes * world:
-                raise ValueError("Insufficient aggregate GPU memory for V2 FP32 AdamW states and gradients")
+            if formal and 8_876_197_248 * 16 >= total_bytes * width:
+                raise ValueError("Insufficient GPU memory per shard group for V2 FP32 AdamW states and gradients")
             runtime["gpu"] = torch.cuda.get_device_name(device)
         from .triton_runtime import prepare
         with _preflight_step("attention", group):
@@ -369,21 +425,32 @@ def run(config, base, cache, root, device, *, formal=True, group=None):
     model = None
     if names[start].startswith("align"):
         for layer in student.backbone.layers:
-            layer.mixer = wrap(layer.mixer, device, world)
+            layer.mixer = wrap(layer.mixer, device, world, groups)
         model = torch.nn.ModuleList([layer.mixer for layer in student.backbone.layers])
     for name in names[start:]:
+        if smoke and rank == 0:
+            print(f"[smoke] starting {name} window={config['stages'][name]['window']}", flush=True)
+        include_rewrap = smoke and name == "kd"
+        if include_rewrap and device.type == "cuda":
+            # Include the alignment-to-KD rewrap in the smoke stage peak.
+            torch.cuda.reset_peak_memory_stats(device)
         if name == "cpt":
             teacher = None
         if not name.startswith("align") and (model is None or isinstance(model, torch.nn.ModuleList)):
             model = None
-            model = wrap_student(student, device, world)
+            model = wrap_student(student, device, world, groups)
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats(device)
+            if not include_rewrap:
+                torch.cuda.reset_peak_memory_stats(device)
         generation = train_stage(root, config, cache, model, teacher, name, device, rank, world, identity,
-                                 records, generation, folder, progress)
+                                 records, generation, folder, progress, groups=groups, smoke=smoke, group=group)
         progress = None
+    if smoke:
+        if rank == 0:
+            print(f"[smoke] PASS {len(names)} stages: {' '.join(names)}", flush=True)
+        return
     report = dict(version=2, stage="cpt", actual_steps=records["cpt"]["steps"], recipe=config,
                   teacher_path=str(base), teacher_sha256=identity["teacher_sha256"], world_size=world,
                   training_stages=records, data_plan=plan, cache=str(cache), runtime=runtime,
@@ -409,15 +476,17 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--print-config", action="store_true")
     mode.add_argument("--preflight", action="store_true")
+    mode.add_argument("--smoke", action="store_true", help="Run one full update per stage without reading or writing snapshots")
     args = parser.parse_args()
     if args.print_config or args.preflight:
         launch(args)
         return
+    os.environ.update(NCCL_IB_DISABLE="1", NCCL_NET="Socket", NCCL_NET_PLUGIN="none")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-    timeout = timedelta(hours=2)
-    dist.init_process_group("nccl", timeout=timeout)
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl", timeout=PROCESS_GROUP_TIMEOUT)
     try:
-        group = dist.new_group(backend="gloo", timeout=timeout)
+        group = dist.new_group(backend="gloo", timeout=PROCESS_GROUP_TIMEOUT)
         launch(args, device, group)
     finally:
         dist.destroy_process_group()
@@ -445,7 +514,7 @@ def launch(args, device=None, group=None):
     # Qwen3 teacher attention at 32K cannot materialize a dense FP32
     # [1,32,32768,32768] score tensor (128 GiB) on an A800.
     torch.backends.cuda.enable_math_sdp(False)
-    run(config, base, cache, root, device, group=group)
+    run(config, base, cache, root, device, group=group, smoke=args.smoke)
 
 
 if __name__ == "__main__":

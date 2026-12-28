@@ -18,8 +18,9 @@ module=lla_bench.train_student
 if [[ ${1:-} == v2 ]]; then
     shift
     module=lla_bench.train_v2
-    # ModelArts recommends an IB timeout exponent of 18–20. Keep the watchdog enabled.
-    export NCCL_NVLS_ENABLE=0 NCCL_NET_PLUGIN=none NCCL_IB_TIMEOUT=20 NCCL_NET_GDR_LEVEL=2 NCCL_MIN_NCHANNELS=4
+    # Match the working ModelArts Socket probe even if the job inherited IB settings.
+    export NCCL_IB_DISABLE=1 NCCL_NET=Socket NCCL_NET_PLUGIN=none
+    export NCCL_NVLS_ENABLE=0 NCCL_IB_TIMEOUT=20 NCCL_MIN_NCHANNELS=4
     export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
     for arg in "$@"; do
         if [[ $arg == --print-config || $arg == --preflight || $arg == --help ]]; then
