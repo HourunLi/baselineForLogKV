@@ -7,7 +7,7 @@ source "$(dirname "$0")/scripts/node_pycache.sh"
 cd "$(dirname "$0")"
 set -u
 first3_usage() {
-    echo "Usage: bash lla_first3.sh [socket|ib-no-ece|ib-no-runtime-connect|ib-no-ro-no-runtime|ib-no-gdr]" >&2
+    echo "Usage: bash lla_first3.sh [socket|socket-hybrid|ib-no-ece|ib-no-runtime-connect|ib-no-ro-no-runtime|ib-no-gdr]" >&2
     exit 2
 }
 if [[ ${1:-} == --worker ]]; then
@@ -18,7 +18,7 @@ else
     mode=${1-socket}
 fi
 case "$mode" in
-    socket) export NCCL_IB_DISABLE=1 NCCL_NET=Socket ;;
+    socket|socket-hybrid) export NCCL_IB_DISABLE=1 NCCL_NET=Socket ;;
     ib-no-ece|ib-no-runtime-connect|ib-no-ro-no-runtime|ib-no-gdr)
         export NCCL_IB_DISABLE=0 NCCL_NET=IB NCCL_IB_TIMEOUT=20 NCCL_NET_GDR_LEVEL=2
         export NCCL_DEBUG_SUBSYS=${NCCL_DEBUG_SUBSYS:-INIT,NET,ENV}
@@ -72,18 +72,55 @@ import os
 import resource
 import socket
 import sys
+import time
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+from torch.distributed.fsdp import ShardingStrategy
 import yaml
 
 from lla_bench import train_v2 as train
 from lla_bench.triton_runtime import prepare
 
 
-def run_three(cfg, base, cache, device, group, *, formal=True):
+def hybrid_groups(group):
+    world, rank = dist.get_world_size(), dist.get_rank()
+    with train._preflight_step("hybrid topology", group):
+        local = os.getenv("LOCAL_WORLD_SIZE")
+        reference = train.primary_value(local, group)
+        if not local or local != reference:
+            raise ValueError(f"LOCAL_WORLD_SIZE mismatch: rank 0 {reference}, local {local}")
+        width = int(local)
+        if width < 2 or width >= world or world % width:
+            raise ValueError(f"HYBRID_SHARD requires multiple equal nodes: world={world} LOCAL_WORLD_SIZE={width}")
+        if int(os.environ["LOCAL_RANK"]) != rank % width:
+            raise ValueError(f"LOCAL_RANK inconsistent with rank={rank} LOCAL_WORLD_SIZE={width}")
+    rows = [list(range(i, i + width)) for i in range(0, world, width)]
+    cols = [list(range(i, world, width)) for i in range(width)]
+    shard, _ = dist.new_subgroups_by_enumeration(rows)
+    replica, _ = dist.new_subgroups_by_enumeration(cols)
+    return shard, replica
+
+
+def hybrid_update(model, optimizer, cfg, spec, step, total, replicas):
+    summed = train.summed
+
+    def reduce_stats(stats):
+        if stats.shape != (2,):
+            raise ValueError("expected train.update statistics [loss, squared gradient norm]")
+        stats = summed(stats)
+        # Only the sharded gradients repeat across nodes. Loss covers distinct examples.
+        stats[1].div_(replicas)
+        return stats
+
+    with patch.object(train, "summed", reduce_stats):
+        return train.update(model, optimizer, cfg, spec, step, total)
+
+
+def run_three(cfg, base, cache, device, group, *, formal=True, mode="socket"):
     rank, world = (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
     gpu = device.type == "cuda"
     tag = f"[first3 {socket.gethostname()} rank={rank}/{world}]"
@@ -100,6 +137,11 @@ def run_three(cfg, base, cache, device, group, *, formal=True):
             torch.backends.cuda.enable_math_sdp(False)
         backend = prepare(device, group=group)
         mark(f"backend={backend} gpu={torch.cuda.get_device_name(device)}")
+    groups = hybrid_groups(group) if mode == "socket-hybrid" else None
+    if groups:
+        shard, replica = groups
+        mark(f"HYBRID_SHARD shard={dist.get_process_group_ranks(shard)} "
+             f"replicate={dist.get_process_group_ranks(replica)}")
     torch.manual_seed(cfg["seed"])
     with train._preflight_step("load_teacher", group):
         teacher = train.load_teacher(base, device=device) if gpu else train.load_teacher(base).float()
@@ -108,7 +150,12 @@ def run_three(cfg, base, cache, device, group, *, formal=True):
     student = train.convert(teacher, cfg["context_length"], v2=True, borrow_frozen=True).requires_grad_(False)
     layers = student.backbone.layers
     for layer in layers:
-        layer.mixer = train.wrap(layer.mixer, device, world)
+        if groups:
+            layer.mixer = train.FSDP(layer.mixer.float().requires_grad_(True), device_id=device,
+                                     use_orig_params=True, limit_all_gathers=True, process_group=groups,
+                                     sharding_strategy=ShardingStrategy.HYBRID_SHARD)
+        else:
+            layer.mixer = train.wrap(layer.mixer, device, world)
     model = torch.nn.ModuleList([layer.mixer for layer in layers])
     gc.collect()
     if gpu:
@@ -134,6 +181,7 @@ def run_three(cfg, base, cache, device, group, *, formal=True):
     optimizer.register_step_pre_hook(lambda *args: mark(f"step={step} entering AdamW"))
     mark(f"layers={len(model)} window={spec['window']} accumulation={accumulation}")
     for step in range(1, 4):
+        started = time.monotonic()
         total = torch.zeros((), device=device)
         for micro in range(1, accumulation + 1):
             mark(f"step={step} micro={micro} reading ProLong")
@@ -143,13 +191,17 @@ def run_three(cfg, base, cache, device, group, *, formal=True):
             mark(f"step={step} micro={micro} entering alignment")
             total += train.microstep(name, spec, model, teacher, batch.to(device), accumulation)
         mark(f"step={step} reducing loss and gradients")
-        loss, norm = train.update(model, optimizer, cfg, spec, step, total)
+        if groups:
+            loss, norm = hybrid_update(model, optimizer, cfg, spec, step, total, dist.get_world_size(replica))
+        else:
+            loss, norm = train.update(model, optimizer, cfg, spec, step, total)
+        host_seconds = time.monotonic() - started
         if step == 1:
             mark("step=1 entering resource all-reduce")
             peaks = train.resources(device)
             if rank == 0:
                 mark(train.memory_line(peaks))
-        mark(f"step={step} returned loss={loss:.6f} grad={norm:.5g}")
+        mark(f"step={step} returned loss={loss:.6f} grad={norm:.5g} host_seconds={host_seconds:.3f}")
     if gpu:
         torch.cuda.synchronize(device)
     if dist.is_initialized():
@@ -161,7 +213,7 @@ if __name__ == "__main__":
     mode = sys.argv[1]
     nccl = torch.cuda.nccl.version()
     expected = dict(NCCL_NET_PLUGIN="none", NCCL_NVLS_ENABLE="0", NCCL_MIN_NCHANNELS="4")
-    if mode == "socket":
+    if mode in ("socket", "socket-hybrid"):
         expected.update(NCCL_IB_DISABLE="1", NCCL_NET="Socket")
     else:
         ece, runtime = {"ib-no-ece": ("0", "1"), "ib-no-runtime-connect": ("1", "0"),
@@ -185,7 +237,7 @@ if __name__ == "__main__":
     for key, value in expected.items():
         if os.getenv(key) != value:
             raise RuntimeError(f"{mode} requires {key}={value}")
-    if mode != "socket" and nccl[:2] < (2, 23):
+    if mode not in ("socket", "socket-hybrid") and nccl[:2] < (2, 23):
         raise RuntimeError("The IB comparison requires PyTorch built with NCCL >= 2.23 for NCCL_IB_ECE_ENABLE")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     timeout = timedelta(minutes=15)
@@ -202,7 +254,7 @@ if __name__ == "__main__":
             data = Path(os.getenv("LLA_PROLONG_CACHE_ROOT") or os.getenv("LLA_PROLONG_DATA") or cfg["prolong"])
             cache = data / train.prolong.cache_name(base, cfg["context_length"])
         faulthandler.dump_traceback_later(300, repeat=True)
-        run_three(cfg, base, cache, device, group)
+        run_three(cfg, base, cache, device, group, mode=mode)
     finally:
         faulthandler.cancel_dump_traceback_later()
         dist.destroy_process_group()
