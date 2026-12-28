@@ -50,13 +50,15 @@ def _driver(rank, url):
         lm.compression_metrics, lm.gen_metrics, lm.ppl_metrics = [], [], []
 
         def score(ctx, cont, *, choices=None, **kw):
+            assert lm.prefix_tokens == 0
+            assert lm.suffix_tokens == (0 if kw.get("request_type") == "loglikelihood_rolling" else 1)
             if choices:
                 assert ctx.tolist() == [100, 1] and choices == [2, 3] and cont == [2]
             values = []
             for option in choices or [sum(cont)]:
                 values.append((float(option), False))
                 lm.ppl_metrics.append(dict(total_seq_len=len(cont), label=option))
-                lm.compression_metrics.append(dict(label=option))
+                lm.compression_metrics.append(dict(label=option, document_tokens=len(ctx) - lm.suffix_tokens))
             return values if choices else values[0]
 
         def turns(prompt, separator, limit, sample_id, *, encoded):
@@ -64,7 +66,7 @@ def _driver(rank, url):
             assert prompt is None and ctx[0] == 100 and q.tolist() == [7]
             assert sample_id == f"rank{rank}|global_req{ctx[1]}|task=test|doc={ctx[1]}"
             lm.gen_metrics.append(dict(prompt_len=len(ctx), label=ctx[1]))
-            lm.compression_metrics.append(dict(label=ctx[1]))
+            lm.compression_metrics.append(dict(label=ctx[1], document_tokens=len(ctx)))
             return str(ctx[1])
 
         lm._score_tokens, lm._generate_turns = score, turns
@@ -77,7 +79,7 @@ def _driver(rank, url):
                 return Instance(kind, doc, args, 0, ("test", i, 1))
 
             # Two packets, including an empty worker shard.
-            jobs = [req("generate_until", (f"{i}|7", {"turn_separator": "|"}), i) for i in range(1025)]
+            jobs = [req("generate_until", (f"{i}|7", {"turn_separator": "|", "max_gen_toks": 1}), i) for i in range(1025)]
             assert model.generate_until(jobs) == list(map(str, range(1025)))
             assert all(job.doc is doc for job in jobs)
             assert [m["label"] for m in model.gen_metrics] == list(range(1025))
@@ -87,6 +89,10 @@ def _driver(rank, url):
             # Separate and grouped hashing must identify each option independently.
             choices = [m["input_sha256"] for m in lm.compression_metrics[-4:-2]]
             assert choices[0] != choices[1]
+            options = lm.compression_metrics[-4:-2]
+            assert all(m["query_visibility"] == "last_token" for m in options)
+            assert all(m["question_suffix_tokens"] == 1 for m in options)
+            assert options[0]["document_sha256"] == options[1]["document_sha256"]
             assert model.loglikelihood([]) == []
             text = ["3", "1 2 3 4 5", "8"]
             assert model.loglikelihood_rolling([req("loglikelihood_rolling", (t,), i)
@@ -123,3 +129,38 @@ def test_reuse_adjacent_context_only():
     packet, = request_batches(lm, "loglikelihood", jobs, 1)
     assert calls == ["4", "7", "4"]
     assert [j.args[0][-1] for j in packet[0]] == [4, 4, 7, 4]
+
+
+def test_first_prediction_coverage_and_prefix_truncation():
+    from kvbench._vendor.niahlogkv import eval as ev
+
+    lm = object.__new__(ev.LogKVLM)
+    lm.prefix_tokens = 2
+    assert lm._trim_prompt(list(range(10)), 6).tolist() == [0, 1, 6, 7, 8, 9]
+    records = [
+        dict(task="choice", context_len=6, cont_len=1, first_compressed_read=5, processed_tokens=6),
+        dict(task="ppl", context_len=6, cont_len=3, first_compressed_read=6, processed_tokens=9),
+        dict(task="generate", prompt_len=6, first_compressed_read=6, processed_tokens=7),
+        dict(task="turns", prompt_len=6, first_turn_prompt_len=9, first_compressed_read=6, processed_tokens=18),
+    ]
+    counts = ev._compression_coverage(records)
+    assert all(c["compressed_history"] == 1 for c in counts.values())
+    assert [r["first_prediction_read_compressed_history"] for r in records] == [True, False, False, True]
+
+
+def test_invalid_question_size_notifies_waiting_workers(monkeypatch):
+    from kvbench._vendor.niahlogkv import eval as ev
+
+    lm = SimpleNamespace(max_length=10, tokenizer=SimpleNamespace(encode=_encode), suffix_reserve=2,
+                         process_group=None)
+    monkeypatch.setattr(ev, "_world_size", lambda: 2)
+    monkeypatch.setattr(ev, "_dist_ready", lambda: True)
+    monkeypatch.setattr(ev, "_broadcast_obj", lambda *a, **kw: None)
+    packet = []
+    monkeypatch.setattr(ev.dist, "send_object_list", lambda sent, **kw: packet.extend(sent))
+    jobs = [SimpleNamespace(args=("1 2 3", "4 5"))]
+    with pytest.raises(ValueError, match="exceeding reserve"):
+        next(ev.LogKVLM._local_batches(lm, "loglikelihood", jobs))
+    monkeypatch.setattr(ev.dist, "recv_object_list", lambda received, **kw: received.__setitem__(0, packet.pop()))
+    with pytest.raises(RuntimeError, match="exceeding reserve"):
+        next(ev.LogKVLM._local_batches(lm, "loglikelihood", None))

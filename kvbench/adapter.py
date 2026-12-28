@@ -19,6 +19,9 @@ def snapshot(model, processed_tokens):
     first_read = min((c.first_compressed_read for c in caches if c.first_compressed_read is not None), default=None)
     return _with_ratios(dict(
         first_compressed_read=first_read,
+        document_tokens=caches[0].document_tokens,
+        document_slots=sum(c.prefill_kept for c in caches) * groups,
+        appended_tokens=processed_tokens - caches[0].document_tokens,
         shared_quantizer_bytes=next((c.codec.nbytes for c in caches if c.packed is not None), 0),
         processed_tokens=processed_tokens, layer_group_count=lanes, retained_slots=slots,
         dense_slots=dense,
@@ -43,6 +46,8 @@ class LayerCache:
     def reset(self):
         self.k = self.v = None
         self.first_compressed_read = None
+        self.document_tokens = 0
+        self.isolate_prefix = False
         self.length = self.processed_tokens = self.prefill_kept = 0
         self.packed = None
 
@@ -59,11 +64,22 @@ class LayerCache:
 
     def append(self, k, v):
         end = self.length + k.size(2)
+        if end > self.k.size(2):
+            raise ValueError("KV append exceeds the reserved capacity")
         self.k[:, :, self.length:end].copy_(k)
         self.v[:, :, self.length:end].copy_(v)
         self.length = end
 
     def __call__(self, q, k, v):
+        if self.isolate_prefix:
+            # The full leading question is processed in one call, without attending to the document.
+            self.processed_tokens += k.size(2)
+            if self.packed is not None:
+                self.codec._write(self.packed, self.length, k, v)
+                self.length += k.size(2)
+            else:
+                self.append(k, v)
+            return causal(q, k, v)
         if self.first_compressed_read is None and self.packed is not None:
             self.first_compressed_read = self.processed_tokens
         self.processed_tokens += k.size(2)
@@ -80,7 +96,8 @@ def install_backend(evaluator, row, provenance):
     class BaselineLM(evaluator.LogKVLM):
         baseline_provenance = dict(provenance, model_backend=NAME)
         turn_reserve = row["turn_reserve"]
-        full_prompt_prefill = True
+        prefix_tokens = suffix_tokens = 0
+        skip_unscored_label = True  # The final question position predicts a single-token choice.
 
         def _prefill_chunk(self):
             return 4096
@@ -95,11 +112,12 @@ def install_backend(evaluator, row, provenance):
 
         def _reset_eval_cache(self):
             self.reserve = 0
+            self.model.isolated_prefix_length = 0
             for block in self.model.transformer.h:
                 block.attn.method_cache.reset()
 
         def score_forward(self, tokens, ctx_len):
-            # The final causal context row predicts the first target. Only later rows see the compressed prefix.
+            # The final question row predicts the first target. No target participates in compression.
             self.reserve = tokens.numel() - ctx_len
             first = self._forward(tokens[:ctx_len], 0, ctx_len - 1)
             if not self.reserve:
@@ -110,6 +128,32 @@ def install_backend(evaluator, row, provenance):
         def _forward(self, tokens, start, lm_head_start):
             if start:
                 return super()._forward(tokens, start, lm_head_start)
+            prefix = self.prefix_tokens
+            cut = tokens.numel() - self.suffix_tokens
+            if not 0 <= prefix < cut <= tokens.numel() or (prefix and not self.suffix_tokens):
+                raise ValueError("Expected a nonempty document followed by the question")
+            reserve = self.reserve + prefix + self.suffix_tokens
+            if not self.suffix_tokens:
+                # Turns sends the document separately. Its questions arrive in later calls.
+                return self._prefill_document(tokens, lm_head_start, reserve)
+            if lm_head_start < cut:
+                raise ValueError("Scoring must start in the question, after the document")
+            self._prefill_document(tokens[prefix:cut], cut - prefix, reserve)
+            if prefix:
+                # Math.Find repeats the question before the list. Store it only after
+                # freezing the document. Negative RoPE positions preserve relative distances.
+                self.model.isolated_prefix_length = prefix
+                for block in self.model.transformer.h:
+                    block.attn.method_cache.isolate_prefix = True
+                try:
+                    self.model(tokens[None, :prefix], input_pos=torch.arange(prefix, device=tokens.device),
+                               input_pos_maxp1=prefix, lm_head_start=prefix)
+                finally:
+                    for block in self.model.transformer.h:
+                        block.attn.method_cache.isolate_prefix = False
+            return super()._forward(tokens[cut:], cut, lm_head_start - cut)
+
+        def _prefill_document(self, tokens, lm_head_start, reserve):
             # Exact causal prefill, one layer's dense KV at a time. Earlier layers have already
             # completed attention over the entire prompt, so their dense buffers can be freed.
             model = self.model
@@ -121,7 +165,8 @@ def install_backend(evaluator, row, provenance):
             pos = torch.arange(length, device=x.device)
             for index, block in enumerate(model.transformer.h):
                 cache = block.attn.method_cache
-                cache.allocate(x.new_empty(1, self.config.n_query_groups, 0, self.config.head_size), length + self.reserve if index < 2 or index >= self.config.n_layer - 2 else length)
+                cache.document_tokens = length
+                cache.allocate(x.new_empty(1, self.config.n_query_groups, 0, self.config.head_size), length + reserve if index < 2 or index >= self.config.n_layer - 2 else length)
                 for a in range(0, length, chunk):
                     b = min(a + chunk, length)
                     out = block(x[:, a:b], model.cos[None, a:b], model.sin[None, a:b], None, pos[a:b], b)
@@ -131,7 +176,7 @@ def install_backend(evaluator, row, provenance):
                         x[:, a:b] = out
                     del out
                 if 2 <= index < self.config.n_layer - 2:
-                    cache.packed = self.codec.store(cache.k, cache.v, self.reserve)
+                    cache.packed = self.codec.store(cache.k, cache.v, reserve)
                     cache.k = cache.v = None
                     cache.codec = self.codec
                 cache.prefill_kept = cache.length
