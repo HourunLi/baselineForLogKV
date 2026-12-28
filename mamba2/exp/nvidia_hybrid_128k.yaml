@@ -1,0 +1,6 @@
+# Same four passes as pure Mamba-2. The 256K and 1M contexts exceed the trained length.
+config: nvidia_3.yaml
+arch_name: nvidia/mamba2-hybrid-8b-3t-128k
+checkpoint_dir: &hybrid ${NVIDIA_MAMBA_HYBRID_DIR:-/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/nvidia/mamba2-hybrid-8b-3t-128k}
+tokenizer_dir: *hybrid
+output_path: ${NVIDIA_MAMBA_HYBRID_RESULTS:-/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-mamba2/nvidia-hybrid-8b-3t-128k/long-4}

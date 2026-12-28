@@ -42,6 +42,7 @@ from pathlib import Path
 import datasets
 
 from eval_tasks.long_ppl.mapped_rows import mapped_rows
+from nvidia_bpe import is_nvidia_bpe, nvidia_bpe_chunks
 
 LONGEST = 131072
 LONGEST_256K = 262144
@@ -121,6 +122,7 @@ def select_documents(source: str, tokenizer, count: int, concat: bool = False,
 
 
 def _select(source, tokenizer, count, concat, longest, progress):
+    split_nvidia = is_nvidia_bpe(tokenizer)
     found = 0
     report = progress if progress is not None else lambda message: None
     for path in _files(source):
@@ -135,8 +137,18 @@ def _select(source, tokenizer, count, concat, longest, progress):
             report(f"PPL tokenize {path.name} row {scanned}: {len(text)} characters, "
                    f"selected {found}/{count}")
             started = time.monotonic()
-            ids = tokenizer(text, add_special_tokens=False)["input_ids"]
-            report(f"PPL tokenized {path.name} row {scanned}: {len(ids)} tokens "
+            if split_nvidia:
+                needed = longest - len(pending)
+                ids = []
+                for piece in nvidia_bpe_chunks(text):
+                    ids.extend(tokenizer(piece, add_special_tokens=False)["input_ids"][:needed - len(ids)])
+                    if len(ids) == needed:
+                        break
+                total = f">={needed}" if len(ids) == needed else len(ids)
+            else:
+                ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+                total = len(ids)
+            report(f"PPL tokenized {path.name} row {scanned}: {total} tokens "
                    f"in {time.monotonic() - started:.1f}s (need >= {longest})")
             if concat:
                 pending += ids

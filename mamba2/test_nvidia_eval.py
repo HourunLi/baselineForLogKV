@@ -1,4 +1,5 @@
 """Run without CUDA, network access or NVIDIA assets."""
+import io
 import json
 import os
 from pathlib import Path
@@ -44,16 +45,32 @@ def test_four_length_plan_and_legacy(monkeypatch, tmp_path):
     assert "Architecture: Qwen/Qwen3-8B-Base." in old
 
 
+@pytest.mark.parametrize("hybrid", [False, True])
 @pytest.mark.parametrize("window,reference", [
     (33792, 3233008512), (132096, 4731709824), (263168, 5474874240), (1049600, 6222144384),
 ])
-def test_verified_native_adapter(tmp_path, monkeypatch, window, reference):
+def test_verified_native_adapter(tmp_path, monkeypatch, window, reference, hybrid):
     from eval import MambaEval
+    from litgpt.kv_compression import summarize_compression
 
     monkeypatch.delenv("NVIDIA_VERIFIED_FILES", raising=False)
     path = tmp_path / release.MODEL
     path.parent.mkdir(parents=True)
-    torch.save({"model": _tiny_release()}, path)
+    if hybrid:
+        repo, revision = release.HYBRID_REPO, release.HYBRID_REVISION
+        torch.manual_seed(15)
+        config = nv.HybridConfig(window, 3, 32, 33, 64, 4, 8, 3, pattern="M*-", n_head=8, n_query_groups=2)
+        monkeypatch.setattr(nv, "HybridConfig", lambda block_size: config)
+        state = {nv._megatron_key(k, config.pattern): v for k, v in nv.HybridLM(config).bfloat16().state_dict().items()}
+        for key in list(state):
+            if ".linear_" in key and key.endswith(".weight"):
+                state[key.removesuffix("weight") + "_extra_state"] = io.BytesIO(b"opaque TE metadata")
+    else:
+        repo, revision = release.REPO, release.REVISION
+        config = nv.NvidiaConfig(window, 1, 32, 33, 64, 4, 8, 3)
+        monkeypatch.setattr(nv, "NvidiaConfig", lambda block_size: config)
+        state = _tiny_release()
+    torch.save({"model": state}, path)
     (tmp_path / release.SPM).write_bytes(b"test")
     vocab = {"<pad>": 0, "<unk>": 1, "<s>": 2, "</s>": 3, "word": 4, "answer": 5}
     tok = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
@@ -62,19 +79,25 @@ def test_verified_native_adapter(tmp_path, monkeypatch, window, reference):
     (tmp_path / "tokenizer_config.json").write_text('{"tokenizer_class":"PreTrainedTokenizerFast"}')
     (tmp_path / "generation_config.json").write_text('{"bos_token_id":2,"eos_token_id":3}')
     files = {n: release.sha256(tmp_path / n) for n in [*release.FILES, *release.TOKENIZER_FILES]}
-    (tmp_path / "nvidia.json").write_text(json.dumps(dict(repo=release.REPO, revision=release.REVISION, sha256=files)))
+    (tmp_path / "nvidia.json").write_text(json.dumps(dict(repo=repo, revision=revision, sha256=files)))
     with pytest.raises(ValueError, match="Unexpected release"):
-        release.verify(tmp_path)
-    monkeypatch.setattr(release, "FILES", {n: ((tmp_path/n).stat().st_size, files[n]) for n in release.FILES})
+        release.verify(tmp_path, repo)
+    monkeypatch.setattr(release, "HYBRID_FILES" if hybrid else "FILES",
+                        {n: ((tmp_path/n).stat().st_size, files[n]) for n in release.FILES})
     monkeypatch.setattr("eval.NvidiaTokenizer.vocab_size", property(lambda self: 256000))
-    config = nv.NvidiaConfig(window, 1, 32, 33, 64, 4, 8, 3)
-    monkeypatch.setattr(nv, "NvidiaConfig", lambda block_size: config)
-    adapter = MambaEval(str(tmp_path), "cpu", str(tmp_path), {"block_size": window}, None, release.REPO)
+    adapter = MambaEval(str(tmp_path), "cpu", str(tmp_path), {"block_size": window}, None, repo)
     assert adapter.cache_budget["reference_logkv_bytes"] == reference
-    assert adapter.cache_budget["extrapolation"] and adapter.tok_encode("word") == [4]
+    assert adapter.cache_budget["extrapolation"] == (not hybrid or window > 132096)
+    assert adapter.single_driver and adapter.tok_encode("word") == [4]
     assert adapter.loglikelihood([SimpleNamespace(args=("word", "answer"))])[0][0] < 0
     assert len(adapter.generate_until([SimpleNamespace(args=("word", {"max_gen_toks": 2}))])) == 1
     assert adapter.model.position == 0
+    if hybrid:
+        assert adapter.cache_budget["trained_context"] == 131072
+        assert adapter.cache_budget["kv_allocated_bytes"] == 32 * window
+        assert summarize_compression(adapter.compression_metrics)["kv_compression_factor"] == 1
+        for row in adapter.compression_metrics:
+            assert row["kv_used_bytes"] == 32 * row["processed_tokens"]
     adapter.chunk = 3
     prompt = torch.tensor([4, 5, 4, 4, 5, 4, 5, 4])
     with torch.no_grad():
@@ -91,7 +114,7 @@ def test_verified_native_adapter(tmp_path, monkeypatch, window, reference):
     stamps = release.file_stamps(tmp_path)
     (tmp_path / "tokenizer.json").write_text("tampered")
     with pytest.raises(ValueError, match="SHA256"):
-        release.verify(tmp_path)
+        release.verify(tmp_path, repo)
     monkeypatch.setenv("NVIDIA_VERIFIED_FILES", json.dumps(stamps))
     with pytest.raises(ValueError, match="changed after launch"):
-        release.verify(tmp_path)
+        release.verify(tmp_path, repo)

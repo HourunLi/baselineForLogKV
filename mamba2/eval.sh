@@ -274,7 +274,7 @@ if [ ${CONFIG_STATUS} -ne 0 ]; then
 fi
 eval "${CONFIG_EXPORTS}"
 NATIVE_ARGS=()
-if [[ $EVAL_ARCH_NAME == nvidia/mamba2-8b-3t-4k ]]; then
+if [[ $EVAL_ARCH_NAME == nvidia/mamba2-8b-3t-4k || $EVAL_ARCH_NAME == nvidia/mamba2-hybrid-8b-3t-128k ]]; then
     NATIVE_ARGS=(--arch_name "$EVAL_ARCH_NAME")
     "$PYTHON_BIN" - <<'PY_VERSIONS' || exit 1
 from importlib.metadata import version
@@ -441,7 +441,7 @@ fi
 
 echo "Checkpoint: ${SAVE_DIR}"
 echo "Output dir: ${EVAL_OUTPUT_DIR}"
-echo "Mamba-2 eval: fixed-size recurrent state; prefill chunk ${LOGKV_EVAL_PREFILL_CHUNK:-2048}"
+echo "Mamba-2 eval: $EVAL_ARCH_NAME, prefill chunk ${LOGKV_EVAL_PREFILL_CHUNK:-2048}"
 if [ -n "${DIAG_ARGS}" ]; then
     echo "Extra eval args: ${DIAG_ARGS}"
 fi
@@ -453,7 +453,7 @@ if [[ ${#NATIVE_ARGS[@]} -gt 0 ]]; then
         exit 1
     fi
     echo "Verifying NVIDIA archive and tokenizer once on this node..."
-    NVIDIA_VERIFIED_FILES=$("$PYTHON_BIN" fetch_nvidia.py --verify --out "$SAVE_DIR") || exit 1
+    NVIDIA_VERIFIED_FILES=$("$PYTHON_BIN" fetch_nvidia.py --verify "$EVAL_ARCH_NAME" --out "$SAVE_DIR") || exit 1
     export NVIDIA_VERIFIED_FILES
 elif ! checkpoint_exists "${SAVE_DIR}/lit_model.pth"; then
     echo "ERROR: checkpoint not found: ${SAVE_DIR}/lit_model.pth"

@@ -22,8 +22,15 @@ FILES = {
     MODEL: (16474189490, "47c2766f6aad89d73beafbeaecb334aab902d7370906d081764a90bb7a8bbbcb"),
     SPM: (4573028, "5862e2f71caf762bc9845662be5fec2867deb58d874568235a02a36c5111cd09"),
 }
+HYBRID_REPO = "nvidia/mamba2-hybrid-8b-3t-128k"
+HYBRID_REVISION = "9083d98f63eab81ef260a24317dcf95581c96165"
+HYBRID_FILES = {
+    MODEL: (17309226510, "291c12b0fcc23f9c32d93f2f11ee04aefa32351e43c029f1d229f05b2ffb2cde"),
+    SPM: FILES[SPM],
+}
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "generation_config.json")
-DEFAULT_DIR = "/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/nvidia/mamba2-8b-3t-4k"
+CHECKPOINTS = Path("/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints")
+DEFAULT_DIR = str(CHECKPOINTS / REPO)
 
 
 def prepare_tokenizer(folder):
@@ -234,18 +241,26 @@ def file_stamps(folder):
     return stamps
 
 
-def verify(folder):
+def verify(folder, repo=None):
+    if repo is None:
+        repo = REPO
+    if repo == HYBRID_REPO:
+        revision, files = HYBRID_REVISION, HYBRID_FILES
+    elif repo == REPO:
+        revision, files = REVISION, FILES
+    else:
+        raise ValueError(f"Unsupported NVIDIA checkpoint: {repo}")
     meta = json.loads((folder / "nvidia.json").read_text())
-    if (meta["repo"], meta["revision"]) != (REPO, REVISION):
-        raise ValueError("Expected the pinned NVIDIA pure Mamba-2 8B checkpoint")
+    if (meta["repo"], meta["revision"]) != (repo, revision):
+        raise ValueError(f"Expected the pinned NVIDIA checkpoint {repo}@{revision}")
     stamps = file_stamps(folder)
     checked = os.getenv("NVIDIA_VERIFIED_FILES")
     if checked and json.loads(checked) != stamps:
         raise ValueError("Prepared NVIDIA files changed after launch")
-    for name in (*FILES, *TOKENIZER_FILES):
+    for name in (*files, *TOKENIZER_FILES):
         digest = meta["sha256"][name]
         path = folder / name
-        if name in FILES and (path.stat().st_size, digest) != FILES[name]:
+        if name in files and (path.stat().st_size, digest) != files[name]:
             raise ValueError(f"Unexpected release file or revision: {path}")
         if not checked and sha256(path) != digest:
             raise ValueError(f"SHA256 mismatch: {path}")
@@ -254,19 +269,25 @@ def verify(folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=os.environ.get("NVIDIA_MAMBA_DIR") or DEFAULT_DIR)
+    parser.add_argument("--out", type=Path)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--verify", action="store_true", help="Verify a prepared offline directory only")
+    mode.add_argument("--verify", nargs="?", const=REPO, choices=(REPO, HYBRID_REPO),
+                      help="Verify a prepared offline directory only")
     mode.add_argument("--force", action="store_true", help="Re-download all release files and replace verified copies")
     parser.add_argument("--workers", type=int, choices=range(1, 17), default=4, metavar="N",
                         help="Range download processes, 1 to 16 (default 4). Use 1 for a single stream.")
     parser.add_argument("--verify-ssl", action=argparse.BooleanOptionalAction, default=True,
                         help="Check TLS certificates (default). Use REQUESTS_CA_BUNDLE for a trusted proxy CA.")
     args = parser.parse_args()
+    if args.out is None:
+        if args.verify == HYBRID_REPO:
+            args.out = Path(os.environ.get("NVIDIA_MAMBA_HYBRID_DIR") or CHECKPOINTS / HYBRID_REPO)
+        else:
+            args.out = Path(os.environ.get("NVIDIA_MAMBA_DIR") or DEFAULT_DIR)
     if args.verify:
         os.environ.pop("NVIDIA_VERIFIED_FILES", None)
         before = file_stamps(args.out)
-        verify(args.out)
+        verify(args.out, args.verify)
         if file_stamps(args.out) != before:
             raise ValueError("NVIDIA files changed during verification")
         print(json.dumps(before))

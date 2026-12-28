@@ -1,5 +1,21 @@
 # Mamba-2 官方 8B 与 Qwen3 迁移版
 
+## NVIDIA Mamba-2-Hybrid 8B 128K
+
+在 ModelArts 的 `Mamba2` 分支根目录，每个节点运行一次。
+
+```bash
+bash majob.sh exp/nvidia_hybrid_128k.yaml
+```
+
+入口复用此前下载的 [NVIDIA Hybrid 128K](https://huggingface.co/nvidia/mamba2-hybrid-8b-3t-128k/tree/9083d98f63eab81ef260a24317dcf95581c96165) 目录 `/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/nvidia/mamba2-hybrid-8b-3t-128k`，其中包含 `nvidia.json`、原生 Megatron 单分片、SentencePiece 和转换好的快速分词器。各节点先校验一次 SHA256，分阶段启动时检查文件是否变更。缺少文件或混用纯版会停止。全程离线，无需重训、转换权重或安装新包。
+
+四档沿用 `nvidia_3.yaml` 的长测清单、数据和打分，每任务上限 100。32K、128K、256K、1M 分别有 19、19、18、17 个入口，各自分长测 main 和 NIAH 两阶段运行。默认输出为 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-mamba2/nvidia-hybrid-8b-3t-128k/long-4`。自定义路径可设置 `NVIDIA_MAMBA_HYBRID_DIR` 和 `NVIDIA_MAMBA_HYBRID_RESULTS`。附加 `--print-config` 可预览任务。
+
+模型的 24 个 SSD 层沿用下文的 A800 Triton 自检和后备路径。4 个完整注意力层用 PyTorch Flash SDPA，按 8 个 KV 头保存历史。每阶段加载后在首个注意力层的实际窗口末端检查分块预填和单步解码。CUDA 缺少所需 Flash 内核时会停止，避免生成巨型掩码。预填计算量仍随长度平方增长。各题复用 KV 空间，只读取本题写入的前缀。rank 0 沿用分批构造请求和本地临时文件，各 rank 按 NVIDIA 词表允许的边界分块处理长文本。
+
+训练长度为 131,072，256K 与 1M 属于外推。每档另留 1,024 个生成位置，日志中的 `extrapolation` 按上下文档位判断，`observed_beyond_trained_context` 按实际送入模型的最长序列判断。1M 窗口单序列分配 17,196,646,400 字节 BF16 KV 和 102,137,856 字节卷积与递推状态，合计约 16.11 GiB，不含权重、激活及工作区。报告单列已用 KV、分配字节和推理峰值。KV 保留率只统计 4 个注意力层，LogKV P3 字节仅供参照。
+
 ## NVIDIA 纯 Mamba-2 8B，无需训练
 
 本入口只读取 [NVIDIA 原生 56 层模型](https://huggingface.co/nvidia/mamba2-8b-3t-4k/tree/b915550c63ba9359f88f44d1f6a600d85af27302)，使用独立输出目录。其 4K 训练窗口、专用词表和公开权重与下方 Qwen3 迁移版不同。四个长测档都属于外推。跨模型比较请一并报告实际文本、样本数、状态字节和峰值。不同分词器的逐 token PPL 不宜直接比较。

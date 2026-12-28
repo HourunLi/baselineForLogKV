@@ -25,9 +25,10 @@ from typing import Any
 import tqdm
 from types import SimpleNamespace
 from host_memory import WorkerShard, bounded_harness
+from nvidia_bpe import nvidia_bpe_chunks
 
 from utils import *
-from fetch_nvidia import REPO as NVIDIA_REPO
+from fetch_nvidia import HYBRID_REPO, REPO as NVIDIA_REPO
 
 
 # ==========================================
@@ -1217,13 +1218,17 @@ def summarize_inference_metrics(gen_metrics: list[dict], ppl_metrics: list[dict]
 
 
 class NvidiaTokenizer(Tokenizer):
-    def encode(self, string, *args, **kwargs):
+    def encode(self, string, device=None, bos=None, eos=False, max_length=-1):
+        if len(string) > 65536 and not bos and not eos and max_length <= 0:
+            encode = super().encode
+            parts = [encode(piece) for piece in nvidia_bpe_chunks(string)]
+            return (parts[0] if len(parts) == 1 else torch.cat(parts)).to(device=device)
+        ids = super().encode(string, device=device, bos=bos, eos=eos, max_length=max_length)
         # An isolated infilling marker is normalized as an AddedToken by the
         # fast tokenizer. SentencePiece still emits its dummy-prefix space.
         if len(string) <= 14 and re.fullmatch(r"<extra_id_(0|[1-9][0-9]{0,2})>", string):
-            ids = super().encode(string, *args, **kwargs)
             return torch.cat((ids.new_tensor([self.token_to_id("▁")]), ids))
-        return super().encode(string, *args, **kwargs)
+        return ids
 
 
 class MambaEval(LM):
@@ -1234,7 +1239,8 @@ class MambaEval(LM):
 
         self._device = device
         self.process_group = process_group
-        self.single_driver = arch_name == NVIDIA_REPO
+        self.single_driver = arch_name in (NVIDIA_REPO, HYBRID_REPO)
+        self.hybrid = arch_name == HYBRID_REPO
         self._truncation_counts = {}
         self.swa_window_size = None
         overrides = dict(config_overrides or {})
@@ -1244,22 +1250,23 @@ class MambaEval(LM):
             raise ValueError("Mamba-2 needs a positive LOGKV_EVAL_PREFILL_CHUNK")
         self.native_source = None
         self.tokenizer_dir = _find_tokenizer_dir(checkpoint_dir, tokenizer_dir, group=process_group)
-        if arch_name == NVIDIA_REPO:
+        if self.single_driver:
             from fetch_nvidia import MODEL, verify
             from nvidia_model import load_nvidia_model
 
             folder = Path(checkpoint_dir)
             if self.tokenizer_dir.resolve() != folder.resolve():
                 raise ValueError("NVIDIA Mamba-2 requires the tokenizer bundled with the prepared release")
-            self.native_source = verify(folder)
+            self.native_source = verify(folder, arch_name)
             self.tokenizer = NvidiaTokenizer(folder)
             layout = (self.tokenizer.vocab_size, self.tokenizer.bos_id, self.tokenizer.eos_id, self.tokenizer.use_bos)
             if layout != (256000, 2, 3, False):
                 raise ValueError("Invalid NVIDIA tokenizer")
-            window = int(overrides.pop("block_size", 4096))
+            self.trained_context = 131072 if self.hybrid else 4096
+            window = int(overrides.pop("block_size", self.trained_context))
             if overrides or window < 1:
                 raise ValueError("NVIDIA Mamba-2 only accepts a positive block_size")
-            self.model = load_nvidia_model(folder / MODEL, device, window)
+            self.model = load_nvidia_model(folder / MODEL, device, window, hybrid=self.hybrid)
             from triton_runtime import prepare
             self.ssd_backend = prepare(self.model, device, process_group)
             self.config = self.model.config
@@ -1279,17 +1286,28 @@ class MambaEval(LM):
         self.ppl_metrics = []
         self.compression_metrics = []
         self._set_eval_cache()
+        if self.hybrid and torch.device(device).type == "cuda":
+            from hybrid_attention import HybridAttention
+            next(b for b in self.model.transformer.h if isinstance(b, HybridAttention)).check_window()
+            if _is_main():
+                print(f"[NVIDIA Hybrid] Flash SDPA self-check passed at window {window} (prefill, decode)", flush=True)
 
     def _set_eval_cache(self):
         self.model.reset_cache()
         self.cache_budget = self.model.cache_budget()
         if self.native_source:
             # Ulysses P3 K24/P2048, 36 Qwen3-8B layers. External byte reference
-            # only: NVIDIA has a different tokenizer and no token-level KV.
+            # only: NVIDIA has a different tokenizer and layer layout.
             reference = {33792: 3233008512, 132096: 4731709824, 263168: 5474874240, 1049600: 6222144384}
-            self.cache_budget.update(ssd_backend=self.ssd_backend, trained_context=4096, window=self.max_length,
-                                     extrapolation=self.max_length > 4096,
+            context = self.max_length - 1024 if self.max_length in reference else self.max_length
+            self.cache_budget.update(ssd_backend=self.ssd_backend, trained_context=self.trained_context,
+                                     context_length=context, window=self.max_length,
+                                     extrapolation=context > self.trained_context,
                                      reference_logkv_bytes=reference.get(self.max_length))
+            if self.hybrid:
+                # Per-request snapshots taken before reset contain the logical KV size.
+                self.cache_budget.pop("kv_used_bytes")
+                self.cache_budget["attention_backend"] = "flash_sdpa" if torch.device(self._device).type == "cuda" else "sdpa"
 
     def _reset_eval_cache(self):
         self.model.reset_cache()
@@ -1901,7 +1919,7 @@ def main(
                 eval_group = dist.new_group(backend="gloo", timeout=timedelta(hours=12))
                 eval_group_owned_here = True
             _hb("评测 Gloo 通信组就绪（CPU 对象通信，超时 12 小时）")
-        if arch_name == NVIDIA_REPO:
+        if arch_name in (NVIDIA_REPO, HYBRID_REPO):
             metadata = dict(metadata or {})
             for key in ("tokenizer", "pretrained"):
                 if metadata.get(key) and Path(metadata[key]).resolve() != Path(checkpoint_dir).resolve():
@@ -1958,9 +1976,16 @@ def main(
                     print(f"⏱ 推理速度（{kind}，全部 rank 样本，单设备有效吞吐）: "
                           + json.dumps(inference_summary[kind], ensure_ascii=False), flush=True)
             compression_summary = summarize_compression(compression_samples)
+            if lm_model.hybrid and compression_samples:
+                lm_model.cache_budget.update(
+                    max_request_kv_used_bytes=max(row["kv_used_bytes"] for row in compression_samples),
+                    observed_beyond_trained_context=any(
+                        row["processed_tokens"] > lm_model.trained_context for row in compression_samples),
+                )
             compression_report = {
                 "measurement_point": "request_end_before_cache_reset",
-                "slot_definition": "not applicable: recurrent SSM and convolution state",
+                "slot_definition": ("one exact K/V pair per attention layer and KV group, excluding recurrent state"
+                                    if lm_model.hybrid else "not applicable: recurrent SSM and convolution state"),
                 "summary": compression_summary,
                 "by_request_type": {
                     kind: summarize_compression([row for row in compression_samples if row["request_type"] == kind])
@@ -2005,7 +2030,8 @@ def main(
                     **_code_version(),
                     "benchmark": benchmark,
                     "checkpoint_dir": checkpoint_dir,
-                    "method": "nvidia_mamba2_8b" if lm_model.native_source else "qwen3_mamba2",
+                    "method": ("nvidia_mamba2_hybrid_8b_128k" if lm_model.hybrid else
+                               "nvidia_mamba2_8b" if lm_model.native_source else "qwen3_mamba2"),
                     "model_config": dataclasses.asdict(lm_model.config),
                     "parameter_count": sum(p.numel() for p in lm_model.model.parameters()),
                     "tokenizer_dir": str(lm_model.tokenizer_dir),
@@ -2076,7 +2102,7 @@ def main(
                             gen_df.to_excel(writer, sheet_name="generate_until", index=False)
                             # 按 prompt 长度分桶统计
                             gen_df["prompt_bucket"] = pd.cut(gen_df["prompt_len"],
-                                bins=[0, 1024, 4096, 8192, 16384, 32768, 999999],
+                                bins=[0, 1024, 4096, 8192, 16384, 32768, float("inf")],
                                 labels=["0-1K", "1K-4K", "4K-8K", "8K-16K", "16K-32K", "32K+"])
                             summary = pd.DataFrame([
                                 {"prompt_bucket": str(bucket), **summarize_inference_metrics(

@@ -173,14 +173,14 @@ class MambaBlock(nn.Module):
 
 
 class MambaLM(nn.Module):
-    def __init__(self, config, *, block_class=MambaBlock):
+    def __init__(self, config, *, block_class=MambaBlock, blocks=None):
         super().__init__()
         self.config = config
         self.max_seq_length = config.block_size
         self.lm_head = nn.Linear(config.n_embd, config.padded_vocab_size, bias=False)
         self.transformer = nn.ModuleDict(dict(
             wte=nn.Embedding(config.padded_vocab_size, config.n_embd),
-            h=nn.ModuleList(block_class(config) for _ in range(config.n_layer)),
+            h=nn.ModuleList(blocks if blocks is not None else (block_class(config) for _ in range(config.n_layer))),
             ln_f=config.norm_class(config.n_embd, eps=config.norm_eps),
         ))
         self.position = 0

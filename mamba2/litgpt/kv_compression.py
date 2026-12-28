@@ -40,7 +40,13 @@ def cache_compression_snapshot(model, processed_tokens: int) -> dict:
     if getattr(model.config, "mamba2", False):
         if model.position != processed_tokens:
             raise ValueError(f"SSM consumed {model.position} tokens, expected {processed_tokens}")
-        return {"processed_tokens": processed_tokens, **model.cache_budget(),
+        budget = model.cache_budget()
+        if budget["kind"] == "mamba2_hybrid":
+            # Only the four GQA layers store token-level KV. Their history is uncompressed.
+            slots = processed_tokens * budget["layer_group_count"]
+            return _with_ratios(dict(budget, processed_tokens=processed_tokens, recent_slots=0,
+                                     exact_slots=slots, hierarchical_slots=0, retained_slots=slots, dense_slots=slots))
+        return {"processed_tokens": processed_tokens, **budget,
                 "kv_retention_ratio": None, "kv_saving_ratio": None, "kv_compression_factor": None}
     counts = dict.fromkeys(_TOTAL_FIELDS, 0)
     token_count = None

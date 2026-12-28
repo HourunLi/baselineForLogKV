@@ -96,7 +96,8 @@ def prepare(model, device, group=None):
             raise RuntimeError(message)
         status = "torch"
     for block in model.transformer.h:
-        block.mixer.use_triton = use
+        if hasattr(block, "mixer"):
+            block.mixer.use_triton = use
     if not dist.is_initialized() or dist.get_rank(group) == 0:
         print(f"[NVIDIA Mamba2] {message}", flush=True)
     return status

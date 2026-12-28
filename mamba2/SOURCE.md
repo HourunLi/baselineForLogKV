@@ -6,6 +6,8 @@ SSD 状态转移及门控采用 [Mamba-2](https://arxiv.org/abs/2405.21060)；�
 
 ## NVIDIA 原生模型
 
+[Hybrid 8B 128K 固定权重](https://huggingface.co/nvidia/mamba2-hybrid-8b-3t-128k/tree/9083d98f63eab81ef260a24317dcf95581c96165) 的 56 层顺序和张量形状按单分片元数据核对。实现参考 [NVIDIA 技术报告表 6](https://arxiv.org/abs/2406.07887) 与 [Megatron-LM df61e60 层分配](https://github.com/NVIDIA/Megatron-LM/blob/df61e60bf5670b1196fcae2264311401d3bb82db/megatron/core/ssm/mamba_hybrid_layer_allocation.py)、[分组投影布局](https://github.com/NVIDIA/Megatron-LM/blob/df61e60bf5670b1196fcae2264311401d3bb82db/megatron/core/transformer/attention.py#L469-L512)（[Apache-2.0](LICENSE.md)）。`nvidia_model.py` 映射 315 份 BF16 张量，跳过 64 份 Transformer Engine 训练元数据。24 个 SSD 层、28 个 4 倍宽 GELU MLP 和 4 个 GQA 各自使用预 RMSNorm 和独立残差，无位置编码。零基第 10、22、33、45 层由 `hybrid_attention.py` 按每组 4Q、1K、1V 解包，后续预填按已写前缀右下对齐因果掩码。运行时仅需现有 PyTorch 及评测环境。
+
 `fetch_nvidia.py` 的镜像重试策略参考 [LogKV a39b7b1](https://github.com/HourunLi/LogKV/blob/a39b7b19387907de86d6d23e198dcb61b881347a/unused/prepare_query_detector.py)（[Apache-2.0](LICENSE.md)）。本分支固定文件大小与 SHA256，默认校验 TLS，仅允许同站和签名 CDN 跳转，支持原地续传。
 
 `range_download.py` 与多进程下载测试复用同批开发的 [Log-Linear 91866ef](https://github.com/HourunLi/baselineForLogKV/blob/91866ef8a3123eb9cfc554e839a766120d1f2941/lla_bench/range_download.py)（[Apache-2.0](LICENSE.md)）。此处保留独立副本，适配本分支导入路径，由 NVIDIA 下载器传入固定的镜像地址、文件摘要和请求函数。

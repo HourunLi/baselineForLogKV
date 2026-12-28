@@ -275,3 +275,25 @@ def test_force_detaches_single_stream_hard_links(release, tmp_path):
     with pytest.raises(ValueError, match="hard-linked"):
         nv.prepare(tmp_path, force=True)
     assert blob.read_bytes() == b"keep"
+
+
+def test_hybrid_offline_verification(release, tmp_path, monkeypatch):
+    import json
+
+    release[2].extend([reply(200, b"spm"), reply(200, b"megatron")])
+    nv.prepare(tmp_path)
+    with pytest.raises(ValueError, match=nv.HYBRID_REPO):
+        nv.verify(tmp_path, nv.HYBRID_REPO)
+    manifest = tmp_path / "nvidia.json"
+    meta = json.loads(manifest.read_text())
+    meta.update(repo=nv.HYBRID_REPO, revision=nv.HYBRID_REVISION)
+    manifest.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match=nv.REPO):
+        nv.verify(tmp_path)
+    with pytest.raises(ValueError, match="Unexpected release"):
+        nv.verify(tmp_path, nv.HYBRID_REPO)
+    monkeypatch.setattr(nv, "HYBRID_FILES", nv.FILES)
+    assert nv.verify(tmp_path, nv.HYBRID_REPO) == meta
+    (tmp_path / nv.MODEL).write_bytes(b"badbytes")
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        nv.verify(tmp_path, nv.HYBRID_REPO)
