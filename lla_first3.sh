@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run next to majob.sh in log-linear-attention 8ec880a, once per node.
+# Run next to majob.sh in log-linear-attention, once per node.
 # Diagnostic only: real Qwen3-8B and ProLong, three in-memory align4k updates.
 # No checkpoint, resume, validation, or export. No added per-layer CUDA synchronization.
 set -eo pipefail
@@ -16,7 +16,8 @@ export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TOKENIZERS_PARALLELISM=false LITDA
 export PATH="/usr/local/cuda-12.8/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda-12.8/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
-export NCCL_NVLS_ENABLE=0 NCCL_NET_PLUGIN=none NCCL_IB_TIMEOUT=20 NCCL_NET_GDR_LEVEL=2 NCCL_MIN_NCHANNELS=4
+export NCCL_NVLS_ENABLE=0 NCCL_NET_PLUGIN=none NCCL_MIN_NCHANNELS=4
+export NCCL_IB_DISABLE=1 NCCL_NET=Socket
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 export NCCL_DEBUG=${NCCL_DEBUG:-INFO} NCCL_DEBUG_SUBSYS=${NCCL_DEBUG_SUBSYS:-INIT,NET}
 export TORCH_NCCL_TRACE_BUFFER_SIZE=2048 TORCH_NCCL_DUMP_ON_TIMEOUT=1 PYTHONFAULTHANDLER=1
@@ -59,7 +60,6 @@ def run_three(cfg, base, cache, device, group, *, formal=True):
     def mark(msg):
         print(f"{tag} {msg}", flush=True)
 
-    mark(f"start world={world} NCCL_IB_DISABLE={os.getenv('NCCL_IB_DISABLE', 'unset')}")
     train.preflight(cfg, base, cache, world, rank, formal=formal, group=group)
     if gpu:
         with train._preflight_step("GPU", group):
@@ -127,6 +127,11 @@ def run_three(cfg, base, cache, device, group, *, formal=True):
 
 
 if __name__ == "__main__":
+    ib, net = os.getenv("NCCL_IB_DISABLE"), os.getenv("NCCL_NET")
+    print(f"[first3 {socket.gethostname()} rank={os.environ['RANK']}/{os.environ['WORLD_SIZE']}] "
+          f"start world={os.environ['WORLD_SIZE']} NCCL_IB_DISABLE={ib} NCCL_NET={net} pid={os.getpid()}", flush=True)
+    if (ib, net) != ("1", "Socket"):
+        raise RuntimeError("lla_first3 requires NCCL_IB_DISABLE=1 and NCCL_NET=Socket")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     timeout = timedelta(minutes=15)
     dist.init_process_group("nccl", timeout=timeout)
