@@ -7,7 +7,7 @@ source "$(dirname "$0")/scripts/node_pycache.sh"
 cd "$(dirname "$0")"
 set -u
 first3_usage() {
-    echo "Usage: bash lla_first3.sh [socket|ib-no-ece|ib-no-runtime-connect]" >&2
+    echo "Usage: bash lla_first3.sh [socket|ib-no-ece|ib-no-runtime-connect|ib-no-ro-no-runtime]" >&2
     exit 2
 }
 if [[ ${1:-} == --worker ]]; then
@@ -19,13 +19,16 @@ else
 fi
 case "$mode" in
     socket) export NCCL_IB_DISABLE=1 NCCL_NET=Socket ;;
-    ib-no-ece|ib-no-runtime-connect)
+    ib-no-ece|ib-no-runtime-connect|ib-no-ro-no-runtime)
         export NCCL_IB_DISABLE=0 NCCL_NET=IB NCCL_IB_TIMEOUT=20 NCCL_NET_GDR_LEVEL=2
         export NCCL_DEBUG_SUBSYS=${NCCL_DEBUG_SUBSYS:-INIT,NET,ENV}
         if [[ $mode == ib-no-ece ]]; then
             export NCCL_IB_ECE_ENABLE=0 NCCL_RUNTIME_CONNECT=1
         else
             export NCCL_IB_ECE_ENABLE=1 NCCL_RUNTIME_CONNECT=0
+        fi
+        if [[ $mode == ib-no-ro-no-runtime ]]; then
+            export NCCL_IB_PCI_RELAXED_ORDERING=0
         fi
         ;;
     *) first3_usage ;;
@@ -63,6 +66,7 @@ exec "$py" -u - "$mode" <<'PY'
 import faulthandler
 import gc
 import os
+import resource
 import socket
 import sys
 from datetime import timedelta
@@ -157,13 +161,21 @@ if __name__ == "__main__":
     if mode == "socket":
         expected.update(NCCL_IB_DISABLE="1", NCCL_NET="Socket")
     else:
-        ece, runtime = {"ib-no-ece": ("0", "1"), "ib-no-runtime-connect": ("1", "0")}[mode]
+        ece, runtime = {"ib-no-ece": ("0", "1"), "ib-no-runtime-connect": ("1", "0"),
+                        "ib-no-ro-no-runtime": ("1", "0")}[mode]
         expected.update(NCCL_IB_DISABLE="0", NCCL_NET="IB", NCCL_IB_TIMEOUT="20", NCCL_NET_GDR_LEVEL="2",
                         NCCL_IB_ECE_ENABLE=ece, NCCL_RUNTIME_CONNECT=runtime)
-    switches = ("NCCL_IB_DISABLE", "NCCL_NET", "NCCL_IB_ECE_ENABLE", "NCCL_RUNTIME_CONNECT", "NCCL_CUMEM_ENABLE")
+        if mode == "ib-no-ro-no-runtime":
+            expected["NCCL_IB_PCI_RELAXED_ORDERING"] = "0"
+    switches = ("NCCL_IB_DISABLE", "NCCL_NET", "NCCL_IB_ECE_ENABLE", "NCCL_RUNTIME_CONNECT",
+                "NCCL_CUMEM_ENABLE", "NCCL_IB_PCI_RELAXED_ORDERING")
     settings = " ".join(f"{key}={os.getenv(key, 'unset')}" for key in switches)
+    limits = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    soft, hard = ("unlimited" if n == resource.RLIM_INFINITY else f"{n}B" for n in limits)
+    note = " (finite memlock may limit RDMA registration)" if limits[0] != resource.RLIM_INFINITY else ""
     print(f"[first3 {socket.gethostname()} rank={os.environ['RANK']}/{os.environ['WORLD_SIZE']}] "
-          f"start world={os.environ['WORLD_SIZE']} {settings} mode={mode} pid={os.getpid()} nccl_build={nccl}", flush=True)
+          f"start world={os.environ['WORLD_SIZE']} {settings} mode={mode} pid={os.getpid()} nccl_build={nccl} "
+          f"memlock_soft={soft} memlock_hard={hard}{note}", flush=True)
     for key, value in expected.items():
         if os.getenv(key) != value:
             raise RuntimeError(f"{mode} requires {key}={value}")
