@@ -2,19 +2,77 @@
 
 ## NVIDIA Mamba-2-Hybrid 8B 128K
 
-在 ModelArts 的 `Mamba2` 分支根目录，每个节点运行一次。
+### ModelArts 快速启动
+
+已下载 Hybrid 权重时，在原有的 `Mamba2` 分支目录拉取一次代码。以下命令均从含 `majob.sh` 的仓库根目录执行。若作业已自动进入代码目录，可省略 `cd`。
+
+```bash
+cd /data/lihourun/baselineForLogKV/Mamba2
+git pull --ff-only
+```
+
+**单机单卡 A800 smoke**。在 ModelArts 提交以下启动命令。脚本自动激活 `torch218`，复用已下载的权重和分词器，无需准备评测数据。
+
+```bash
+bash Mamba2-Hybrid-A800-smoke.sh
+```
+
+[Smoke 脚本](Mamba2-Hybrid-A800-smoke.sh) 为每档启动独立进程，预热后用一条合成文本做完整预填，再解码 32 步。Triton 或 Flash SDPA 自检失败、调用次数不符时立即停止。作业日志应依次出现 `[PASS] 32K`、`[PASS] 128K`、`[PASS] 256K` 和 `[PASS] 1M`。
+
+每行包含预填耗时、预填和解码吞吐、每步解码耗时与内存用量（GiB）。`GPU_alloc` 和 `GPU_reserved` 为预热后 PyTorch 的显存分配与保留峰值，`cache` 为常驻缓存。`CPU_sampled` 从分词到解码每 50 ms 采样进程 RSS，`CPU_with_load` 为包含权重加载和预热的进程峰值。正式评测构建数据集及多卡汇总的额外开销需在真实作业中测量。
+
+**四档正式长测**。另提交一次作业，在每个节点执行一次以下命令。
 
 ```bash
 bash majob.sh exp/nvidia_hybrid_128k.yaml
 ```
 
+只查看任务、窗口和输出路径时，运行以下命令。预览不会加载权重或启动评测。
+
+```bash
+bash majob.sh exp/nvidia_hybrid_128k.yaml --print-config
+```
+
+### 权重与评测设置
+
 入口复用此前下载的 [NVIDIA Hybrid 128K](https://huggingface.co/nvidia/mamba2-hybrid-8b-3t-128k/tree/9083d98f63eab81ef260a24317dcf95581c96165) 目录 `/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/nvidia/mamba2-hybrid-8b-3t-128k`，其中包含 `nvidia.json`、原生 Megatron 单分片、SentencePiece 和转换好的快速分词器。各节点先校验一次 SHA256，分阶段启动时检查文件是否变更。缺少文件或混用纯版会停止。全程离线，无需重训、转换权重或安装新包。
 
-四档沿用 `nvidia_3.yaml` 的长测清单、数据和打分，每任务上限 100。32K、128K、256K、1M 分别有 19、19、18、17 个入口，各自分长测 main 和 NIAH 两阶段运行。默认输出为 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-mamba2/nvidia-hybrid-8b-3t-128k/long-4`。自定义路径可设置 `NVIDIA_MAMBA_HYBRID_DIR` 和 `NVIDIA_MAMBA_HYBRID_RESULTS`。附加 `--print-config` 可预览任务。
+[Hybrid 配置](mamba2/exp/nvidia_hybrid_128k.yaml) 沿用 `nvidia_3.yaml` 的长测清单、数据和打分，每任务上限 100。32K、128K、256K、1M 分别有 19、19、18、17 个入口，共 73 个，各自分长测 main 和 NIAH 两阶段运行。默认输出为 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-mamba2/nvidia-hybrid-8b-3t-128k/long-4`。自定义权重目录和正式评测输出目录时，分别将 `NVIDIA_MAMBA_HYBRID_DIR` 和 `NVIDIA_MAMBA_HYBRID_RESULTS` 设为绝对路径。
+
+如需单独离线校验权重及分词器，在 `torch218` 中运行以下命令。Smoke 和正式长测启动时均自动校验，可跳过这一步。
+
+```bash
+python mamba2/fetch_nvidia.py --verify nvidia/mamba2-hybrid-8b-3t-128k
+```
 
 模型的 24 个 SSD 层沿用下文的 A800 Triton 自检和后备路径。4 个完整注意力层用 PyTorch Flash SDPA，按 8 个 KV 头保存历史。每阶段加载后在首个注意力层的实际窗口末端检查分块预填和单步解码。CUDA 缺少所需 Flash 内核时会停止，避免生成巨型掩码。预填计算量仍随长度平方增长。各题复用 KV 空间，只读取本题写入的前缀。rank 0 沿用分批构造请求和本地临时文件，各 rank 按 NVIDIA 词表允许的边界分块处理长文本。
 
 训练长度为 131,072，256K 与 1M 属于外推。每档另留 1,024 个生成位置，日志中的 `extrapolation` 按上下文档位判断，`observed_beyond_trained_context` 按实际送入模型的最长序列判断。1M 窗口单序列分配 17,196,646,400 字节 BF16 KV 和 102,137,856 字节卷积与递推状态，合计约 16.11 GiB，不含权重、激活及工作区。报告单列已用 KV、分配字节和推理峰值。KV 保留率只统计 4 个注意力层，LogKV P3 字节仅供参照。
+
+### 可选的 Hybrid 下载与断点续传
+
+**已有完整权重可跳过本节。** 只在可访问 HF Mirror 的准备机上执行。下载器的默认模型是纯版 4K，单改 `--out` 仍会下载纯版。下方命令在独立进程中选定 Hybrid 的版本和校验值，最多使用 16 个进程。中断后保持相同目录并重复执行，避免对同一目录并发启动多个下载任务。
+
+```bash
+(
+set -e
+cd mamba2
+python -u -c '
+import os
+from pathlib import Path
+import fetch_nvidia as f
+
+f.REPO, f.REVISION, f.FILES = f.HYBRID_REPO, f.HYBRID_REVISION, f.HYBRID_FILES
+out = Path(os.getenv("NVIDIA_MAMBA_HYBRID_DIR") or f.CHECKPOINTS / f.HYBRID_REPO)
+os.environ.pop("NVIDIA_VERIFIED_FILES", None)
+f.prepare(out, workers=16, verify_ssl=True, force=False)
+f.verify(out, f.HYBRID_REPO)
+print("Hybrid SHA256 校验通过", out)
+'
+)
+```
+
+下载从 `hf-mirror.com` 发起，允许镜像返回的受支持签名 CDN 链接。默认校验 TLS。代理重签证书时可指定 `REQUESTS_CA_BUNDLE`。若需复用此前关闭证书校验的下载方式，可将上方的 `verify_ssl=True` 改为 `verify_ssl=False`。此时仍校验 SHA256，但无法验证服务器身份。准备机与评测机未共享目录时，请复制包含 `nvidia.json` 的整个 Hybrid 目录。
 
 ## NVIDIA 纯 Mamba-2 8B，无需训练
 
