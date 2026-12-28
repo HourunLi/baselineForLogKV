@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Run next to majob.sh in log-linear-attention 8ec880a, once per node.
+# Diagnostic only: real Qwen3-8B and ProLong, three in-memory align4k updates.
+# No checkpoint, resume, validation, or export. No added per-layer CUDA synchronization.
+set -eo pipefail
+source "$(dirname "$0")/scripts/node_pycache.sh"
+cd "$(dirname "$0")"
+set -u
+py=${LLA_TRAIN_PYTHON:-python}
+if [[ -z ${LLA_TRAIN_PYTHON:-} && -d /home/ma-user/anaconda3 ]]; then
+    py=/home/ma-user/anaconda3/envs/torch218/bin/python
+fi
+command -v "$py" >/dev/null || { echo "Training interpreter unavailable: $py" >&2; exit 1; }
+if [[ ${1:-} != --worker ]]; then echo "Training Python: $(command -v "$py")" >&2; fi
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TOKENIZERS_PARALLELISM=false LITDATA_DISABLE_VERSION_CHECK=1
+export PATH="/usr/local/cuda-12.8/bin:$PATH"
+export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda-12.8/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+export NCCL_NVLS_ENABLE=0 NCCL_NET_PLUGIN=none NCCL_IB_TIMEOUT=20 NCCL_NET_GDR_LEVEL=2 NCCL_MIN_NCHANNELS=4
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+export NCCL_DEBUG=${NCCL_DEBUG:-INFO} NCCL_DEBUG_SUBSYS=${NCCL_DEBUG_SUBSYS:-INIT,NET}
+export TORCH_NCCL_TRACE_BUFFER_SIZE=2048 TORCH_NCCL_DUMP_ON_TIMEOUT=1 PYTHONFAULTHANDLER=1
+
+if [[ ${1:-} != --worker ]]; then
+    gpus=${GPUS_PER_NODE:-${MA_NUM_GPUS:-$("$py" -c 'import torch; print(torch.cuda.device_count())')}}
+    nodes=${MA_NUM_HOSTS:-1}
+    host=${MASTER_ADDR:-localhost}
+    if [[ -n ${MA_VJ_NAME:-} ]]; then host="${MA_VJ_NAME}-${MA_TASK_NAME}-${MA_MASTER_INDEX:-0}.${MA_VJ_NAME}"; fi
+    if [[ ! $gpus =~ ^[1-9][0-9]*$ || ( $nodes != 1 && $host == localhost ) ]]; then
+        echo "Check MA_NUM_GPUS, MA_NUM_HOSTS and MASTER_ADDR" >&2
+        exit 2
+    fi
+    exec "$py" -m torch.distributed.run --nnodes "$nodes" --nproc_per_node "$gpus" \
+        --node_rank "${VC_TASK_INDEX:-${NODE_RANK:-0}}" --master_addr "$host" --master_port "${MASTER_PORT:-6000}" \
+        --no-python bash "$PWD/lla_first3.sh" --worker
+fi
+
+exec "$py" -u - <<'PY'
+import faulthandler
+import gc
+import os
+import socket
+from datetime import timedelta
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+import yaml
+
+from lla_bench import train_v2 as train
+from lla_bench.triton_runtime import prepare
+
+
+def run_three(cfg, base, cache, device, group, *, formal=True):
+    rank, world = (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
+    gpu = device.type == "cuda"
+    tag = f"[first3 {socket.gethostname()} rank={rank}/{world}]"
+
+    def mark(msg):
+        print(f"{tag} {msg}", flush=True)
+
+    mark(f"start world={world} NCCL_IB_DISABLE={os.getenv('NCCL_IB_DISABLE', 'unset')}")
+    train.preflight(cfg, base, cache, world, rank, formal=formal, group=group)
+    if gpu:
+        with train._preflight_step("GPU", group):
+            torch.cuda.set_device(device)
+            if not torch.cuda.is_bf16_supported():
+                raise RuntimeError("V2 requires BF16 CUDA workers")
+            torch.backends.cuda.enable_math_sdp(False)
+        backend = prepare(device, group=group)
+        mark(f"backend={backend} gpu={torch.cuda.get_device_name(device)}")
+    torch.manual_seed(cfg["seed"])
+    with train._preflight_step("load_teacher", group):
+        teacher = train.load_teacher(base, device=device) if gpu else train.load_teacher(base).float()
+
+    mark("convert teacher and wrap independent FSDP mixers")
+    student = train.convert(teacher, cfg["context_length"], v2=True, borrow_frozen=True).requires_grad_(False)
+    layers = student.backbone.layers
+    for layer in layers:
+        layer.mixer = train.wrap(layer.mixer, device, world)
+    model = torch.nn.ModuleList([layer.mixer for layer in layers])
+    gc.collect()
+    if gpu:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+    name = "align4k"
+    spec = cfg["stages"][name]
+    accumulation = spec["global_batch_size"] // world
+    optimizer = train.build_optimizer(model, cfg, True, device)
+    model.train()
+    batches = train.v2_data.batches(cache, cfg, name, rank, world)
+
+    # These markers describe the host's progress, not GPU completion.
+    def position(i):
+        def before(module, args):
+            if step == 1 and micro == 1:
+                mark(f"step=1 entering mixer={i}/{len(model)}")
+        return before
+
+    for i, mixer in enumerate(model, 1):
+        if i == 1 or i % 6 == 0:
+            mixer.register_forward_pre_hook(position(i))
+    optimizer.register_step_pre_hook(lambda *args: mark(f"step={step} entering AdamW"))
+    mark(f"layers={len(model)} window={spec['window']} accumulation={accumulation}")
+    for step in range(1, 4):
+        total = torch.zeros((), device=device)
+        for micro in range(1, accumulation + 1):
+            mark(f"step={step} micro={micro} reading ProLong")
+            batch = next(batches)
+            if batch.shape != (1, spec["window"] + 1):
+                raise ValueError(f"invalid batch shape {batch.shape}")
+            mark(f"step={step} micro={micro} entering alignment")
+            total += train.microstep(name, spec, model, teacher, batch.to(device), accumulation)
+        mark(f"step={step} reducing loss and gradients")
+        loss, norm = train.update(model, optimizer, cfg, spec, step, total)
+        if step == 1:
+            mark("step=1 entering resource all-reduce")
+            peaks = train.resources(device)
+            if rank == 0:
+                mark(train.memory_line(peaks))
+        mark(f"step={step} returned loss={loss:.6f} grad={norm:.5g}")
+    if gpu:
+        torch.cuda.synchronize(device)
+    if dist.is_initialized():
+        dist.barrier(group=group)
+    mark("PASS 3 align4k updates, no checkpoint written")
+
+
+if __name__ == "__main__":
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    timeout = timedelta(minutes=15)
+    dist.init_process_group("nccl", timeout=timeout)
+    try:
+        group = dist.new_group(backend="gloo", timeout=timeout)
+        with train._preflight_step("config", group):
+            cfg = yaml.safe_load(Path("configs/lla_8b_v2_train.yaml").read_text())
+            train.budget.verify_v2_recipe(cfg)
+            base = Path(os.getenv("LLA_QWEN_BASE") or cfg["base"])
+            data = Path(os.getenv("LLA_PROLONG_CACHE_ROOT") or os.getenv("LLA_PROLONG_DATA") or cfg["prolong"])
+            cache = data / train.prolong.cache_name(base, cfg["context_length"])
+        faulthandler.dump_traceback_later(300, repeat=True)
+        run_three(cfg, base, cache, device, group)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+        dist.destroy_process_group()
+PY
