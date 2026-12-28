@@ -7,7 +7,7 @@ source "$(dirname "$0")/scripts/node_pycache.sh"
 cd "$(dirname "$0")"
 set -u
 first3_usage() {
-    echo "Usage: bash lla_first3.sh [socket|ib-no-ece|ib-no-runtime-connect|ib-no-ro-no-runtime]" >&2
+    echo "Usage: bash lla_first3.sh [socket|ib-no-ece|ib-no-runtime-connect|ib-no-ro-no-runtime|ib-no-gdr]" >&2
     exit 2
 }
 if [[ ${1:-} == --worker ]]; then
@@ -19,7 +19,7 @@ else
 fi
 case "$mode" in
     socket) export NCCL_IB_DISABLE=1 NCCL_NET=Socket ;;
-    ib-no-ece|ib-no-runtime-connect|ib-no-ro-no-runtime)
+    ib-no-ece|ib-no-runtime-connect|ib-no-ro-no-runtime|ib-no-gdr)
         export NCCL_IB_DISABLE=0 NCCL_NET=IB NCCL_IB_TIMEOUT=20 NCCL_NET_GDR_LEVEL=2
         export NCCL_DEBUG_SUBSYS=${NCCL_DEBUG_SUBSYS:-INIT,NET,ENV}
         if [[ $mode == ib-no-ece ]]; then
@@ -27,8 +27,11 @@ case "$mode" in
         else
             export NCCL_IB_ECE_ENABLE=1 NCCL_RUNTIME_CONNECT=0
         fi
-        if [[ $mode == ib-no-ro-no-runtime ]]; then
+        if [[ $mode == ib-no-ro-no-runtime || $mode == ib-no-gdr ]]; then
             export NCCL_IB_PCI_RELAXED_ORDERING=0
+        fi
+        if [[ $mode == ib-no-gdr ]]; then
+            export NCCL_NET_GDR_LEVEL=LOC NCCL_NET_GDR_READ=0 NCCL_NET_GDR_C2C=0
         fi
         ;;
     *) first3_usage ;;
@@ -162,13 +165,16 @@ if __name__ == "__main__":
         expected.update(NCCL_IB_DISABLE="1", NCCL_NET="Socket")
     else:
         ece, runtime = {"ib-no-ece": ("0", "1"), "ib-no-runtime-connect": ("1", "0"),
-                        "ib-no-ro-no-runtime": ("1", "0")}[mode]
+                        "ib-no-ro-no-runtime": ("1", "0"), "ib-no-gdr": ("1", "0")}[mode]
         expected.update(NCCL_IB_DISABLE="0", NCCL_NET="IB", NCCL_IB_TIMEOUT="20", NCCL_NET_GDR_LEVEL="2",
                         NCCL_IB_ECE_ENABLE=ece, NCCL_RUNTIME_CONNECT=runtime)
-        if mode == "ib-no-ro-no-runtime":
+        if mode in ("ib-no-ro-no-runtime", "ib-no-gdr"):
             expected["NCCL_IB_PCI_RELAXED_ORDERING"] = "0"
+        if mode == "ib-no-gdr":
+            expected.update(NCCL_NET_GDR_LEVEL="LOC", NCCL_NET_GDR_READ="0", NCCL_NET_GDR_C2C="0")
     switches = ("NCCL_IB_DISABLE", "NCCL_NET", "NCCL_IB_ECE_ENABLE", "NCCL_RUNTIME_CONNECT",
-                "NCCL_CUMEM_ENABLE", "NCCL_IB_PCI_RELAXED_ORDERING")
+                "NCCL_CUMEM_ENABLE", "NCCL_IB_PCI_RELAXED_ORDERING",
+                "NCCL_NET_GDR_LEVEL", "NCCL_NET_GDR_READ", "NCCL_NET_GDR_C2C")
     settings = " ".join(f"{key}={os.getenv(key, 'unset')}" for key in switches)
     limits = resource.getrlimit(resource.RLIMIT_MEMLOCK)
     soft, hard = ("unlimited" if n == resource.RLIM_INFINITY else f"{n}B" for n in limits)
