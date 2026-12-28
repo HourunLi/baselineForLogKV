@@ -12,7 +12,7 @@
 bash majob.sh configs/lla_8b_v2_train.yaml --smoke
 ```
 
-Smoke 从原始底模开始，按正式配方和完整 ProLong 选块计划，依次在 `align4k`、`align16k`、`align32k`、`kd`、`cpt` 各执行一次完整的优化器更新。阶段间传递更新后的参数，保留全局 batch、梯度累积和原学习率计划的首步。不读取正式断点，不运行验证集，不保存或导出。看到 `[smoke] PASS 5 stages` 后，单独提交方案 B 正式训练。
+Smoke 从原始底模开始，按正式配方和完整 ProLong 选块计划，依次在 `align4k`、`align16k`、`align32k`、`kd`、`cpt` 各连续更新 3 步，共 15 步。每阶段使用同一个 AdamW，沿用正式全局 batch、梯度累积和该阶段前 3 步的学习率。阶段间传递更新后的参数并重建优化器。Smoke 不读取正式断点，不运行验证集，不保存或导出。看到 `[smoke] PASS 5 stages, 3 updates per stage` 后，单独提交方案 B 正式训练。
 
 ```bash
 bash majob.sh configs/lla_8b_v2_train.yaml
@@ -55,9 +55,9 @@ V2 正式训练和 smoke 强制 `NCCL_IB_DISABLE=1`、`NCCL_NET=Socket`、`NCCL_
 
 多机使用 `HYBRID_SHARD`。4 × 8 时，节点内 8 卡分片，4 个节点上相同本地序号的卡同步梯度。全局范数只计一份梯度，全局损失仍计入全部样本。仅含全局 rank 0 的分片组写入断点，恢复时各组读取同一份快照。单机多卡沿用 `FULL_SHARD`。日志中的 `[V2]` 和 `[FSDP]` 显示设置和分组。
 
-Smoke 每阶段在 rank 0 打印一条 `[smoke] stage=...`。同步 CUDA 后按最慢 rank 的 `max_rank_seconds` 计算 `global_tok_s`。计时从读取批次到参数更新完成，含首步编译和优化器状态初始化，不含模型加载和重新包装。五个首步的速度仅供诊断，长期吞吐看正式训练日志。
+Smoke 在 rank 0 逐步打印 `[smoke] stage=...`。计时从读取批次到参数更新完成，两端同步 CUDA，`max_rank_seconds` 取各 rank 最大值。第 1 步包含 AdamW 状态初始化，可能还包含编译。每阶段的 `[smoke-summary] stage=... steps=2-3` 只统计随后两步，`mean_max_rank_seconds` 是两次单步耗时的均值，`global_tok_s` 是两步全局输入 token 总数除以两步耗时之和。模型加载和重新包装不计时。长期吞吐仍看正式训练日志。
 
-每阶段的 `max_rank_peak_allocated` 和 `max_rank_peak_reserved` 分别为各卡中最大的张量与分配器保留显存峰值。KD 峰值还覆盖转为全参数训练时的重新包装。`rank0_rss` 和 `max_rank_rss` 给出步末进程内存，`peak_rss` 为进程启动以来的历史峰值。`rank0_cgroup_current` 和 `max_rank_cgroup_current` 分别为 rank 0 所在容器的当前用量及所有可读容器用量的最大值，不可读时显示 `n/a`。
+第 2、3 步开始前分别重置显存峰值统计，保留分配器缓存和 AdamW 状态。`max_rank_peak_allocated` 和 `max_rank_peak_reserved` 分别为各卡中最大的张量与分配器保留显存峰值。KD 第 1 步的峰值还覆盖全参数训练前的重新包装。`rank0_rss` 和 `max_rank_rss` 给出步末进程内存，`peak_rss` 为进程启动以来的历史峰值。`rank0_cgroup_current` 和 `max_rank_cgroup_current` 分别为 rank 0 所在容器的当前用量及所有可读容器用量的最大值，不可读时显示 `n/a`。汇总行给出后两步的显存峰值和两次步末 CPU 内存读数的最大值。
 
 每个节点的本地 rank 0 打印 `[preflight]`。先对照各节点最后完成的阶段和最早报错的 rank。`peak_rss_bytes` 是单进程历史峰值。系统支持时还会显示当前进程 `rss_bytes`、容器用量 `memory.current`、上限 `memory.max` 和累计 `oom_kill`。比较同一作业中计数的增量。只看 NCCL 重试或 watchdog 超时无法判定内存不足。单独运行 `--preflight` 只检查本地输入，不测试跨节点通信或实际模型加载。
 

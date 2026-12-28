@@ -1,5 +1,7 @@
 """Streaming export and phase-boundary checkpoints preserve the original tensor values."""
 
+import json
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -174,3 +176,39 @@ def test_checkpoint_rejects_linked_slot_or_state(tmp_path, link_slot):
         v2_checkpoint.save(tmp_path, 3, torch.nn.Linear(2, 2), None, dict(stage="kd", training_stages={"kd": {}}))
     assert shard.read_bytes() == b"keep"
     assert (other / "DONE").read_text() == "2"
+
+
+def test_v2_4cf3d03_resume_requires_same_topology_and_inputs(tmp_path):
+    # Recorded source_sha256 from the last single-step smoke release.
+    source = {
+        "train_student.py": "ae41effcf0e0469e1b77d549182f370c8e64f918c26cf66697f1b2f12a063efe",
+        "model.py": "1af618c0c99f81f1b1dec9566987000793ef8cf5e4ffa31a47c5a64d237422e6",
+        "recurrence.py": "665c4069f9effca948ae74456171683515dd5947818f4feb042527e1bf6b2bfc",
+        "prolong.py": "b60c6b4a7467a11436a594281d08992db468e49ae6d8c299dbbc7053f022fcab",
+        "student.py": "64efa208a557867de7f24f8eb7619ec3d0fb5709f29940813a0b4ace4aea3d9e",
+        "train_v2.py": "525bb8e63438ab5010406e57687f087bc7c8d21dc08751d6e36e6549fb11d6df",
+        "v2_data.py": "7ea2457fc502e9120cabbc513f621a2a2dfe7ff0997c2f008790d73878f1d4bd",
+        "v2_checkpoint.py": "78b7dcd48e106e925a3188cc30477cb607b5c2d8dc66cfcd292e62776e180d4d",
+        "v2_loss.py": "c7455d019315665cafac7f2c9af58a14546aee4756e76f65703ec10e6f4e0dbc",
+        "litgpt/chunked_loss.py": "57e3c82548c377f90514dbb889134118a7513dc97c85682343e3c878f70e8af2",
+        "triton_runtime.py": "ff7e0ac8eabc5c6807a5ebea9e680b5b63dbac014bfabeb2bbe5b00fdfa18f9a",
+        "triton_local.py": "5975c49b3e779d06d4f15255bee9349a099da03da5bb6cba9a029e2b51222264",
+        "triton_scan.py": "8b1e4dc22d03dc73c37d55eefacb5fa61e369b8c16b6b190a9924dac814090ea",
+        "triton_decode.py": "3afcb68bbf06681f6064052ff1db4283b62d27558d9c12f9588429630f7ba2c0"
+    }
+    folder = tmp_path / "resume-1"
+    folder.mkdir()
+    old = dict(source_sha256=source, fsdp=dict(strategy="HYBRID_SHARD", shard_size=8, replica_size=4),
+               world_size=32, recipe={"seed": 1}, teacher_sha256="a", index_sha256="b",
+               selection_sha256="c", versions={"torch": "2.11.0"})
+    (folder / "DONE").write_text("1")
+    (folder / "progress.json").write_text(json.dumps(dict(generation=1, identity=old)))
+    current = dict(old, source_sha256={"train_v2.py": "updated"})
+    assert v2_checkpoint.latest(tmp_path, current)[:2] == (1, folder)
+    for key in old.keys() - {"source_sha256"}:
+        with pytest.raises(ValueError, match="changed"):
+            v2_checkpoint.latest(tmp_path, dict(current, **{key: None}))
+    source["train_v2.py"] = "unknown"
+    (folder / "progress.json").write_text(json.dumps(dict(generation=1, identity=old)))
+    with pytest.raises(ValueError, match="changed"):
+        v2_checkpoint.latest(tmp_path, current)

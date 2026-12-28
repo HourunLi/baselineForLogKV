@@ -1,6 +1,6 @@
 """Exercise two simulated nodes on four CPU/Gloo workers."""
 import os
-from unittest.mock import Mock
+from itertools import islice
 
 import pytest
 import torch
@@ -41,38 +41,51 @@ def worker(rank, tmp, config, base, cache):
                 run(root)
         run(root)
 
-        microstep = train_v2.microstep
-        first = {name: next(v2_data.batches(cache, config, name, rank, 4)) for name in config["stages"]}
-        seen = []
+        microstep, update = train_v2.microstep, train_v2.update
+        expected = [(name, batch) for name in config["stages"]
+                    for batch in islice(v2_data.batches(cache, config, name, rank, 4), 3)]
+        seen, updates = [], []
 
         def check_batch(name, spec, model, teacher, batch, accumulation):
             assert accumulation == 1
-            assert torch.equal(batch, first[name])
+            stage, sample = expected[len(seen)]
+            assert name == stage and torch.equal(batch, sample)
             seen.append(name)
             return microstep(name, spec, model, teacher, batch, accumulation)
+
+        def check_update(model, optimizer, config, spec, step, total, replicas):
+            assert isinstance(optimizer, torch.optim.AdamW)
+            if step > 1:
+                assert optimizer.state
+                for state in optimizer.state.values():
+                    assert state["step"].item() == step - 1
+                    assert "exp_avg" in state and "exp_avg_sq" in state
+            result = update(model, optimizer, config, spec, step, total, replicas)
+            assert {state["step"].item() for state in optimizer.state.values()} == {step}
+            updates.append((seen[-1], step))
+            return result
 
         def timestamps():
             return {p: p.stat().st_mtime_ns for p in [root, *root.rglob("*")]}
 
         before = timestamps()
-        update = Mock(wraps=train_v2.update)
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(train_v2, "microstep", check_batch)
-            patch.setattr(train_v2, "update", update)
+            patch.setattr(train_v2, "update", check_update)
             patch.setattr(v2_checkpoint, "latest", lambda *args: pytest.fail("smoke read a snapshot"))
             run(root, smoke=True)
-        assert update.call_count == len(config["stages"])
-        assert seen == list(first)
+        assert updates == [(name, step) for name in config["stages"] for step in (1, 2, 3)]
+        assert seen == [name for name, _ in updates]
         assert timestamps() == before
     finally:
         dist.destroy_process_group()
 
 
 def test_hybrid_resume_and_smoke(tmp_path):
-    config, base, cache = fixture(tmp_path, blocks=36)
+    config, base, cache = fixture(tmp_path, blocks=56)
     config["validation_blocks"] = 4
     for stage in config["stages"].values():
-        stage["global_batch_size"] = 4
+        stage.update(global_batch_size=4, steps=4)
     torch.multiprocessing.spawn(worker, args=(tmp_path, config, base, cache), nprocs=4)
     paths = [tmp_path / name / "cpt" for name in ("full", "hybrid")]
     full, hybrid = [checkpoint_report(path, verify_all=True) for path in paths]
@@ -81,7 +94,7 @@ def test_hybrid_resume_and_smoke(tmp_path):
     assert hybrid["runtime"]["resume"]["stage"] == "kd"
     assert hybrid["runtime"]["resume"]["step"] == 2
     assert hybrid["data_plan"] == full["data_plan"]
-    assert hybrid["total_input_tokens"] == full["total_input_tokens"] == 960
+    assert hybrid["total_input_tokens"] == full["total_input_tokens"] == 1664
     for name in config["stages"]:
         expected, actual = full["training_stages"][name], hybrid["training_stages"][name]
         torch.testing.assert_close(actual["validation"], expected["validation"], rtol=1e-5, atol=1e-6)

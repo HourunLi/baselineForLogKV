@@ -1,4 +1,4 @@
-"""One synchronized optimizer step per V2 stage, including batch loading."""
+"""Three synchronized optimizer steps per V2 stage, including batch loading."""
 import resource
 import sys
 import time
@@ -9,9 +9,11 @@ import torch
 import torch.distributed as dist
 
 
-def start(device, group):
+def start(device, group, step):
     if device.type == "cuda":
         torch.cuda.synchronize(device)
+        if step > 1:  # Step 1 includes the KD rewrap peak.
+            torch.cuda.reset_peak_memory_stats(device)
     if dist.is_initialized():
         dist.barrier(group=group)
     return time.monotonic_ns()
@@ -26,7 +28,14 @@ def _cgroup_current():
     return -1  # MAX ignores unavailable samples.
 
 
-def finish(started, device, group, name, spec, loss, norm):
+def _memory(scope, samples):
+    return " ".join(
+        f"{scope}_{key}=" + (f"{value / 2**30:.3f}GiB" if value >= 0 else "n/a")
+        for key, value in samples.items()
+    )
+
+
+def finish(started, device, group, name, spec, loss, norm, step, rows):
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     elapsed_ns = time.monotonic_ns() - started
@@ -47,9 +56,15 @@ def finish(started, device, group, name, spec, loss, norm):
 
     seconds = elapsed_ns / 1e9
     tokens = spec["global_batch_size"] * spec["window"]
-    memory = " ".join(
-        f"{scope}_{key}=" + (f"{value / 2**30:.3f}GiB" if value >= 0 else "n/a")
-        for scope, samples in (("rank0", local), ("max_rank", metrics)) for key, value in samples.items()
-    )
-    print(f"[smoke] stage={name} step=1 loss={loss:.6f} grad={norm:.5g} tokens={tokens} "
-          f"max_rank_seconds={seconds:.6f} global_tok_s={tokens / seconds:.1f} {memory}", flush=True)
+    print(f"[smoke] stage={name} step={step} loss={loss:.6f} grad={norm:.5g} tokens={tokens} "
+          f"max_rank_seconds={seconds:.6f} global_tok_s={tokens / seconds:.1f} "
+          f"{_memory('rank0', local)} {_memory('max_rank', metrics)}", flush=True)
+
+    if step > 1:
+        rows.append((seconds, metrics))
+    if step == 3:
+        total = sum(duration for duration, _ in rows)
+        maxima = {key: max(row[key] for _, row in rows) for key in metrics if key != "peak_rss"}
+        print(f"[smoke-summary] stage={name} steps=2-3 tokens={2 * tokens} "
+              f"mean_max_rank_seconds={total / 2:.6f} global_tok_s={2 * tokens / total:.1f} "
+              f"{_memory('max_rank', maxima)}", flush=True)

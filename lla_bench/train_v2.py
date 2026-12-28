@@ -27,6 +27,7 @@ from .train_student import distill_backward, runtime_report
 
 
 PROCESS_GROUP_TIMEOUT = timedelta(hours=2)
+SMOKE_STEPS = 3
 
 
 def _peak_rss_bytes():
@@ -315,10 +316,13 @@ def train_stage(root, config, cache, model, teacher, name, device, rank, world, 
     model.train()
     if smoke:
         from . import v2_smoke
-        started = v2_smoke.start(device, group)
+        rows = []
     batches = v2_data.batches(cache, config, name, rank, world, start_step=start)
     t0 = time.monotonic()
-    for step in range(start + 1, steps + 1):
+    stop = SMOKE_STEPS if smoke else steps
+    for step in range(start + 1, stop + 1):
+        if smoke:
+            started = v2_smoke.start(device, group, step)
         total = torch.zeros((), device=device)
         for _ in range(accumulation):
             batch = next(batches)
@@ -327,8 +331,8 @@ def train_stage(root, config, cache, model, teacher, name, device, rank, world, 
             total += microstep(name, spec, model, teacher, batch.to(device), accumulation)
         loss, norm = update(model, optimizer, config, spec, step, total, replicas)
         if smoke:
-            v2_smoke.finish(started, device, group, name, spec, loss, norm)
-            return generation
+            v2_smoke.finish(started, device, group, name, spec, loss, norm, step, rows)
+            continue
         if step == start + 1 or step % 10 == 0 or step == steps:
             peaks = resources(device)
             if rank == 0:
@@ -372,6 +376,9 @@ def run(config, base, cache, root, device, *, formal=True, group=None, smoke=Fal
     if rank == 0:
         print(f"[V2] smoke={smoke} fsdp={topology} nccl={runtime['nccl']}", flush=True)
     if smoke:
+        for name, spec in config["stages"].items():
+            if spec["steps"] < SMOKE_STEPS:
+                raise ValueError(f"smoke requires at least {SMOKE_STEPS} steps in {name}")
         generation, folder, progress = 0, None, None
     else:
         if world > 1:
@@ -449,7 +456,7 @@ def run(config, base, cache, root, device, *, formal=True, group=None, smoke=Fal
         progress = None
     if smoke:
         if rank == 0:
-            print(f"[smoke] PASS {len(names)} stages: {' '.join(names)}", flush=True)
+            print(f"[smoke] PASS {len(names)} stages, {SMOKE_STEPS} updates per stage: {' '.join(names)}", flush=True)
         return
     report = dict(version=2, stage="cpt", actual_steps=records["cpt"]["steps"], recipe=config,
                   teacher_path=str(base), teacher_sha256=identity["teacher_sha256"], world_size=world,
@@ -476,7 +483,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--print-config", action="store_true")
     mode.add_argument("--preflight", action="store_true")
-    mode.add_argument("--smoke", action="store_true", help="Run one full update per stage without reading or writing snapshots")
+    mode.add_argument("--smoke", action="store_true",
+                      help=f"Run the first {SMOKE_STEPS} full updates per stage without reading or writing snapshots")
     args = parser.parse_args()
     if args.print_config or args.preflight:
         launch(args)

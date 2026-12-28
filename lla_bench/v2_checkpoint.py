@@ -34,16 +34,20 @@ def latest(root, identity):
                 continue
             old = meta["identity"]
             if old != identity:
-                # Only known pre-topology FULL_SHARD snapshots can be resharded on resume.
                 source = old.get("source_sha256")
                 digest = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
                 expected = dict(identity, source_sha256=source)
-                expected.pop("fsdp", None)
-                if (digest not in {"e7caf5d766663122bee771f992cb917c65ce23a60fac85013239e80cce989054",
-                                    "b599f05639c331858c6a9e87ed7ed862faa4fee65d075b6f291046cd430c5478",
-                                    "7af6eb706e99df4c3b9c1cc579305acdd37061d91c3dc882da7c08eea28a7a25",
-                                    "586608005eff7a5ef2b4b1dc18d4db1df3c292a200f0178b0035192766994347"}
-                        or old != expected):
+                if digest in {
+                    "e7caf5d766663122bee771f992cb917c65ce23a60fac85013239e80cce989054",
+                    "b599f05639c331858c6a9e87ed7ed862faa4fee65d075b6f291046cd430c5478",
+                    "7af6eb706e99df4c3b9c1cc579305acdd37061d91c3dc882da7c08eea28a7a25",
+                    "586608005eff7a5ef2b4b1dc18d4db1df3c292a200f0178b0035192766994347",
+                }:
+                    # Only known pre-topology FULL_SHARD snapshots can be resharded on resume.
+                    expected.pop("fsdp", None)
+                elif digest != "d9d3f6feea59916b10dc5d31a6b2c58c0b5ab6ef685ae6b0d7066ebbee3e76d1":  # 4cf3d03
+                    raise ValueError(f"V2 code changed since {folder}")
+                if old != expected:
                     raise ValueError(f"V2 recipe, data, teacher, world size or code changed since {folder}")
             candidates.append((meta["generation"], folder, meta))
     return max(candidates) if candidates else (0, None, None)
