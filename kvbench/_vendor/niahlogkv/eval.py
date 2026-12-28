@@ -1569,11 +1569,24 @@ class LogKVLM(LM):
                 dist.recv_object_list(packet, src=0, group=self.process_group)
                 if packet[0] is None:
                     return
+                if isinstance(packet[0], str):
+                    raise RuntimeError(packet[0])
                 yield packet[0]
         else:
             if world > 1:
                 _broadcast_obj(kind, group=self.process_group)
-            for shards in request_batches(self, kind, requests, world):
+            batches = request_batches(self, kind, requests, world)
+            while True:
+                try:
+                    shards = next(batches, None)
+                except Exception as error:
+                    # Workers are waiting for the next token batch, not a collective.
+                    for rank in range(1, world):
+                        dist.send_object_list([f"Rank 0 {kind} encoding failed: {error}"],
+                                              dst=rank, group=self.process_group)
+                    raise
+                if shards is None:
+                    break
                 for rank, shard in enumerate(shards):
                     if kind == "generate_until":
                         for job in shard:
@@ -1581,6 +1594,7 @@ class LogKVLM(LM):
                                                                global_request_index=job.index, rank=rank)
                     if rank:
                         dist.send_object_list([shard], dst=rank, group=self.process_group)
+                        shard.clear()
                 yield shards[0]
             for rank in range(1, world):
                 dist.send_object_list([None], dst=rank, group=self.process_group)
@@ -1599,6 +1613,7 @@ class LogKVLM(LM):
                 if not completed:
                     _host_memory(self._progress[0])
                 m, c = len(metrics), len(compression)
+                self.suffix_tokens, self.prefix_tokens = job.suffix_tokens, job.prefix_tokens
                 values = run(job)
                 if len(values) != job.count:
                     raise RuntimeError(f"{label}: expected {job.count} responses, got {len(values)}")
@@ -1608,17 +1623,28 @@ class LogKVLM(LM):
                 # Hash each logical option exactly as if it ran separately. The shared prefix
                 # is hashed once. These IDs precede the evaluator's left-truncation step.
                 base = hashlib.sha256()
-                for part in (parts[:1] if job.count > 1 else parts):
+                doc_hash = None
+                for i, part in enumerate(parts[:1] if job.count > 1 else parts):
                     ids = np.asarray(part, dtype="<i8")
                     base.update(ids.size.to_bytes(8, "little"))
                     base.update(ids)
+                    if i == 0 and kind != "loglikelihood_rolling":
+                        # Hash only the retained document, excluding both question edges.
+                        end = len(ids) - job.suffix_tokens
+                        begin = end - compression[c]["document_tokens"]
+                        doc_hash = hashlib.sha256(ids[begin:end]).hexdigest()
                 for option, record in enumerate(compression[c:]):
                     digest = base
                     if job.count > 1:
                         digest = base.copy()
                         digest.update(np.asarray((1, parts[1][option]), dtype="<i8"))
                     record.update(task=job.task, request_index=job.index + (option if job.count > 1 else 0),
-                                  input_sha256=digest.hexdigest(), shared_choices=job.count)
+                                  input_sha256=digest.hexdigest(), shared_choices=job.count,
+                                  document_sha256=doc_hash, boundary=job.boundary,
+                                  query_visibility=(job.boundary if job.boundary in ("last_token", "continuation")
+                                                    else "query_agnostic"),
+                                  isolated_question_prefix=bool(job.prefix_tokens),
+                                  question_prefix_tokens=job.prefix_tokens, question_suffix_tokens=job.suffix_tokens)
                 local.append((job.index, values, rows, compression[c:]))
                 del metrics[m:], compression[c:]
                 completed += len(values)
@@ -1720,6 +1746,13 @@ class LogKVLM(LM):
                 break
         return torch.cat(out)
 
+    def _trim_prompt(self, tokens, keep):
+        # Math.Find repeats a question before the document. Only the document may lose its start.
+        prefix = self.prefix_tokens
+        if prefix:
+            return np.concatenate((tokens[:prefix], tokens[prefix - keep:]))
+        return tokens[-keep:]
+
     def _score_tokens(
         self, ctx_enc: list[int] | np.ndarray, cont_enc: list[int] | np.ndarray, *, request_type: str = "loglikelihood",
         choices: list[int] | None = None,
@@ -1741,7 +1774,7 @@ class LogKVLM(LM):
                 cont_enc = cont_enc[-(max_len - 1):]
                 ctx_enc = []
             else:
-                ctx_enc = ctx_enc[-keep_ctx_len:]
+                ctx_enc = self._trim_prompt(ctx_enc, keep_ctx_len)
             for _ in range(len(choices) if choices else 1):
                 self._warn_truncation(request_type, len(ctx_enc))
 
@@ -1752,10 +1785,12 @@ class LogKVLM(LM):
         inps = torch.as_tensor(np.concatenate((ctx_enc, cont_enc)), dtype=torch.long, device=self._device)[None]
         seq_len = inps.size(1)
         ctx_len = len(ctx_enc)
-        # A single label is fully scored by the final context row on dense-prefill methods.
-        # Keep the configured reservation, but do not run an unused one-token second pass.
-        prompt_only = len(cont_enc) == 1 and self.full_prompt_prefill
-        forwarded = seq_len - int(prompt_only)
+        # The last prompt row predicts a single label. The adapter still forwards the
+        # question separately against the frozen cache; only the unused label input is skipped.
+        rolling = request_type == "loglikelihood_rolling"
+        skip_label = not rolling and len(cont_enc) == 1 and getattr(self, "skip_unscored_label", False)
+        full_prefill_only = skip_label and not self.suffix_tokens
+        forwarded = seq_len - int(skip_label)
 
         with torch.no_grad():
             # Score through whichever eval cache was selected. In LogKV mode,
@@ -1771,18 +1806,18 @@ class LogKVLM(LM):
                 else:
                     t0 = time.perf_counter()
                     # Only the scoring span needs logits.
-                    if prompt_only:
+                    if skip_label:
                         self.reserve = 1
                         logits = self._forward(inps[0, :ctx_len], 0, ctx_len - 1)
                     else:
-                        logits = self.score_forward(inps[0], ctx_len)
+                        logits = self.score_forward(inps[0], ctx_len, rolling=rolling)
                     _synchronize_inference_device(self._device)
                     forward_time = time.perf_counter() - t0
                 peak_memory = _inference_peak_memory(self._device)
                 self.compression_metrics.append({
                     "request_type": request_type, "rank": _global_rank(),
                     "context_len": ctx_len, "cont_len": len(cont_enc),
-                    "full_prefill_only": prompt_only,
+                    "full_prefill_only": full_prefill_only,
                     **cache_compression_snapshot(self.model, forwarded),
                 })
             finally:
@@ -1793,7 +1828,7 @@ class LogKVLM(LM):
         self.ppl_metrics.append({
             "rank": _global_rank(), "request_type": request_type,
             "total_seq_len": seq_len, "context_len": ctx_len, "forwarded_tokens": forwarded,
-            "full_prefill_only": prompt_only,
+            "full_prefill_only": full_prefill_only,
             "cont_len": len(cont_enc),
             "forward_time_s": forward_time,
             "forward_time_ms": forward_time * 1000,
@@ -1968,7 +2003,8 @@ class LogKVLM(LM):
                     answers.append(self.tokenizer.decode(torch.tensor(answer, dtype=torch.long)))
                 self.compression_metrics.append({
                     "request_type": "generate_turns", "rank": _global_rank(), "sample_id": sample_id,
-                    "prompt_len": context_len, "turns": len(asked), **cache_compression_snapshot(self.model, pos),
+                    "prompt_len": context_len, "first_turn_prompt_len": context_len + asked[0].numel(),
+                    "turns": len(asked), **cache_compression_snapshot(self.model, pos),
                 })
             finally:
                 self._reset_eval_cache()
@@ -1995,18 +2031,19 @@ class LogKVLM(LM):
                 return [self._generate_turns(prompt, gen_args["turn_separator"], max_new_tokens, sample_id,
                                              encoded=encoded)]
 
-            prompt_tensor = torch.as_tensor(encoded[0], device=self._device)
-            original_prompt_tokens = int(prompt_tensor.size(0))
+            token_ids = encoded[0]
+            original_prompt_tokens = len(token_ids)
             prompt_token_offset = 0
 
             # 🌟 安全阀：为生成的新 Token 预留空间
             max_len = self.model.max_seq_length
-            if prompt_tensor.size(0) + max_new_tokens > max_len:
+            if original_prompt_tokens + max_new_tokens > max_len:
                 keep_prompt_len = max_len - max_new_tokens
-                prompt_token_offset = int(prompt_tensor.size(0) - keep_prompt_len)
-                prompt_tensor = prompt_tensor[-keep_prompt_len:]
+                prompt_token_offset = original_prompt_tokens - keep_prompt_len
+                token_ids = self._trim_prompt(token_ids, keep_prompt_len)
                 self._warn_truncation("generate_until", keep_prompt_len)
 
+            prompt_tensor = torch.as_tensor(token_ids, device=self._device)
             total_max_len = prompt_tensor.size(0) + max_new_tokens
             prompt_len = prompt_tensor.size(0)
 
@@ -2119,7 +2156,11 @@ def _compression_coverage(samples):
         # The last teacher-forced input does not predict a scored target.
         stop = record["processed_tokens"]
         if "cont_len" in record:
-            stop = record["context_len"] + record["cont_len"] - 1
+            prompt_len = record["context_len"]
+            stop = prompt_len + record["cont_len"] - 1
+        else:
+            prompt_len = record.get("first_turn_prompt_len", record["prompt_len"])
+        record["first_prediction_read_compressed_history"] = first is not None and first < prompt_len
         record["read_compressed_history"] = first is not None and first < stop
         task["compressed_history"] += int(record["read_compressed_history"])
     return counts

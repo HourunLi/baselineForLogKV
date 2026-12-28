@@ -78,6 +78,17 @@ def _torch_attention(q, k, v, decay):
     return output.view(1, heads, rows, dim), mass.view(1, heads, length)
 
 
+def causal(q, k, v):
+    """Bottom-right causal GQA. CUDA must never create a quadratic score mask."""
+    if q.is_cuda:
+        from flash_attn import flash_attn_func
+        y = flash_attn_func(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), causal=True)
+        return y.transpose(1, 2)
+    rows, length = q.size(2), k.size(2)
+    mask = None if rows == 1 else torch.ones(rows, length, device=q.device, dtype=torch.bool).tril_(length - rows)
+    return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+
+
 class CascadeCache:
     """Per-layer, batch-one cache. K, V and non-sink EMA are the only private buffers."""
 
@@ -91,9 +102,48 @@ class CascadeCache:
         self.keys = self.values = self.scores = None
         self.reset()
 
-    def reset(self):
+    def reset(self, reserve=0):
+        self.document_capacity = self.capacity - reserve
+        if reserve < 0 or reserve % self.levels or self.document_capacity <= self.sinks:
+            raise ValueError("Reserve must leave equal, nonempty document levels")
+        self.document_tokens = None
+        self.prefill_kept = self.prefix_tokens = 0
+        self.isolate_prefix = False
         self.length = self.processed_tokens = 0
         self.first_compressed_read = None
+
+    def freeze(self, prefix_tokens):
+        self.document_tokens = self.processed_tokens
+        self.prefill_kept = self.length
+        if self.first_compressed_read is not None:
+            self.first_compressed_read += prefix_tokens
+
+    def _append(self, q, k, v):
+        # Frozen document slots and their EMA never participate in another eviction.
+        total = self.length + k.size(2)
+        if total - self.prefill_kept > self.capacity - self.document_capacity:
+            raise ValueError("KV append exceeds the reserved capacity")
+        self.keys[..., self.length:total, :].copy_(k)
+        self.values[..., self.length:total, :].copy_(v)
+        self.processed_tokens += k.size(2)
+        self.length = total
+        if self.isolate_prefix:
+            self.prefix_tokens = k.size(2)
+            # The leading Math.Find question occupies [-prefix, 0) and sees only itself.
+            cos = self.cos[:, 1:self.prefix_tokens + 1].flip(1)
+            sin = -self.sin[:, 1:self.prefix_tokens + 1].flip(1)
+            return causal(apply_rope(q, cos, sin), apply_rope(k, cos, sin), v)
+
+        end = total - self.prefix_tokens
+        q = apply_rope(q, self.cos[:, end - q.size(2):end], self.sin[:, end - q.size(2):end])
+        cos, sin = self.cos[:, :end], self.sin[:, :end]
+        if self.prefix_tokens:
+            # Physical order is [compacted document, leading question, trailing suffix].
+            d = self.prefill_kept
+            cos = torch.cat((cos[:, :d], self.cos[:, 1:self.prefix_tokens + 1].flip(1), cos[:, d:]), 1)
+            sin = torch.cat((sin[:, :d], -self.sin[:, 1:self.prefix_tokens + 1].flip(1), sin[:, d:]), 1)
+        rotated = apply_rope(self.keys[..., :total, :], cos, sin)
+        return causal(q, rotated, self.values[..., :total, :])
 
     @property
     def allocated_bytes(self):
@@ -104,15 +154,17 @@ class CascadeCache:
         if k.shape != v.shape or q.size(0) != 1 or k.size(0) != 1 or q.size(1) % k.size(1) or q.shape[2:] != k.shape[2:]:
             raise ValueError("Expected batch-one grouped Q/K/V in [1, heads, tokens, dim] order")
         _, groups, count, dim = k.shape
-        room = self.capacity - self.sinks
+        room = self.document_capacity - self.sinks
         if self.keys is None:
             self.keys = k.new_empty(1, groups, self.capacity, dim)
             self.values = torch.empty_like(self.keys)
-            self.scores = k.new_empty(1, groups, room)
-        if self.first_compressed_read is None and self.processed_tokens > self.length:
+            self.scores = k.new_empty(1, groups, self.capacity - self.sinks)
+        if not self.isolate_prefix and self.first_compressed_read is None and self.processed_tokens > self.length:
             self.first_compressed_read = self.processed_tokens
+        if self.document_tokens is not None:
+            return self._append(q, k, v)
         total = self.length + count
-        if total <= self.capacity:
+        if total <= self.document_capacity:
             # Append directly. A strided view over the used positions is sufficient
             # for grouped attention, including flash-attn's last-dimension contract.
             self.keys[..., self.length:total, :].copy_(k)
@@ -138,18 +190,18 @@ class CascadeCache:
         if old:
             scores[..., :old].add_(self.scores[..., :old] * self.beta ** count)
 
-        if total > self.capacity:
+        if total > self.document_capacity:
             unchanged, keep = _retained(scores, room, self.levels, self.processed_tokens - self.sinks)
             if unchanged:
                 self.scores[..., :unchanged].copy_(scores[..., :unchanged])
-            self.scores[..., unchanged:].copy_(scores.gather(-1, keep))
+            self.scores[..., unchanged:room].copy_(scores.gather(-1, keep))
             selected = (keep + self.sinks).unsqueeze(-1).expand(-1, -1, -1, dim)
             for dest, src in ((self.keys, k), (self.values, v)):
                 if self.length < self.sinks:
                     dest[..., :self.sinks, :].copy_(src[..., :self.sinks, :])
-                torch.gather(src, -2, selected, out=dest[..., self.sinks + unchanged:, :])
+                torch.gather(src, -2, selected, out=dest[..., self.sinks + unchanged:self.document_capacity, :])
         else:
             self.scores[..., :scores.size(-1)].copy_(scores)
-        self.length = min(total, self.capacity)
+        self.length = min(total, self.document_capacity)
         self.processed_tokens += count
         return output

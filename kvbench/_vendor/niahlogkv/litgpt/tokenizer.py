@@ -1,6 +1,8 @@
 # Copyright Lightning AI. Licensed under the Apache License 2.0, see LICENSE file.
 
+import hashlib
 import json
+import re
 import warnings
 from functools import cached_property
 from collections.abc import Iterable, Iterator
@@ -9,6 +11,14 @@ from pathlib import Path
 import torch
 
 from kvbench._vendor.niahlogkv.litgpt.utils import fix_and_load_json
+
+
+# This Qwen3 tokenizer normalizes NFC, isolates an optional leading space with
+# each word before BPE, and has no added tokens containing spaces. Never apply
+# this split to other vocabularies or cut inside an unknown run.
+_QWEN3_SHA256 = "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
+_WORD_BREAK = re.compile(r"(?<=[A-Za-z0-9]) (?=[A-Za-z])")
+_CHARS = 65536
 
 
 class Tokenizer:
@@ -70,7 +80,9 @@ class Tokenizer:
         if (vocabulary_path := checkpoint_dir / "tokenizer.json").is_file():
             from tokenizers import Tokenizer as HFTokenizer
 
-            self.processor = HFTokenizer.from_file(str(vocabulary_path))
+            data = vocabulary_path.read_bytes()
+            self._qwen3 = hashlib.sha256(data).hexdigest() == _QWEN3_SHA256
+            self.processor = HFTokenizer.from_buffer(data)
             self.backend = "huggingface"
 
             if (special_tokens_path := checkpoint_dir / "tokenizer_config.json").is_file():
@@ -165,11 +177,17 @@ class Tokenizer:
         max_length: int = -1,
     ) -> torch.Tensor:
         if self.backend == "huggingface":
-            tokens = self.processor.encode(string).ids
+            tokens, _, _ = self._hf_ids(string, 0, len(string))
         elif self.backend == "sentencepiece":
             tokens = self.processor.encode(string)
         else:
             raise RuntimeError(f"`{self.backend}` is not supported.")
+        tokens = self._special_tokens(tokens, bos, eos)
+        if max_length > 0:
+            tokens = tokens[:max_length]
+        return torch.tensor(tokens, dtype=torch.int, device=device)
+
+    def _special_tokens(self, tokens, bos, eos):
         if tokens is None:
             raise ValueError("`self.processor` returned tokens of None value.")
 
@@ -188,9 +206,56 @@ class Tokenizer:
         elif tokens and tokens[-1] == self.eos_id:
             tokens = tokens[:-1]
 
-        if max_length > 0:
-            tokens = tokens[:max_length]
-        return torch.tensor(tokens, dtype=torch.int, device=device)
+        return tokens
+
+    def _hf_ids(self, text, start, end):
+        """Bound HF offset storage. Keep both document edges in their original surrounding text."""
+        def mapped(chars):
+            for char in chars:  # Some pre-tokenizers discard separator whitespace.
+                index = encoding.char_to_token(char)
+                if index is not None:
+                    return index
+            raise ValueError("No mapped token on query side of document boundary")
+
+        # Batch APIs release the GIL while rank zero runs the previous inference batch.
+        batch = getattr(self.processor, "encode_batch", None)
+        fast = getattr(self.processor, "encode_batch_fast", None)
+        offset = prefix = 0
+        while True:
+            cut = _WORD_BREAK.search(text, max(start + 1, offset + _CHARS), end) if self._qwen3 else None
+            part = text[offset:cut.start() if cut else len(text)]
+            # Only chunks that touch a query boundary need the character-to-token map.
+            encode = fast if (offset or not start) and (cut or end == len(text)) else batch
+            encoding = encode([part])[0] if self._qwen3 and encode and len(text) >= _CHARS else self.processor.encode(part)
+            if not offset:
+                raw = encoding.ids
+                if start:
+                    prefix = mapped(range(start - 1, -1, -1)) + 1
+                    # char_to_token returns the first piece of a multi-token Unicode character.
+                    while prefix < len(raw) and encoding.token_to_chars(prefix)[0] < start:
+                        prefix += 1
+            else:
+                raw.extend(encoding.ids)
+            if not cut:
+                stop = None
+                if end < len(text):
+                    stop = len(raw) - len(encoding) + mapped(range(end - offset, len(text) - offset))
+                return raw, prefix, stop
+            offset = cut.start()
+
+    def encode_document(self, text: str, start: int, end: int) -> tuple[list[int], int, int]:
+        """Tokens straddling either document edge belong to the query."""
+        if self.backend != "huggingface":
+            raise ValueError("Query-agnostic evaluation requires tokenizer.json with character offsets")
+        raw, prefix, stop = self._hf_ids(text, start, end)
+        tokens = self._special_tokens(raw, None, False)
+        shift = int(self.use_bos) - int(bool(raw) and raw[0] == self.bos_id)
+        if start:
+            prefix += shift
+        stop = len(tokens) if stop is None else stop + shift
+        if not 0 <= prefix < stop <= len(tokens) or (end < len(text) and stop == len(tokens)):
+            raise ValueError("Empty or invalid document/query token span")
+        return tokens, len(tokens) - stop, prefix
 
     def decode(self, tensor: torch.Tensor) -> str:
         tokens = [tensor.item()] if tensor.ndim == 0 else tensor.tolist()
