@@ -2,7 +2,7 @@
 
 默认配置使用作者发布的 **HAttention Mamba-2** 权重（825,465,312 个参数）和原配 tokenizer，接入 `niahLogKV` 的 lm-eval 流程。模型保留因果深度卷积、逐头选择性衰减、base-2 weak 层级矩阵状态、按输入计算的层级读出、门控 RMSNorm 和 SwiGLU。作者发布的 Gated DeltaNet 是另一套模型，本分支选用 Mamba-2 版本。权重、架构和 tokenizer 均与 Qwen3-1.7B-Base 不同。[来源及提交](lla_bench/SOURCES.md)
 
-## Qwen3-8B Log-Linear V2 正式训练与三档评测
+## Qwen3-8B Log-Linear V2 正式训练与长文本评测
 
 在 `log-linear-attention` 分支根目录运行。建议在同一套 4 节点 × 8 张 A800 资源上分别提交 smoke 和正式训练作业，每个节点执行同一条命令一次。
 
@@ -18,10 +18,10 @@ Smoke 从原始底模开始，按正式配方和完整 ProLong 选块计划，�
 bash majob.sh configs/lla_8b_v2_train.yaml
 ```
 
-等训练成功导出 `cpt/training.json` 后运行长评。
+正式训练成功导出 `cpt/training.json` 后，运行 32K、128K、256K、1M 四档长评。若训练时指定了 `LLA_V2_ROOT`，评测时沿用同一个目录。
 
 ```bash
-bash majob.sh configs/lla_8b_v2_3.yaml
+bash majob.sh configs/lla_8b_v2_4.yaml
 ```
 
 所有命令沿用 torch218、原有离线路径与数据。正式训练与评测命令均支持追加 `--print-config` 预览。训练命令追加 `--preflight` 可只检查输入文件和容量，正式训练和 smoke 都会自动执行这一步。评测命令追加 `--preflight` 可预检评测权重和离线环境。原版 825M 和旧 8B 入口独立保留。
@@ -89,13 +89,18 @@ Smoke 在 rank 0 逐步打印 `[smoke] stage=...`。计时从读取批次到参�
 python -m lla_bench.bench_triton
 ```
 
-### 三档长评
+### 四档与三档长评
 
-沿用原 8B 三档长评的任务、样本、提示、生成和评分设置，32K、256K、1M 各 19、18、17 个任务入口，关闭独立 main。只接受通过 V2 完整训练记录和权重校验的导出，评测不会触发训练。结果默认写至 `results/qwen8b-hattention/v2-p3`。模型训练 16 个读出层级，超出训练长度时重复最后一级读出参数。实际常驻矩阵与卷积历史按分配字节统计，以 Ulysses P3 K24/P2048 为上限，不扩容凑满预算。
+四档长评覆盖 RULER、BABILong、文档 PPL、书籍 PPL、Turns、LongBench2 和 InfiniteBench，每个任务上限 100 条。`ruler_qa_squad` 最高跑到 128K，InfiniteBench 最高跑到 256K。32K、128K、256K、1M 分别有 19、19、18、17 个任务入口，共 73 个，结果默认写至 `results/qwen8b-hattention/v2-p3-4`。
+
+只需原有 32K、256K、1M 三档时，仍可运行 `bash majob.sh configs/lla_8b_v2_3.yaml`，结果默认写至 `results/qwen8b-hattention/v2-p3`。两套配置沿用相同的样本、提示、生成和评分设置，只接受通过 V2 完整训练记录和权重校验的导出，不启动训练或独立 main 评测。
+
+模型训练 16 个读出层级，超出训练长度时重复最后一级读出参数。实际常驻矩阵与卷积历史按分配字节统计，以 Ulysses P3 K24/P2048 为上限，不扩容凑满预算。
 
 | 评测长度 | 含生成余量的窗口 | P3 上限（字节） | V2 按几何尺寸计算（字节） |
 | --- | ---: | ---: | ---: |
 | 32K | 33,792 | 3,233,008,512 | 1,209,729,024 |
+| 128K | 132,096 | 4,731,709,824 | 1,360,723,968 |
 | 256K | 263,168 | 5,474,874,240 | 1,436,221,440 |
 | 1M | 1,049,600 | 6,222,144,384 | 1,587,216,384 |
 

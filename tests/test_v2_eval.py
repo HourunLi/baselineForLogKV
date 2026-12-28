@@ -96,25 +96,32 @@ def test_v2_handoff_and_scoring(tmp_path, report, monkeypatch):
         budget.verify_ulysses_checkpoint(folder, v2=True)
 
 
-def test_v2_three_lengths_have_the_same_tasks_as_v1(tmp_path):
+@pytest.mark.parametrize("name,output,indices,windows,counts", [
+    ("lla_8b_v2_3", "out/v2-p3", (0, 3, 5), (33792, 263168, 1049600), [19, 18, 17]),
+    ("lla_8b_v2_4", "out/v2-p3-4", (0, 2, 3, 5), (33792, 132096, 263168, 1049600), [19, 19, 18, 17]),
+])
+def test_v2_lengths_have_the_same_tasks_as_v1(tmp_path, name, output, indices, windows, counts):
     env = dict(os.environ, PATH=f"{Path(sys.executable).parent}:{os.environ['PATH']}",
                LLA_V2_ROOT=str(tmp_path), LLA_CHECKPOINT_DIR="/old", LLA_OUTPUT_DIR="out",
                LLA_NIAH_DATA_TOKENIZER_DIR="/wrong", EVAL_LENGTHS="512k", EVAL_SUITES="ppl",
                LIMIT="1", EVAL_MAIN="1", NIAH_ONLY="1", LLA_ULYSSES="main")
 
-    def preview(name):
-        log = subprocess.check_output(["bash", "majob.sh", f"configs/{name}.yaml", "--print-config"],
+    def preview(*args):
+        log = subprocess.check_output(["bash", "majob.sh", *args, "--print-config"],
                                       cwd=ROOT, env=env, text=True)
         assert "main limit: all; long limit: 100" in log and "\nMain:" not in log
         return log, [line.split("|")[1:] for line in log.splitlines() if "|" in line]
 
-    log, stages = preview("lla_8b_v2_3")
+    log, stages = preview(f"configs/{name}.yaml")
+    _, reference = preview("eval", "--ulysses", "long")
     assert f"Checkpoint: {tmp_path}/cpt" in log and f"NIAH data tokenizer: {tmp_path}/cpt" in log
-    assert "Results: out/v2-p3" in log and stages == preview("lla_3")[1]
-    assert [len(main.split(",")) + len(ruler.split(",")) for _, _, main, ruler, _ in stages] == [19, 18, 17]
+    assert f"Results: {output}" in log.splitlines()
+    assert stages == [reference[i] for i in indices]
+    assert [len(main.split(",")) + len(ruler.split(",")) for _, _, main, ruler, _ in stages] == counts
     budgets = [json.loads(line) for line in log.splitlines() if line.startswith("{")]
-    assert len(budgets) == 3
-    for window, plan in zip((33792, 263168, 1049600), budgets):
+    assert len(budgets) == len(windows)
+    assert budget.P3_BYTES[132096] == 4_731_709_824
+    for window, plan in zip(windows, budgets):
         cache = MixerCache(replace(budget.QWEN8B, block_size=window, v2=True), 1, "meta", torch.bfloat16)
         measured = 36 * sum(buf.nbytes for buf in cache.buffers())
         assert plan == budget.ulysses_budget(window, measured, v2=True)
