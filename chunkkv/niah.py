@@ -82,6 +82,8 @@ def run_stage(args, row, config, model, tokenizer, output):
                        expected_capacity=row["kv_capacity_per_layer"])
     elif "kv_capacity_per_layer" in row:
         options["budget"] = row["kv_capacity_per_layer"]
+    if args.backend == "chunkkv":
+        options.update(suffix_reserve=row["suffix_reserve"], turn_reserve=row["turn_reserve"])
     needs_metadata = ruler or any(task.startswith(("long_ppl", "infinitebench")) for task in tasks)
     kwargs = dict(checkpoint_dir=model, tokenizer_dir=tokenizer, arch_name=config["arch_name"],
                   output_path=str(output / row["folder"]), benchmark=row["benchmark"], limit=row["limit"],
@@ -113,7 +115,8 @@ def run_stage(args, row, config, model, tokenizer, output):
                         evaluation_code={str(p.relative_to(ROOT)): file_sha256(p) for p in ROOT.rglob("*")
                                          if p.is_file() and "__pycache__" not in p.parts},
                         compatibility_code={p: file_sha256(Path(__file__).with_name(p)) for p in
-                                            ("niah.py", "full_eval_data.py", "evaluate.py", "semanticlogkv_eval.py", "logkv_budget.py")},
+                                            ("niah.py", "full_eval_data.py", "evaluate.py", "semanticlogkv_eval.py",
+                                             "logkv_budget.py", "boundary.py")},
                         versions={p: importlib.metadata.version(p) for p in
                                   ("torch", "lm-eval", "datasets", "transformers", "tokenizers", "pyarrow")},
                         cache={k: os.getenv(k) for k in ("HF_HOME", "HF_DATASETS_CACHE", "HF_HUB_CACHE",
@@ -244,6 +247,16 @@ def main():
     model = str((args.model or Path(default_checkpoint)).resolve())
     tokenizer = str((args.tokenizer or Path(config["ckpt_dir"])).resolve())
     output = (args.output or BASELINE_ROOT/"outputs/niahlogkv"/args.model_size/args.reference/args.backend).resolve()
+    if args.backend == "chunkkv":
+        output = output / "query_agnostic"
+        for row in rows:
+            reserve = 1024 if row["folder"].split("/")[-1] == "niah" else 4352
+            row.update(query_visibility="query_agnostic", suffix_reserve=reserve, turn_reserve=1024)
+            if "kv_capacity_per_layer" in row:
+                capacity = row["kv_capacity_per_layer"] - reserve
+                if capacity < args.chunkkv_options["window_size"] + args.chunkkv_options["chunk_size"]:
+                    parser.error(f"{row['folder']}: insufficient KV capacity after reserving {reserve} slots")
+                row["document_capacity_per_layer"] = capacity
     if source is not None:
         output = output / source
     if args.print_config:

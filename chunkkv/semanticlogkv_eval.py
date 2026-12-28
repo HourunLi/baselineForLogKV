@@ -3,6 +3,7 @@
 import hashlib
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from .model import ChunkKVModel
@@ -71,6 +72,10 @@ def make_chunkkv_lm(evaluator, options):
             dtype = next(self.model.parameters()).dtype
             per_token = kv_bytes_per_token(self.config, dtype)
             method_options = dict(options)
+            self.suffix_reserve = method_options.pop("suffix_reserve", None)
+            self.turn_reserve = method_options.pop("turn_reserve", None)
+            self.query_agnostic = self.suffix_reserve is not None
+            self.prompt_info = None
             budget_bytes = method_options.pop("budget_bytes", None)
             expected_capacity = method_options.pop("expected_capacity", None)
             # A streaming layer also keeps one int64 position per entry (shared by its KV groups).
@@ -117,6 +122,9 @@ def make_chunkkv_lm(evaluator, options):
                     kv_byte_compression_factor=dense_bytes / allocated,
                     kv_byte_retention_ratio=allocated / dense_bytes, kv_byte_saving_ratio=1 - allocated / dense_bytes,
                 )
+                if self.query_agnostic:
+                    self.cache_budget.update(query_visibility="query_agnostic", suffix_reserve=self.suffix_reserve,
+                                             turn_reserve=self.turn_reserve, decode_tokens="append after frozen document")
                 if reference_bytes is not None:
                     if not 0 <= reference_bytes - allocated < per_entry:
                         raise RuntimeError("ChunkKV allocation does not match the reference byte budget")
@@ -128,6 +136,58 @@ def make_chunkkv_lm(evaluator, options):
                           f"{dense_bytes / allocated:.2f}× vs. full KV")
             elif evaluator._is_main():
                 print(f"🧮 ChunkKV cache budget: {self.cache_budget}")
+
+        def _encode_request(self, req, output_tokens, kind):
+            from .boundary import encode
+
+            ids, suffix, boundary, prefix = encode(self, req, req.args[0])
+            task = getattr(req, "task_name", None) or "unknown"
+            needed = prefix + suffix + output_tokens
+            if needed > self.suffix_reserve or needed >= self.model.max_seq_length:
+                raise ValueError(f"{task}: question and output need {needed} tokens, exceeding KV reserve or window")
+            original = len(ids)
+            keep = self.model.max_seq_length - output_tokens
+            if original > keep:
+                # Only the document may lose its start. Math.Find repeats a question before it.
+                ids = np.concatenate((ids[:prefix], ids[prefix - keep:])) if prefix else ids[-keep:]
+                self._warn_truncation(kind, keep)
+            self._set_prompt(task, boundary, ids[prefix:len(ids) - suffix], prefix, suffix)
+            return ids, original
+
+        def _set_prompt(self, task, boundary, doc, prefix, suffix):
+            self.prompt_info = dict(task=task, boundary=boundary, question_prefix_tokens=prefix,
+                                    question_suffix_tokens=suffix, isolated_question_prefix=bool(prefix),
+                                    query_visibility="last_token" if boundary == "last_token" else "query_agnostic",
+                                    document_sha256=hashlib.sha256(np.asarray(doc, dtype="<i8")).hexdigest())
+
+        def _forward(self, tokens, start, lm_head_start):
+            if start or self.prompt_info is None:
+                return super()._forward(tokens, start, lm_head_start)
+            info = self.prompt_info
+            prefix, suffix = info["question_prefix_tokens"], info["question_suffix_tokens"]
+            # The final prompt row predicts the first target, including for teacher forcing.
+            cut = lm_head_start + 1 - suffix
+            if not 0 <= prefix < cut <= tokens.numel():
+                raise ValueError("Expected a nonempty document before the question")
+            reserve = self.turn_reserve if info["boundary"] == "turn_separator" else self.suffix_reserve
+            self.model.begin_document(reserve)
+            # ChunkKV streams internally. Suppress the LM head for every document chunk.
+            length = cut - prefix
+            out = self.model(tokens[None, prefix:cut], input_pos=torch.arange(length, device=tokens.device),
+                             lm_head_start=length if suffix else length - 1)
+            self.model.freeze_document()
+            if prefix:
+                self.model.isolated_prefix_length = prefix
+                self.model.isolate_prefix = True
+                try:
+                    self.model(tokens[None, :prefix], input_pos=torch.arange(length, cut, device=tokens.device),
+                               lm_head_start=prefix)
+                finally:
+                    self.model.isolate_prefix = False
+            if cut == tokens.numel():
+                return out
+            rest = super()._forward(tokens[cut:], cut, max(0, lm_head_start - cut))
+            return rest if suffix else torch.cat((out, rest), dim=1)
 
         def _reference_logkv_bytes(self):
             """Allocate the experiment's LogKV cache once, as SWA budget matching does."""
@@ -143,6 +203,7 @@ def make_chunkkv_lm(evaluator, options):
             self.model.reset_cache()
 
         def _reset_eval_cache(self):
+            self.prompt_info = None
             if self.model.settings.streaming:
                 self.model.reset_cache()
                 self.model.processed = None

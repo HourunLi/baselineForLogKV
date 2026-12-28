@@ -12,6 +12,13 @@
     "Resolve legacy LitGPT prompt style paths within the bundled package",
     "Label the ChunkKV adapter correctly and skip the dense-only 256K path"
   ],
+  "query_agnostic_reference": {
+    "repository": "https://github.com/HourunLi/baselineForLogKV",
+    "protocol": "H2O@aa8197cead736b30e2350d8beed08700f14743e0",
+    "source": "KVzip@8f390ccb149e12e31f50354083b9574e65061dcc",
+    "license": "MIT (LICENSE.baseline) and Apache-2.0 (LICENSE.md) for vendored LitGPT",
+    "changes": "Adapt boundary.py, test_boundary.py and tokenizer document offsets. Integrate frozen document prefill and request metadata with the local streaming ChunkKV evaluator."
+  },
   "long_evaluation_reference": {
     "branch": "Ulysses",
     "commit": "4f39a5c16d5e81e4df080180648c3269fc59f2b2",

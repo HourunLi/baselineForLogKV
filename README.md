@@ -29,7 +29,9 @@ bash majob.sh configs/chunkkv/jobs/chunkkv_8b.yaml --main --lengths none
 
 压缩比为同窗口 BF16 Full KV 字节除以实际分配的常驻字节。长评窗口含额外 1,024 个生成位置。原生 main 使用相同的 32K 字节上限，窗口为 32,768，压缩比为 1.49×。整卡峰值另计。
 
-结果写入 `outputs/niahlogkv/8b/baseline/chunkkv/ulysses-k48-p1024-hybrid/`。长评分别写到 `long<长度>/{main,niah}/`，主评测写到根下的 `main/` 和 `niah/`。追加 `--print-config` 可查看每阶段的 `kv_capacity_per_layer`。结果 JSON 的 `cache_budget` 记录 `reference_logkv_bytes`、`persistent_cache_bytes`、`unused_reference_bytes` 和 `kv_byte_compression_factor`。显式使用 `--logkv-budget-k 12`、`24` 或 `48` 仍可选择历史 v2 预算。单窗口也可用 `--logkv-budget-result` 指定 LogKV 结果 JSON。
+正式评测在固定总容量内先压缩并冻结文档，再追加问题和答案。main 每层预留 4,352 个位置，RULER 和多轮 NIAH 各预留 1,024 个位置。长文 PPL 将最后一个条件 token 留到冻结后计算。逐请求字段 `first_prediction_read_compressed_history` 标明首个预测是否读到压缩历史，文档短于容量时可为 `false`。详见[协议说明](docs/NIAH_CHUNKKV.md)。
+
+结果写入 `outputs/niahlogkv/8b/baseline/chunkkv/query_agnostic/ulysses-k48-p1024-hybrid/`。长评分别写到 `long<长度>/{main,niah}/`，主评测写到根下的 `main/` 和 `niah/`。追加 `--print-config` 可查看每阶段的 `kv_capacity_per_layer`。结果 JSON 的 `cache_budget` 记录 `reference_logkv_bytes`、`persistent_cache_bytes`、`unused_reference_bytes` 和 `kv_byte_compression_factor`。显式使用 `--logkv-budget-k 12`、`24` 或 `48` 仍可选择历史 v2 预算。单窗口也可用 `--logkv-budget-result` 指定 LogKV 结果 JSON。
 
 ## niahLogKV 同缓存预算评测
 

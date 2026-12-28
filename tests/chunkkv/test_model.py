@@ -169,3 +169,56 @@ def test_unsupported_architectures_are_rejected():
 
     with pytest.raises(ValueError, match="sliding_window_size"):
         ChunkKVModel(GPT(tiny_config(sliding_window_size=8)), ChunkKVSettings(budget=32, window_size=4))
+
+
+@pytest.mark.parametrize("prefix", [0, 9])
+@torch.no_grad()
+def test_frozen_document_last_block_overflow_and_first_prediction(gpt_pair, prefix):
+    reference, gpt = gpt_pair
+    settings = ChunkKVSettings(budget=24, window_size=4, chunk_size=4, reuse_layers=4,
+                               streaming=True, prefill_chunk_size=8)
+    model = ChunkKVModel(gpt, settings)
+    model.reset_cache()
+    model.begin_document(12)
+    # Only the second (last) block crosses the document capacity of 12.
+    doc = torch.randint(0, 64, (1, 16))
+    assert model(doc, torch.arange(16), lm_head_start=16) is None
+    model.freeze_document()
+    frozen = [a.keys[:, :, :12].clone() for a in model.attentions]
+    kept = model.attentions[0].positions[:12].clone()
+    assert all(a.length == 12 and a.keys.size(2) == 24 for a in model.attentions)
+    question = torch.randint(0, 64, (1, 12))
+    if prefix:
+        model.isolated_prefix_length = prefix
+        model.isolate_prefix = True
+        model(question[:, :prefix], torch.arange(16, 16 + prefix), lm_head_start=prefix)
+        model.isolate_prefix = False
+    assert model.kv_compression_snapshot(16 + prefix)["first_compressed_read_at"] is None
+    actual = model(question[:, prefix:], torch.arange(16 + prefix, 28), lm_head_start=0)
+    counts = model.kv_compression_snapshot(28)
+    assert counts["first_compressed_read_at"] == 16 + prefix
+    assert counts["document_tokens"] == 16 and counts["document_kept_tokens"] == counts["suffix_reserve"] == 12
+    for a, keys in zip(model.attentions, frozen):
+        torch.testing.assert_close(a.keys[:, :, :12], keys)
+        assert a.length == a.keys.size(2) == 24
+
+    # Dense oracle in original order: the document cannot see a repeated leading question.
+    reference.set_kv_cache(1, device="cpu", dtype=torch.float32)
+    end = prefix + 16
+    reference.mask_cache[..., prefix:end, :prefix] = False
+    reference.mask_cache[..., end:, prefix:end] &= torch.isin(torch.arange(16), kept)
+    ordered = torch.cat((question[:, :prefix], doc, question[:, prefix:]), dim=1)
+    expected = reference(ordered, torch.arange(28), lm_head_start=end)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    with pytest.raises(ValueError, match="capacity"):
+        model(doc[:, :1], torch.tensor([28]))
+    assert model.processed == 28
+
+    model.reset_cache()
+    model.begin_document(12)
+    model(doc[:, :8], torch.arange(8), lm_head_start=8)
+    model.freeze_document()
+    logits = model(question, torch.arange(8, 20))
+    assert model.kv_compression_snapshot(20)["first_compressed_read_at"] is None
+    torch.testing.assert_close(logits, reference(torch.cat((doc[:, :8], question), dim=1))[:, 8:],
+                               rtol=1e-5, atol=1e-5)

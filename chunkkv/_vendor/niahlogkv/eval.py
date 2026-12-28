@@ -1168,7 +1168,7 @@ def summarize_inference_metrics(gen_metrics: list[dict], ppl_metrics: list[dict]
     total_time = sum(row["total_time_s"] for row in gen_metrics)
     prefill_time = sum(row["prefill_time_s"] for row in gen_metrics)
     decode_time = sum(row["decode_time_s"] for row in gen_metrics)
-    forward_tokens = sum(row["total_seq_len"] for row in ppl_metrics)
+    forward_tokens = sum(row.get("forwarded_tokens", row["total_seq_len"]) for row in ppl_metrics)
     forward_time = sum(row["forward_time_s"] for row in ppl_metrics)
     return {
         "throughput_scope": "Effective single-device throughput: sum(tokens) / sum(request stage seconds) across all ranks; not aggregate cluster throughput.",
@@ -1209,6 +1209,8 @@ class LogKVLM(LM):
     request/scoring code builds the native full KV cache instead, so attention is
     ordinary causal dense attention with no LogKV slots or corrections.
     """
+
+    query_agnostic = False
 
     def __init__(
         self,
@@ -1672,8 +1674,16 @@ class LogKVLM(LM):
                 break
         return torch.cat(out)
 
+    def _request_snapshot(self, processed, first_prompt):
+        record = cache_compression_snapshot(self.model, processed)
+        if self.query_agnostic and self.prompt_info is not None:
+            first = record["first_compressed_read_at"]
+            record.update(self.prompt_info, first_prediction_read_compressed_history=first is not None and first < first_prompt,
+                          read_compressed_history=first is not None and first < processed)
+        return record
+
     def _score_tokens(
-        self, ctx_enc: list[int], cont_enc: list[int], *, request_type: str = "loglikelihood"
+        self, ctx_enc: list[int] | np.ndarray, cont_enc: list[int], *, request_type: str = "loglikelihood"
     ) -> tuple[float, bool]:
         """Forward (context + continuation) and return
         ``(sum log p(continuation | context), is_greedy)``.
@@ -1697,7 +1707,12 @@ class LogKVLM(LM):
         if len(ctx_enc) == 0:
             ctx_enc = [self.tokenizer.bos_id]
 
-        inps = torch.tensor([ctx_enc + cont_enc], dtype=torch.long, device=self._device)
+        frozen = self.query_agnostic and request_type == "loglikelihood"
+        if frozen:
+            # The last target never predicts a scored token. Keep 1M-token inputs in flat storage.
+            inps = torch.as_tensor(np.concatenate((ctx_enc, cont_enc[:-1])), dtype=torch.long, device=self._device)[None]
+        else:
+            inps = torch.tensor([ctx_enc + cont_enc], dtype=torch.long, device=self._device)
         seq_len = inps.size(1)
         ctx_len = len(ctx_enc)
 
@@ -1714,17 +1729,19 @@ class LogKVLM(LM):
                     score, is_greedy, forward_time = self._score_dense_256k(inps[0], ctx_len)
                 else:
                     t0 = time.perf_counter()
-                    input_pos = torch.arange(seq_len, device=self._device, dtype=torch.int64)
                     # Only the scoring span needs logits.
-                    logits = self._forward(inps[0], 0, ctx_len - 1) if self._prefill_chunk() \
-                        else self.model(inps, input_pos=input_pos, lm_head_start=ctx_len - 1)
+                    if frozen or self._prefill_chunk():
+                        logits = self._forward(inps[0], 0, ctx_len - 1)
+                    else:
+                        input_pos = torch.arange(seq_len, device=self._device, dtype=torch.int64)
+                        logits = self.model(inps, input_pos=input_pos, lm_head_start=ctx_len - 1)
                     _synchronize_inference_device(self._device)
                     forward_time = time.perf_counter() - t0
                 peak_memory = _inference_peak_memory(self._device)
                 self.compression_metrics.append({
                     "request_type": request_type, "rank": _global_rank(),
                     "context_len": ctx_len, "cont_len": len(cont_enc),
-                    **cache_compression_snapshot(self.model, seq_len),
+                    **self._request_snapshot(seq_len, ctx_len),
                 })
             finally:
                 # In-place state reset (defensive: the next request resets again
@@ -1733,7 +1750,7 @@ class LogKVLM(LM):
 
         self.ppl_metrics.append({
             "rank": _global_rank(), "request_type": request_type,
-            "total_seq_len": seq_len, "context_len": ctx_len,
+            "total_seq_len": ctx_len + len(cont_enc), "forwarded_tokens": seq_len, "context_len": ctx_len,
             "cont_len": len(cont_enc),
             "forward_time_s": forward_time,
             "forward_time_ms": forward_time * 1000,
@@ -1784,11 +1801,14 @@ class LogKVLM(LM):
         for req in _eval_progress(local_requests, "loglikelihood"):
             context, continuation = req.args[0], req.args[1]
 
-            ctx_enc = self.tokenizer.encode(context).tolist()
             # Llama 3 等 use_bos=True：若对 continuation 再 encode 一次会多一个 BOS，拼接后破坏
             # loglikelihood 对齐；Qwen 通常无 BOS，bos=False 与默认行为一致。
             cont_enc = self.tokenizer.encode(continuation, bos=False).tolist()
 
+            if self.query_agnostic:
+                ctx_enc, _ = self._encode_request(req, len(cont_enc), "loglikelihood")
+            else:
+                ctx_enc = self.tokenizer.encode(context).tolist()
             results.append(self._score_tokens(ctx_enc, cont_enc))
 
         # 清理 CUDA 缓存，避免 all_gather 时 OOM
@@ -1827,7 +1847,7 @@ class LogKVLM(LM):
         tail = prompt_tensor[-CUE_QUERY_TOKENS:].tolist()
         self.model.set_gamma_queries([query_region(tail, self._query_line_ends)])
 
-    def _generate_turns(self, prompt, separator, max_new_tokens, sample_id):
+    def _generate_turns(self, prompt, separator, max_new_tokens, sample_id, task="unknown"):
         """Questions asked one after another on one cache (SCBench's multi-turn mode).
 
         ``prompt`` is the shared context, then each question, joined by ``separator``. The context is
@@ -1841,11 +1861,15 @@ class LogKVLM(LM):
         asked = [self.tokenizer.encode(q, device=self._device, bos=False) for q in questions]
         pending = self.tokenizer.encode(context, device=self._device)
         room = self.model.max_seq_length - sum(q.numel() for q in asked) - len(asked) * max_new_tokens
+        if self.query_agnostic and (not asked or room < 1 or self.model.max_seq_length - room > self.turn_reserve):
+            raise ValueError(f"{task}: Turns exceed the reserved interaction budget or window")
         context_was_truncated = pending.numel() > room
         if pending.numel() > room:
             pending = pending[-max(room, 1):]
             self._warn_truncation("generate_until", pending.numel())
         context_len, pos, answers = int(pending.numel()), 0, []
+        if self.query_agnostic:
+            self._set_prompt(task, "turn_separator", pending.cpu().numpy(), 0, asked[0].numel())
         with torch.no_grad():
             self._set_eval_cache()
             if (getattr(self, "_query_line_ends", None) is not None
@@ -1900,7 +1924,8 @@ class LogKVLM(LM):
                     answers.append(self.tokenizer.decode(torch.tensor(answer, dtype=torch.long)))
                 self.compression_metrics.append({
                     "request_type": "generate_turns", "rank": _global_rank(), "sample_id": sample_id,
-                    "prompt_len": context_len, "turns": len(asked), **cache_compression_snapshot(self.model, pos),
+                    "prompt_len": context_len, "turns": len(asked),
+                    **self._request_snapshot(pos, context_len + asked[0].numel()),
                 })
             finally:
                 self._reset_eval_cache()
@@ -1930,12 +1955,17 @@ class LogKVLM(LM):
                 temperature = 0.0
                 top_p = 0.0
             if gen_args.get("turn_separator"):  # several questions on one cache (eval_tasks/niah_turns)
-                results.append(self._generate_turns(prompt, gen_args["turn_separator"], max_new_tokens, sample_id))
+                results.append(self._generate_turns(prompt, gen_args["turn_separator"], max_new_tokens, sample_id,
+                                                    getattr(req, "task_name", None) or "unknown"))
                 continue
 
-            prompt_tensor = self.tokenizer.encode(prompt, device=self._device)
-            original_prompt_tokens = int(prompt_tensor.size(0))
-            prompt_token_offset = 0
+            if self.query_agnostic:
+                ids, original_prompt_tokens = self._encode_request(req, max_new_tokens, "generate_until")
+                prompt_tensor = torch.as_tensor(ids, device=self._device)
+            else:
+                prompt_tensor = self.tokenizer.encode(prompt, device=self._device)
+                original_prompt_tokens = int(prompt_tensor.size(0))
+            prompt_token_offset = original_prompt_tokens - prompt_tensor.size(0)
 
             # 🌟 安全阀：为生成的新 Token 预留空间
             max_len = self.model.max_seq_length
@@ -1959,7 +1989,7 @@ class LogKVLM(LM):
                     _synchronize_inference_device(self._device)
                     _reset_inference_peak_memory(self._device)
                     timing = {}
-                    if prompt_len > (self._prefill_chunk() or prompt_len):  # a long prompt: prefill in chunks
+                    if self.query_agnostic or prompt_len > (self._prefill_chunk() or prompt_len):  # a long prompt: prefill in chunks
                         out = self._generate_chunked(
                             prompt_tensor, total_max_len, temperature, top_k, top_p, timing=timing,
                         )
@@ -1980,7 +2010,7 @@ class LogKVLM(LM):
                     self.compression_metrics.append({
                         "request_type": "generate_until", "rank": dp_rank, "sample_id": sample_id,
                         "prompt_len": prompt_len, "generated_tokens": int(out.numel()) - prompt_len,
-                        **cache_compression_snapshot(self.model, int(out.numel()) - 1),
+                        **self._request_snapshot(int(out.numel()) - 1, prompt_len),
                     })
                 finally:
                     self._reset_eval_cache()

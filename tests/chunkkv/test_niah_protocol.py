@@ -20,7 +20,7 @@ def preview_8b(*args):
 def test_8b_long_context_stages():
     plan = preview_8b()
     assert plan["checkpoint"] == plan["tokenizer"] and plan["checkpoint"].endswith("/Qwen3-8B-Base")
-    assert plan["output"].endswith("/ulysses-k48-p1024-hybrid")
+    assert plan["output"].endswith("/query_agnostic/ulysses-k48-p1024-hybrid")
     assert len(plan["stages"]) == 12
     for power, label in enumerate(("32k", "64k", "128k", "256k", "512k", "1m")):
         length = 32768 << power
@@ -43,6 +43,9 @@ def test_8b_long_context_stages():
                 assert config["rope_adjustments"]["factor"] == 2**power
             capacity = row["kv_capacity_per_layer"]
             assert capacity == (21961, 27018, 32076, 37134, 42192, 42192)[power]
+            reserve = 4352 if row is main else 1024
+            assert row["query_visibility"] == "query_agnostic" and row["turn_reserve"] == 1024
+            assert row["suffix_reserve"] == reserve and row["document_capacity_per_layer"] == capacity - reserve
             allocated = capacity * 36 * (4096 + 8)
             assert 0 <= row["kv_budget_bytes"] - allocated < 36 * (4096 + 8)
             ratio = config["block_size"] * 36 * 4096 / allocated

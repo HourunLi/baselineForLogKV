@@ -15,7 +15,11 @@ the budget nothing is compressed and the whole call is one dense forward.
 With ``settings.streaming`` every request is fed ``prefill_chunk_size`` tokens at a time; each
 layer attends over its kept entries plus the chunk and then selects back to the budget
 (``core.streaming_keep``), so it never holds more than budget + one chunk, decode steps included.
+With begin_document(), selection only runs on the document. After freeze_document(),
+questions and continuations append exactly into the remaining fixed capacity.
 """
+
+from dataclasses import replace
 
 import torch
 from torch import nn
@@ -43,6 +47,9 @@ class _Request:
 
     def __init__(self, settings: ChunkKVSettings):
         self.settings = settings
+        self.capacity = settings.budget
+        self.document_tokens = None
+        self.prefix_seen = None
         self.compress = False
         self.indices = None
         self.chunk_tokens = 0
@@ -111,7 +118,7 @@ class ChunkKVAttention(nn.Module):
     def allocate_stream_cache(self):
         weight = self.inner.qkv.weight
         config = self.inner.config
-        shape = (1, config.n_query_groups, self.request.settings.budget, config.head_size)
+        shape = (1, config.n_query_groups, self.request.capacity, config.head_size)
         self.keys, self.values = weight.new_empty(shape), weight.new_empty(shape)
         self.positions = torch.empty(shape[2], dtype=torch.long, device=weight.device)
 
@@ -124,7 +131,12 @@ class ChunkKVAttention(nn.Module):
         if end <= settings.budget:
             self.positions[self.length:end] = input_pos
             keys, values = self.append(k, v)
-            self.chunk_tokens = max(0, end - settings.window_size)
+            if self.request.document_tokens is None:
+                self.chunk_tokens = max(0, end - settings.window_size)
+            if self.request.prefix_seen is not None:
+                # A repeated leading question sees only its own earlier chunks.
+                visible = self.request.prefix_seen + k.size(2)
+                keys, values = keys[:, :, -visible:], values[:, :, -visible:]
         else:
             # Only this layer needs space for incoming tokens during attention/selection.
             keys = torch.cat((self.keys[:, :, :self.length], k), dim=2)
@@ -137,9 +149,10 @@ class ChunkKVAttention(nn.Module):
 
         config = self.inner.config
         scale = (config.attention_scores_scalar or config.head_size) ** -0.5 * self.inner.mscale ** 2
-        mask = causal_lower_right(q.size(2), end) if 1 < q.size(2) < end else None
+        length = keys.size(2)
+        mask = causal_lower_right(q.size(2), length) if 1 < q.size(2) < length else None
         y = torch.nn.functional.scaled_dot_product_attention(
-            q, keys, values, attn_mask=mask, is_causal=q.size(2) == end, scale=scale,
+            q, keys, values, attn_mask=mask, is_causal=q.size(2) == length, scale=scale,
             enable_gqa=q.size(1) != keys.size(1))
         y = self.inner.proj(y.transpose(1, 2).reshape(q.size(0), q.size(2), -1))
         if end > settings.budget:
@@ -222,7 +235,26 @@ class ChunkKVModel(nn.Module):
             else:
                 attn.release()
         self.request.begin(False)
+        self.request.settings = self.settings
+        self.request.document_tokens = None
+        self.isolated_prefix_length = self.suffix_reserve = 0
+        self.isolate_prefix = False
+        self.first_compressed_read_at = None
         self.processed = 0
+
+    def begin_document(self, reserve: int) -> None:
+        if not self.settings.streaming or self.processed != 0 or reserve <= 0:
+            raise ValueError("Expected a fresh streaming cache and a positive suffix reserve")
+        self.request.settings = replace(self.settings, budget=self.settings.budget - reserve)
+        self.suffix_reserve = reserve
+
+    def freeze_document(self) -> None:
+        if not self.suffix_reserve or self.request.document_tokens is not None:
+            raise RuntimeError("Expected a document prefill before freezing")
+        self.request.document_tokens = self.processed
+        # Whole-chunk selection can leave different amounts of slack in each layer.
+        self.document_kept_tokens = max(a.length for a in self.attentions)
+        self.request.settings = self.settings
 
     def release_cache(self) -> None:
         for attn in self.attentions:
@@ -257,7 +289,13 @@ class ChunkKVModel(nn.Module):
 
     def _stream(self, idx, input_pos, lm_head_start):
         """Forward in chunks of prefill_chunk_size; logits from lm_head_start (relative to this call) on."""
+        if self.request.document_tokens is not None:
+            appended = self.processed - self.request.document_tokens
+            if self.document_kept_tokens + appended + idx.size(1) > self.settings.budget:
+                raise ValueError("Interaction exceeds the frozen KV cache capacity")
         start_logits = 0 if lm_head_start is None else lm_head_start
+        if not 0 <= start_logits <= idx.size(1):
+            raise ValueError("lm_head_start exceeds the streaming input span")
         chunk, logits = self.settings.prefill_chunk_size, []
         for start in range(0, idx.size(1), chunk):
             end = min(start + chunk, idx.size(1))
@@ -265,13 +303,29 @@ class ChunkKVModel(nn.Module):
             out = self._run(idx[:, start:end], input_pos[start:end], head, compress=True)
             if out is not None:
                 logits.append(out)
+        if not logits:
+            return None
         return logits[0] if len(logits) == 1 else torch.cat(logits, dim=1)
 
     def _run(self, idx, input_pos, lm_head_start, compress):
         gpt = self.gpt
         self.request.begin(compress)
-        cos = gpt.cos.index_select(0, input_pos).unsqueeze(0)
-        sin = gpt.sin.index_select(0, input_pos).unsqueeze(0)
+        self.request.prefix_seen = None
+        if self.isolate_prefix:
+            self.request.prefix_seen = self.processed - self.request.document_tokens
+            input_pos = input_pos - self.request.document_tokens - self.isolated_prefix_length
+        elif self.isolated_prefix_length:
+            input_pos = input_pos - self.isolated_prefix_length
+        # Negative RoPE positions place the isolated question before the document.
+        rope_pos = -input_pos if self.isolate_prefix else input_pos
+        cos = gpt.cos.index_select(0, rope_pos).unsqueeze(0)
+        sin = gpt.sin.index_select(0, rope_pos).unsqueeze(0)
+        if self.isolate_prefix:
+            sin = -sin
+        elif (self.suffix_reserve and self.first_compressed_read_at is None
+              and self.processed > gpt.transformer.h[0].attn.length):
+            # Every layer reaches the same capacity on the first eviction.
+            self.first_compressed_read_at = self.processed
         x = gpt.transformer.wte(idx)
         if gpt.config.scale_embeddings:
             x = x * torch.tensor(gpt.config.n_embd**0.5, dtype=x.dtype)
@@ -301,4 +355,10 @@ class ChunkKVModel(nn.Module):
             counts["exact_slots"] += attn.chunk_tokens * groups
             counts["retained_slots"] += attn.length * groups
             counts["dense_slots"] += processed_tokens * groups
+        if self.request.document_tokens is not None:
+            appended = processed_tokens - self.request.document_tokens
+            counts.update(document_tokens=self.request.document_tokens, document_kept_tokens=self.document_kept_tokens,
+                          suffix_reserve=self.suffix_reserve, first_compressed_read_at=self.first_compressed_read_at,
+                          appended_tokens=appended,
+                          document_slots=counts["retained_slots"] - appended * counts["layer_group_count"])
         return counts

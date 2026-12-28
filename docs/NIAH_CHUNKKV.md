@@ -4,6 +4,14 @@
 
 `--backend chunkkv|logkv|dense` 复用同一份 niahLogKV 请求与任务代码。dense 默认对应参考项目的 CPT dense 对照。若要测量 ChunkKV 在原始 Base 上单独引入的分数变化，可用 `--backend dense --model /path/to/Qwen3-X-Base`。各后端的模型和任务生成器默认共用原始 Base tokenizer。复现实验时三个后端采用相同的 `--model-size`、`--reference`、数据目录与样本限制。默认的 `--reference baseline` 使用 K/V 分数准入，也可选择 `word_first`、`word_first_query` 或 `word_first_query_dual` 对应的准入配置。1.7B ChunkKV 从所选配置的初始常驻缓存读取预算。8B 默认使用 [Ulysses 的六档预算](../README.md#qwen3-8b-base-与-ulysses-等字节评测)。两者都用观察窗注意力选择块。
 
+## 文档与问题的边界
+
+两个规模的正式 ChunkKV 评测都在 `query_agnostic/` 下保存新结果。流式选块只处理文档，最后一块完成筛选后冻结各层的保留位置和 K/V。问题、已生成的回答及后续轮次直接追加。总分配不变，main 在每层预留 4,352 个槽位，RULER 预留 1,024 个，多轮 NIAH 的所有问答共用 1,024 个。若交互超出预留则报错。旧的 `--legacy`、LogKV 和 dense 路径保持原行为。
+
+按整串分词的字符偏移确定边界，跨边界的 token 留给问题。InfiniteBench Math.Find 的前置问题单独计算，使用负 RoPE 位置，末尾问题可同时读取这段提问和文档。单选项用最后一个问题位置的 logits 评分。PPL 和 Books 将最后一个条件 token 留到冻结后，最后一个目标只用于打分。没有独立文档字段的常规主评测题目用 `last_token` 标记，仅留出最后一个条件 token（若有至少两个 token）。
+
+逐请求 `document_sha256` 对窗口截断后实际进入文档缓存的 token ID 计算哈希。`first_compressed_read_at` 是首次读取已淘汰部分历史的物理位置，从零计数。`first_prediction_read_compressed_history` 和 `read_compressed_history` 分别记录首预测和任一预测是否读取压缩历史。短文档在容量内完整保留，两项均为假。
+
 ## 各档预算
 
 旧流式实现在每一层持久保留了“预算 + 首块长度”的空间，后续增长还会增加备用容量。原 32K 单次压缩模式在生成时追加 KV。两者都会让仅按 prompt 预算计算的显存指标偏低。

@@ -170,6 +170,12 @@ class Tokenizer:
             tokens = self.processor.encode(string)
         else:
             raise RuntimeError(f"`{self.backend}` is not supported.")
+        tokens = self._special_tokens(tokens, bos, eos)
+        if max_length > 0:
+            tokens = tokens[:max_length]
+        return torch.tensor(tokens, dtype=torch.int, device=device)
+
+    def _special_tokens(self, tokens, bos, eos):
         if tokens is None:
             raise ValueError("`self.processor` returned tokens of None value.")
 
@@ -188,9 +194,35 @@ class Tokenizer:
         elif tokens and tokens[-1] == self.eos_id:
             tokens = tokens[:-1]
 
-        if max_length > 0:
-            tokens = tokens[:max_length]
-        return torch.tensor(tokens, dtype=torch.int, device=device)
+        return tokens
+
+    def encode_document(self, text: str, start: int, end: int) -> tuple[list[int], int, int]:
+        """Keep the original full-prompt IDs. Tokens crossing either edge belong to the query."""
+        if self.backend != "huggingface":
+            raise ValueError("Query-agnostic evaluation requires tokenizer.json with character offsets")
+        encoding = self.processor.encode(text)
+
+        def mapped(chars):
+            for char in chars:  # Some pre-tokenizers discard separator whitespace.
+                index = encoding.char_to_token(char)
+                if index is not None:
+                    return index
+            raise ValueError("No mapped token on query side of document boundary")
+
+        raw = encoding.ids
+        tokens = self._special_tokens(raw, None, False)
+        shift = int(self.use_bos) - int(bool(raw) and raw[0] == self.bos_id)
+        prefix = 0
+        if start:
+            prefix = mapped(range(start - 1, -1, -1)) + 1
+            # char_to_token returns the first piece of a multi-token Unicode character.
+            while prefix < len(raw) and encoding.token_to_chars(prefix)[0] < start:
+                prefix += 1
+            prefix += shift
+        stop = len(tokens) if end == len(text) else mapped(range(end, len(text))) + shift
+        if not 0 <= prefix < stop <= len(tokens) or (end < len(text) and stop == len(tokens)):
+            raise ValueError("Empty or invalid document/query token span")
+        return tokens, len(tokens) - stop, prefix
 
     def decode(self, tensor: torch.Tensor) -> str:
         tokens = [tensor.item()] if tensor.ndim == 0 else tensor.tolist()
