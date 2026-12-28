@@ -1,8 +1,8 @@
 # Infini-Attention × Qwen3-8B-Base
 
-本分支在原始 Qwen3-8B-Base 上训练 GQA Infini-Attention。新版修正压缩记忆的位置编码，使用独立的训练目录和三档长测入口。旧命令和旧 CPT 保持原有计算。
+本分支在原始 Qwen3-8B-Base 上训练 GQA Infini-Attention。新版修正压缩记忆的位置编码，使用独立的训练目录，提供三档和四档长测入口。旧命令和旧 CPT 保持原有计算。
 
-## 新版训练和 32K、256K、1M 长测
+## 新版训练和 32K、128K、256K、1M 长测
 
 已有原始 Hugging Face 模型、ProLong 和评测数据时，在 ModelArts 的 torch218 环境分两个作业执行，每节点一次。第一个作业预检、准备数据、训练并导出。等它成功后再提交第二个纯评测作业。
 
@@ -10,9 +10,13 @@
 bash majob.sh configs/infini_cpt_v2.yaml
 ```
 
+已有完整的 V2 CPT 时，只需运行四档长测。
+
 ```bash
-bash majob.sh configs/infini_3.yaml
+bash majob.sh configs/infini_4.yaml
 ```
+
+四档分别跑 19、19、18、17 个任务入口，共 73 个，结果写入 `evaluate/ulysses-p3-k24-p2048-pre-rope-4/`。如只需原来的 32K、256K、1M 三档，仍可运行 `bash majob.sh configs/infini_3.yaml`，共 54 个入口，输出目录不变。
 
 每个节点启动时在本地 `/tmp/infini-pyc.*` 创建独立的 Python 字节码缓存。该次启动的各阶段和本机各 rank 共用它，退出时清理。遇到共享目录中损坏的 `.pyc` 时无需手动删除。
 
@@ -36,19 +40,22 @@ INFINI_OUTPUT_ROOT=/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/Inf
 bash majob.sh configs/infini_cpt_v2.yaml --resume /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/Infini-Attention/pre-rope/probe/smoke/steps-1/step-1
 ```
 
-评测只自动选择 `pre-rope/*/cpt` 中唯一完整的新版正式导出。多个候选时用 `INFINI_CHECKPOINT_DIR` 指定完整的 `cpt` 目录。旧 CPT、试跑、半程分片或文件哈希不匹配均不能用作新正式导出。三档长测沿用七个套件及各自长度范围、每任务上限 100、六个阶段共 54 个入口，不执行独立主线。普通 PPL 和书籍 PPL 路径同下方 Ulysses 长测。可加 `--print-config` 或 `--preflight` 检查。
+评测只自动选择 `pre-rope/*/cpt` 中唯一完整的新版正式导出。多个候选时用 `INFINI_CHECKPOINT_DIR` 指定完整的 `cpt` 目录。旧 CPT、试跑、半程分片或文件哈希不匹配均不能用作新正式导出。
+
+两套长测均覆盖 RULER、BABILong、普通 PPL、书籍 PPL、Turns、LongBench2 和 InfiniteBench，每任务上限 100，不执行独立 main 评测。`ruler_qa_squad` 最高跑到 128K，InfiniteBench 最高跑到 256K。普通 PPL 和书籍 PPL 路径同下方 Ulysses 长测。可加 `--print-config` 或 `--preflight` 检查。
 
 推理保留训练时的 2,048-token 分段。按 [Ulysses P3](https://github.com/HourunLi/LogKV/tree/37df00c50e0e1e0a1cf651f889c20cdbd7e11210) 的单序列常驻字节作上限。每档报告实际分配和峰值，单独给出满窗口 BF16 KV 压缩倍数。原生缓存低于上限。
 
 | 长度 | P3 上限（B） | Infini 常驻（B） | 满窗口压缩率 |
 |---|---:|---:|---:|
 | 32K + 1,024 | 3,233,008,512 | 321,011,712 | 15.52× |
+| 128K + 1,024 | 4,731,709,824 | 321,011,712 | 60.68× |
 | 256K + 1,024 | 5,474,874,240 | 321,011,712 | 120.89× |
 | 1M + 1,024 | 6,222,144,384 | 321,011,712 | 482.13× |
 
 ### A800 上的融合注意力
 
-原训练和三档评测命令默认使用 `INFINI_TRITON=auto`。在 SM80 上，每个 rank 先以独立的短序列对照原 PyTorch 路径，核对局部注意力与记忆读出、六项梯度、预填、解码和段末记忆更新。仅当全组检查通过且 Triton 版本一致时，启动日志会出现 `[Infini] triton-… SM80 self-check passed`。若缺少 Triton、设备不匹配或自检失败，所有进程统一使用原路径并打印原因。`INFINI_TRITON=1` 要求自检通过，`INFINI_TRITON=0` 可强制使用原路径。正式计算中出现错误会直接停止，避免重复写入缓存。导出的 `training.json` 和评测的 `cache_budget` 记录 `attention_backend`。
+新版训练和长测命令默认使用 `INFINI_TRITON=auto`。在 SM80 上，每个 rank 先以独立的短序列对照原 PyTorch 路径，核对局部注意力与记忆读出、六项梯度、预填、解码和段末记忆更新。仅当全组检查通过且 Triton 版本一致时，启动日志会出现 `[Infini] triton-… SM80 self-check passed`。若缺少 Triton、设备不匹配或自检失败，所有进程统一使用原路径并打印原因。`INFINI_TRITON=1` 要求自检通过，`INFINI_TRITON=0` 可强制使用原路径。正式计算中出现错误会直接停止，避免重复写入缓存。导出的 `training.json` 和评测的 `cache_budget` 记录 `attention_backend`。
 
 融合路径面向单序列的 Qwen3-8B pre-RoPE 配置。它合并局部 RoPE 与未旋转的 ELU 特征计算，融合记忆归一化、逐头门控及相应的一阶反向，单 token 解码时直接读出历史记忆。局部注意力仍由 PyTorch SDPA 执行。每段先读取旧记忆，再按原顺序用 FP32 矩阵乘法与求和更新 M、z，保留跨段梯度。训练目标、权重格式、缓存布局和分段长度不变。指数函数和归约的舍入可能引入微小差异，自检使用相对 L2 阈值 BF16 `3e-3`、FP32 `3e-4`。
 

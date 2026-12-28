@@ -10,31 +10,46 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize("mode", ["long", "main", "v2"])
+@pytest.mark.parametrize("mode", ["long", "main", "v2", "four"])
 def test_ulysses_preview(tmp_path, mode):
     repo = Path(__file__).resolve().parents[1]
-    for name in ("majob.sh", "eval.sh", "configs/infini_eval.yaml", "configs/infini_3.yaml"):
+    config = {"v2": "configs/infini_3.yaml", "four": "configs/infini_4.yaml"}.get(mode, "configs/infini_eval.yaml")
+    for name in ("majob.sh", "eval.sh", config):
         (tmp_path / name).parent.mkdir(exist_ok=True)
         shutil.copy(repo / name, tmp_path / name)
     (tmp_path / "scripts").mkdir()
     shutil.copy(repo / "scripts/node_pycache.sh", tmp_path / "scripts")
     (tmp_path / "scripts/hattention_env.sh").write_text('PYTHON_BIN="$TEST_PYTHON"\n')
-    env = dict(os.environ, PYTHONPATH=str(repo), TEST_PYTHON=sys.executable,
+    pythonpath = os.pathsep.join(filter(None, (str(repo), os.getenv("PYTHONPATH"))))
+    env = dict(os.environ, PYTHONPATH=pythonpath, TEST_PYTHON=sys.executable, EVAL_MAIN="1",
                EVAL_LENGTHS="512k", EVAL_SUITES="books", LIMIT="1", NIAH_ONLY="1",
                YARN_MODE="fixed", LONG_PPL_DOCS="1", INFINI_OUTPUT_DIR=str(tmp_path))
-    args = ["configs/infini_3.yaml"] if mode == "v2" else ["eval", "--ulysses", mode]
+    args = [config] if mode in ("v2", "four") else ["eval", "--ulysses", mode]
     lines = subprocess.check_output(["bash", "majob.sh", *args, "--print-config"],
                                     cwd=tmp_path, env=env, text=True).splitlines()
     budgets = [json.loads(row) for row in lines if row.startswith('{"budget_source"')]
     assert "Main limit: all | long limit: 100 | PPL documents: 100" in lines
     passes = [row.split("|") for row in lines if row.startswith("  ") and "|{" in row]
     if mode != "main":
-        assert len(passes) == len(budgets) == (3 if mode == "v2" else 6)
+        counts = [len(row[3].split(",")) + len(row[4].split(",")) for row in passes]
+        assert len(passes) == len(budgets)
         assert not any(row.startswith("Main: ") for row in lines)
-        assert sum(len(row[3].split(",")) + len(row[4].split(",")) for row in passes) == (54 if mode == "v2" else 109)
-        if mode == "v2":
-            assert [json.loads(row[2])[0] for row in passes] == [32768, 262144, 1048576]
-            assert [b["reference_logkv_bytes"] for b in budgets] == [3233008512, 5474874240, 6222144384]
+        if mode == "long":
+            assert len(passes) == 6 and sum(counts) == 109
+        else:
+            p3 = "ulysses-p3-k24-p2048-pre-rope"
+            output = p3 + "-4" if mode == "four" else p3
+            assert f"Results: {tmp_path / output}" in lines
+            assert ("Long-context passes (YARN_MODE=per_length, EVAL_SUITES=ruler,babilong,ppl,books,turns,"
+                    "longbench2,infinitebench, main line first: 0):") in lines
+            expected = [(32768, 3233008512, 19), (262144, 5474874240, 18), (1048576, 6222144384, 17)]
+            if mode == "four":
+                expected.insert(1, (131072, 4731709824, 19))
+            assert [json.loads(row[2]) for row in passes] == [[length] for length, _, _ in expected]
+            assert [b["dense_reference_window_tokens"] for b in budgets] == [length + 1024 for length, _, _ in expected]
+            assert [b["reference_logkv_bytes"] for b in budgets] == [size for _, size, _ in expected]
+            assert counts == [count for _, _, count in expected]
+            assert all(b["budget_source"] == p3 and b["memory_position_encoding"] == "pre_rope" for b in budgets)
             assert all(b["segment_length"] == 2048 and b["persistent_cache_bytes"] == 321011712 for b in budgets)
         for row, budget in zip(passes, budgets):
             assert json.loads(row[1])["block_size"] == budget["dense_reference_window_tokens"]

@@ -15,7 +15,12 @@ ULYSSES_BYTES = {
 TRAINED_SEGMENT = 2048
 P3 = "ulysses-p3-k24-p2048-pre-rope"
 # Ulysses@37df00c P3, actual persistent bytes for 36 layers, excluding shared RoPE.
-P3_BYTES = {33792: 3_233_008_512, 263168: 5_474_874_240, 1049600: 6_222_144_384}
+P3_BYTES = {
+    33792: 3_233_008_512,
+    132096: 4_731_709_824,
+    263168: 5_474_874_240,
+    1049600: 6_222_144_384,
+}
 KV_PER_TOKEN = 36 * 8 * 128 * 2 * 2
 MEMORY_BYTES = 36 * 8 * (128 * 128 + 128) * 4  # M and z
 

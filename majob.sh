@@ -8,7 +8,7 @@ if [[ ${1:-} == configs/infini_cpt_v2.yaml ]]; then
     source scripts/hattention_env.sh
     exec "${PYTHON_BIN}" -m infini_attention.pipeline --train-only "$@"
 fi
-if [[ ${1:-} == configs/infini_3.yaml ]]; then
+if [[ ${1:-} == configs/infini_[34].yaml ]]; then
     config=$1
     shift
     exec bash eval.sh "$@" "$config"
