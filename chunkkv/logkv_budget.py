@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 
 ULYSSES = "ulysses-k48-p1024-hybrid"
+# LogKV P3 Qwen3-8B persistent_cache_bytes at a 263168-token window, keyed by B'.
+P3_256K_BYTES = {40: 1648073088, 90: 2367266688, 170: 3517976448, 357: 5474874240, 680: 8061828480}
 WIDTHS = {12: 695, 24: 347, 48: 173}
 HEADS = 8
 LAYERS = 36

@@ -52,6 +52,29 @@ def test_8b_long_context_stages():
             assert round(ratio, 2) == (1.54, 2.46, 4.11, 7.07, 12.43, 24.83)[power]
 
 
+@pytest.mark.parametrize("bprime,target", [
+    (40, 1648073088), (90, 2367266688), (170, 3517976448), (357, 5474874240), (680, 8061828480),
+])
+def test_8b_p3_256k(bprime, target):
+    plan = preview_8b("--p3-256k-bprime", str(bprime))
+    assert plan["weight_role"] == "base" and plan["checkpoint"].endswith("/Qwen3-8B-Base")
+    assert plan["output"].endswith(f"/query_agnostic/p3_256k_b{bprime}")
+    row, = plan["stages"]
+    assert row["folder"] == "long256k/niah" and row["lengths"] == [262144]
+    assert row["benchmark"].split(",") == [
+        "niah_single_1", "niah_single_2", "niah_single_3", "niah_multikey_1", "niah_multikey_2",
+        "niah_multikey_3", "niah_multivalue", "niah_multiquery", "ruler_cwe", "ruler_fwe",
+    ]
+    assert row["limit"] == 100 and not row["optional"]
+    assert row["config_overrides"]["block_size"] == 263168
+    assert row["config_overrides"]["rope_adjustments"]["factor"] == 8
+    assert row["p3_256k_bprime"] == bprime and row["kv_budget_source"] == f"p3_256k_b{bprime}"
+    assert row["kv_budget_bytes"] == target
+    assert row["kv_capacity_per_layer"] == target // (36 * (4096 + 8))
+    assert row["suffix_reserve"] == 1024
+    assert row["document_capacity_per_layer"] == row["kv_capacity_per_layer"] - 1024
+
+
 def test_8b_native_main_and_legacy_budget_override():
     args = ("--main", "--lengths", "none")
     main, niah = preview_8b(*args)["stages"]

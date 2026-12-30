@@ -12,7 +12,7 @@ import yaml
 
 from ._vendor.niahlogkv import long_eval_plan as reference
 from .full_eval_data import configure_ppl_sources
-from .logkv_budget import KV_BYTES_PER_LAYER_TOKEN, LAYERS, ULYSSES, WIDTHS, budget_label, logkv_budget_bytes
+from .logkv_budget import KV_BYTES_PER_LAYER_TOKEN, LAYERS, P3_256K_BYTES, ULYSSES, WIDTHS, budget_label, logkv_budget_bytes
 from .settings import POSITION_BYTES, ChunkKVSettings
 from .config import BASELINE_ROOT
 from .evaluate import BACKENDS, check_environment, configure_environment, run_evaluation, runtime_environment
@@ -36,6 +36,12 @@ def stages(args):
         if tasks:
             rows.append(dict(folder=folder, benchmark=",".join(tasks), config_overrides=overrides,
                              lengths=lengths, limit=limit, optional=list(optional)))
+
+    if args.p3_256k_bprime is not None:
+        p, = reference.plan("256k", "ruler")
+        tasks = [t for t in p["niah"] if t.startswith("niah_") or t in ("ruler_cwe", "ruler_fwe")]
+        add(f"{p['output_dir']}/niah", tasks, p["config_overrides"], p["ruler_lengths"], args.limit or args.long_limit)
+        return rows
 
     if include_main:
         if not args.niah_only:
@@ -150,6 +156,8 @@ def main():
     parser.add_argument("--long-limit", type=int, default=os.getenv("LONG_EVAL_LIMIT") or 100)
     parser.add_argument("--output", type=Path)
     budget_source = parser.add_mutually_exclusive_group()
+    budget_source.add_argument("--p3-256k-bprime", type=int, choices=tuple(P3_256K_BYTES),
+                               help="Match LogKV P3 persistent bytes for 256K RULER NIAH-8, CWE and FWE")
     budget_source.add_argument("--logkv-budget-k", type=int, choices=tuple(WIDTHS),
                                help="Match the Qwen3-8B LogKV v2 real-int8 cache at each selected window")
     budget_source.add_argument("--logkv-budget-result", type=Path,
@@ -203,18 +211,23 @@ def main():
     args.chunkkv_options.update(tuning)
     budgets = job.get("budget_by_length")
     source = None
+    bprime = args.p3_256k_bprime
     if args.backend == "chunkkv" and args.model_size == "8b" and budgets is None:
         k = args.logkv_budget_k if args.logkv_budget_k is not None else job.get("logkv_budget_k")
         if k is not None and k not in WIDTHS:
             parser.error("logkv_budget_k must be 12, 24 or 48")
         if job.get("logkv_budget", ULYSSES) != ULYSSES:
             parser.error(f"Unknown logkv_budget: {job['logkv_budget']}")
-        source = budget_label(k, args.logkv_budget_result)
+        source = f"p3_256k_b{bprime}" if bprime is not None else budget_label(k, args.logkv_budget_result)
         args.chunkkv_options["budget"] = "bytes"
         try:
             for row in rows:
                 window = row["config_overrides"]["block_size"]
-                target = logkv_budget_bytes(window, k, args.logkv_budget_result)
+                if bprime is not None:
+                    target = P3_256K_BYTES[bprime]
+                    row["p3_256k_bprime"] = bprime
+                else:
+                    target = logkv_budget_bytes(window, k, args.logkv_budget_result)
                 capacity = target // (LAYERS * (KV_BYTES_PER_LAYER_TOKEN + POSITION_BYTES))
                 if capacity > window:
                     raise ValueError(f"ChunkKV capacity {capacity} exceeds the {window}-token window")
@@ -222,7 +235,7 @@ def main():
                 row.update(kv_budget_source=source, kv_budget_bytes=target, kv_capacity_per_layer=capacity)
         except (ValueError, OSError, KeyError, TypeError) as error:
             parser.error(f"Invalid LogKV budget: {error}")
-    elif (args.logkv_budget_k is not None or args.logkv_budget_result is not None
+    elif (bprime is not None or args.logkv_budget_k is not None or args.logkv_budget_result is not None
           or (args.backend == "chunkkv" and ("logkv_budget_k" in job or "logkv_budget" in job))):
         parser.error("LogKV byte matching requires 8B ChunkKV without budget_by_length")
     if budgets is not None and args.backend == "chunkkv":
