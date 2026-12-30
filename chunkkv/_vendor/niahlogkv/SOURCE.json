@@ -10,7 +10,8 @@
     "Normalize private import prefix only when fingerprinting upstream RULER generator source",
     "Report the same dense KV denominator for reference and full attention backends",
     "Resolve legacy LitGPT prompt style paths within the bundled package",
-    "Label the ChunkKV adapter correctly and skip the dense-only 256K path"
+    "Label the ChunkKV adapter correctly and skip the dense-only 256K path",
+    "Export a single measured RULER length to CSV when the standard accuracy metric is absent."
   ],
   "query_agnostic_reference": {
     "repository": "https://github.com/HourunLi/baselineForLogKV",

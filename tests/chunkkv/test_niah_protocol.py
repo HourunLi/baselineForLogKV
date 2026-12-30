@@ -75,6 +75,17 @@ def test_8b_p3_256k(bprime, target):
     assert row["document_capacity_per_layer"] == row["kv_capacity_per_layer"] - 1024
 
 
+@pytest.mark.parametrize("options", [
+    ("--lengths", "512k"), ("--lengths=invalid",), ("--lengths=256k",),
+    ("--suites", "ppl"), ("--suites=ruler",), ("--main",), ("--yarn-mode=fixed",),
+])
+def test_p3_rejects_explicit_stage_overrides(options, capfd):
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        preview_8b("--p3-256k-bprime=357", *options)
+    assert error.value.returncode == 2
+    assert "error: --p3-256k-bprime" in capfd.readouterr().err
+
+
 def test_8b_native_main_and_legacy_budget_override():
     args = ("--main", "--lengths", "none")
     main, niah = preview_8b(*args)["stages"]

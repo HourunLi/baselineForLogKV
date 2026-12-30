@@ -191,6 +191,12 @@ def main():
                 parser.error("main must be a YAML boolean")
             defaults.append("--main" if job["main"] else "--no-main")
     args = parser.parse_args(defaults + original)
+    if args.p3_256k_bprime is not None:
+        # Only explicit CLI selectors conflict with P3, not job or environment defaults.
+        cli = parser.parse_args(original, namespace=argparse.Namespace(lengths=None, suites=None, main=None, yarn_mode=None))
+        if cli.lengths is not None or cli.suites is not None or cli.main or cli.yarn_mode == "fixed":
+            parser.error("--p3-256k-bprime fixes the 256K RULER subset and per-length YaRN. "
+                         "Remove --lengths, --suites, --main and --yarn-mode fixed.")
     if args.long_limit < 1 or (args.limit is not None and args.limit < 1):
         parser.error("sample limits must be positive")
     try:
