@@ -11,11 +11,15 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = f"configs/{method.NAME.lower()}_8b.yaml"
 
 
-def test_modelarts_long_plan():
+def _plan(*args):
     env = dict(os.environ, BASELINE_PYTHON=sys.executable)
     for name in ("LIMIT", "LONG_EVAL_LIMIT"):
         env.pop(name, None)
-    plan = json.loads(subprocess.check_output(["bash", "majob.sh", CONFIG, "--print-config"], cwd=ROOT, env=env))
+    return json.loads(subprocess.check_output(["bash", "majob.sh", CONFIG, *args, "--print-config"], cwd=ROOT, env=env))
+
+
+def test_modelarts_long_plan():
+    plan = _plan()
     assert plan["backend"] == method.NAME
     assert plan["reference_config"]["protocol"] == "query_agnostic"
     assert plan["reference_config"]["eval_main"] is False
@@ -41,12 +45,51 @@ def test_modelarts_long_plan():
             assert rope == (dict(factor=2**i, beta_fast=32, beta_slow=1, original_max_seq_len=32768) if i else None)
             assert row["suffix_reserve"] == reserve and row["turn_reserve"] == 1024
             assert row["kv_budget_bytes"] == targets[i]
+            assert "p3_256k_bprime" not in row
             assert row["dense_cache_bytes"] == (length + 1024) * 36 * 8 * 128 * 4
             assert row["target_compression_factor"] == row["dense_cache_bytes"] / targets[i]
             assert row["projected_cache_bytes"] == row["cache_plan"]["allocated_bytes"] <= targets[i]
             caps = row["cache_plan"]["document_capacities"]
             assert len(caps) == 36 and min(caps) > 0
             assert (sum(caps) + 36 * reserve) * 8 * 128 * 4 <= row["projected_cache_bytes"]
+
+
+def test_p3_256k_budgets():
+    targets = {40: 1648073088, 90: 2367266688, 170: 3517976448, 357: 5474874240, 680: 8061828480}
+    for bprime, target in targets.items():
+        plan = _plan("--p3-256k-bprime", str(bprime))
+        row, = plan["stages"]
+        assert plan["weight_role"] == "base"
+        assert Path(plan["output"]) == ROOT / "outputs" / method.NAME / "query_agnostic/base" / f"p3_256k_b{bprime}"
+        assert row["folder"] == "long256k/niah"
+        assert row["benchmark"].split(",") == [
+            "niah_single_1", "niah_single_2", "niah_single_3", "niah_multikey_1", "niah_multikey_2",
+            "niah_multikey_3", "niah_multivalue", "niah_multiquery", "ruler_cwe", "ruler_fwe",
+        ]
+        assert row["lengths"] == [262144] and row["limit"] == 100
+        assert row["config_overrides"]["block_size"] == 263168 and row["suffix_reserve"] == 1024
+        assert row["config_overrides"]["rope_adjustments"]["factor"] == 8
+        assert row["p3_256k_bprime"] == bprime and row["kv_budget_source"] == f"p3_256k_b{bprime}"
+        assert row["kv_budget_bytes"] == target
+        assert row["projected_cache_bytes"] == row["cache_plan"]["allocated_bytes"]
+        assert 0 <= target - row["projected_cache_bytes"] < 36 * 8 * 512
+
+
+def test_p3_256k_stage_restart(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "argv", ["kvbench.run", str(ROOT / CONFIG), "--p3-256k-bprime", "90",
+                                     "--limit", "1", "--output", str(tmp_path)])
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kwargs: calls.append(cmd))
+    run.main()
+    cmd, = calls
+    assert "torch.distributed.run" in cmd and cmd[-2:] == ["--stage", "0"]
+    monkeypatch.setattr(sys, "argv", cmd[cmd.index("kvbench.run"):])
+    stages = []
+    monkeypatch.setattr(run, "run_stage", lambda *args: stages.append(args))
+    run.main()
+    (_, row, _, _, _, output), = stages
+    assert row["limit"] == 1 and row["kv_budget_bytes"] == 2367266688
+    assert output == tmp_path.resolve() / "p3_256k_b90"
 
 
 def test_distributed_stage_launch(monkeypatch):

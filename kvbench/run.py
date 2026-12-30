@@ -16,7 +16,7 @@ from .full_eval_data import configure_ppl_sources
 from .runtime import (configure_hf_environment, DEFAULT_HF_CACHE_BASE, check_evaluation_environment,
                       checkpoint_sha256, file_sha256, runtime_environment)
 from . import method
-from .budget import NAME, budget_plan
+from .budget import NAME, P3_256K_BYTES, budget_plan
 
 BASELINE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -28,6 +28,8 @@ def stages(args, config):
     suites = args.suites or ",".join(reference.SUITES)
     rows = []
     for p in reference.plan(lengths.lower(), suites, "per_length", base_overrides={"rope_adjustments": None}):
+        if args.p3_256k_bprime is not None:
+            p["niah"] = [t for t in p["niah"] if t.startswith("niah_") or t in ("ruler_cwe", "ruler_fwe")]
         # Reserve before seeing any sample. Long main includes PPL tails up to 4096 tokens.
         for group, reserve in (("main", 4352), ("niah", 1024)):
             if not p[group]:
@@ -36,7 +38,7 @@ def stages(args, config):
             rows.append(dict(folder=f"{p['output_dir']}/{group}", benchmark=",".join(p[group]),
                              config_overrides=overrides, lengths=p["ruler_lengths"],
                              limit=args.limit or args.long_limit, turn_reserve=1024,
-                             **budget_plan(overrides["block_size"], reserve)))
+                             **budget_plan(overrides["block_size"], reserve, p3_256k_bprime=args.p3_256k_bprime)))
     if not rows:
         raise ValueError("No evaluation stages selected")
     return rows
@@ -127,12 +129,18 @@ def main():
     parser.add_argument("--tokenizer", type=Path)
     parser.add_argument("--lengths", help="Comma-separated long lengths, e.g. 128k,512k,1m")
     parser.add_argument("--suites", help="Comma-separated subset of the seven long suites")
+    parser.add_argument("--p3-256k-bprime", type=int, choices=P3_256K_BYTES,
+                        help="Run only 256K NIAH-8 and Aggregation at the selected LogKV P3 budget")
     parser.add_argument("--limit", type=int, default=os.getenv("LIMIT"))
     parser.add_argument("--long-limit", type=int, default=os.getenv("LONG_EVAL_LIMIT"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--print-config", action="store_true")
     parser.add_argument("--stage", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.p3_256k_bprime is not None:
+        if args.lengths is not None or args.suites is not None:
+            parser.error("--p3-256k-bprime fixes the length and tasks. Omit --lengths and --suites")
+        args.lengths, args.suites = "256k", "ruler"
     config = yaml.safe_load(args.config.read_text())
     if config["method"] != NAME or config["arch_name"] != "Qwen/Qwen3-8B-Base":
         parser.error(f"Expected {NAME} on Qwen3-8B-Base")
@@ -148,6 +156,8 @@ def main():
     model = str((args.model or Path(default_checkpoint)).resolve())
     tokenizer = str((args.tokenizer or Path(config["ckpt_dir"])).resolve())
     output = (args.output or BASELINE_ROOT / "outputs" / NAME / config["protocol"] / args.weight_role).resolve()
+    if args.p3_256k_bprime is not None:
+        output = output / rows[0]["kv_budget_source"]
     if args.print_config:
         print(json.dumps(dict(checkpoint=model, weight_role=args.weight_role, tokenizer=tokenizer, backend=NAME,
                               reference_config=config, output=str(output), stages=rows), indent=2))
