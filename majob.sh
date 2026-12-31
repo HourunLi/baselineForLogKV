@@ -58,12 +58,10 @@ for name in GPUS_PER_NODE NUM_NODES NODE_RANK MASTER_PORT; do
     [[ "${!name}" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "$name must be an integer: ${!name}" >&2; exit 2; }
 done
 EVAL_MASTER_PORT=${EVAL_MASTER_PORT:-$((MASTER_PORT + 1))}
-NIAH_MASTER_PORT=${NIAH_MASTER_PORT:-$((MASTER_PORT + 2))}
-for name in EVAL_MASTER_PORT NIAH_MASTER_PORT; do
-    [[ "${!name}" =~ ^[1-9][0-9]*$ ]] && (( ${!name} <= 65535 )) || {
-        echo "$name must be a port in 1..65535" >&2; exit 2;
-    }
-done
+# kvbench.run validates and assigns consecutive rendezvous ports from this base.
+[[ "$EVAL_MASTER_PORT" =~ ^[1-9][0-9]*$ ]] && (( EVAL_MASTER_PORT <= 65535 )) || {
+    echo "EVAL_MASTER_PORT must be a port in 1..65535" >&2; exit 2;
+}
 (( GPUS_PER_NODE > 0 && NUM_NODES > 0 && NODE_RANK < NUM_NODES )) || {
     echo "Invalid GPU count, node count or node rank" >&2; exit 2;
 }
@@ -75,7 +73,6 @@ if (( NUM_NODES > 1 )) && [[ "$MASTER_ADDR" == localhost || "$MASTER_ADDR" == 12
     echo "Multi-node evaluation requires a shared, reachable MASTER_ADDR" >&2
     exit 2
 fi
-[[ "$EVAL_MASTER_PORT" != "$NIAH_MASTER_PORT" ]] || { echo "Evaluation stages need distinct ports" >&2; exit 2; }
 export KV_BASELINE_EXPECTED_WORLD_SIZE=$((NUM_NODES * GPUS_PER_NODE))
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 export NCCL_IB_TIMEOUT=${NCCL_IB_TIMEOUT:-22}

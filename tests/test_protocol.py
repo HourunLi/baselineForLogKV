@@ -51,6 +51,18 @@ def test_p3_rejects_stage_overrides(conflict):
     assert error.value.returncode == 2
 
 
+def test_p3_launcher_uses_only_eval_port(tmp_path):
+    probe = tmp_path / "python"
+    probe.write_text('#!/bin/bash\nif [[ $1 == -c ]]; then echo 1; else echo "$EVAL_MASTER_PORT"; fi\n')
+    probe.chmod(0o755)
+    cmd = ["bash", "majob.sh", "configs/kvzip_8b.yaml", "--p3-256k-bprime", "357"]
+    env = dict(PATH=os.environ["PATH"], BASELINE_PYTHON=str(probe))
+    for overrides, port in [({"EVAL_MASTER_PORT": "6002"}, "6002"), ({"MASTER_PORT": "65534"}, "65535"),
+                            ({"NIAH_MASTER_PORT": "unused"}, "6001")]:
+        assert subprocess.check_output(cmd, env=env | overrides, text=True).strip() == port
+    assert subprocess.run(cmd, env=dict(env, EVAL_MASTER_PORT="65536")).returncode == 2
+
+
 def test_main_and_long():
     main = preview("--main")
     assert [len(row["benchmark"].split(",")) for row in main] == [49, 20]

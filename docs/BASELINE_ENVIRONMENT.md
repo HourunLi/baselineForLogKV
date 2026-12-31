@@ -215,7 +215,7 @@ docs/<METHOD>.md             # 方法细节、预算口径、排错与验证记�
 | 每节点进程数 | `MA_NUM_GPUS` → `NPROC_PER_NODE` → `LOCAL_WORLD_SIZE` → `torch.cuda.device_count()`；超过可见设备数时在启动 torchrun 前报错 |
 | 节点数 / rank | `MA_NUM_HOSTS`（缺省 `GROUP_WORLD_SIZE`、1）；`VC_TASK_INDEX`（缺省 `NODE_RANK`、`GROUP_RANK`、0） |
 | 主节点 | 有 `MA_VJ_NAME` 时为 `${MA_VJ_NAME}-${MA_TASK_NAME}-${MA_MASTER_INDEX:-0}.${MA_VJ_NAME}`，否则用 `MASTER_ADDR`；多节点禁止 localhost |
-| 端口 | `MASTER_PORT` 默认 6000，main 用 +1、NIAH 用 +2，可由 `EVAL_MASTER_PORT`、`NIAH_MASTER_PORT` 覆盖 |
+| 端口 | `MASTER_PORT` 默认 6000。多节点从 `EVAL_MASTER_PORT`（默认 `MASTER_PORT + 1`）起逐阶段递增。单机使用 `torchrun --standalone`。不使用 `NIAH_MASTER_PORT` |
 | 阶段 | 先 main 后 NIAH，各起一次 torchrun；main 失败即退出，不进入 NIAH |
 | 拒绝的参数 | `--suite`、`--tasks`、`--evaluation-config`、`--experiment-config`、`--print-config` |
 | 环境 | 默认 `source /home/ma-user/anaconda3/bin/activate torch218`；conda 激活后再 `set -u` |
