@@ -3,20 +3,52 @@ import os
 import subprocess
 import sys
 
+import pytest
 import torch
 import yaml
 
 from kvbench.budget import NAME
 
 
-def preview(*args):
+def preview_plan(*args):
     proc = subprocess.run(["bash", "majob.sh", f"configs/{NAME.lower()}_8b.yaml", *args, "--print-config"],
                           capture_output=True, text=True, env={**os.environ, "BASELINE_PYTHON": sys.executable})
-    assert proc.returncode == 0, proc.stderr
+    proc.check_returncode()
     plan = json.loads(proc.stdout)
     assert plan["weight_role"] == "base" and plan["checkpoint"] == plan["tokenizer"]
     assert plan["reference_config"]["protocol"] == "query_agnostic"
-    return plan["stages"]
+    return plan
+
+
+def preview(*args):
+    return preview_plan(*args)["stages"]
+
+
+def test_p3_256k_budgets():
+    targets = {40: 1648073088, 90: 2367266688, 170: 3517976448, 357: 5474874240, 680: 8061828480}
+    for bprime, target in targets.items():
+        plan = preview_plan("--p3-256k-bprime", str(bprime))
+        row, = plan["stages"]
+        assert plan["output"].endswith(f"/query_agnostic/base/p3_256k_b{bprime}")
+        assert row["folder"] == "long256k/niah"
+        assert row["benchmark"].split(",") == [
+            "niah_single_1", "niah_single_2", "niah_single_3", "niah_multikey_1", "niah_multikey_2",
+            "niah_multikey_3", "niah_multivalue", "niah_multiquery", "ruler_cwe", "ruler_fwe",
+        ]
+        assert row["lengths"] == [262144] and row["limit"] == 100
+        assert row["config_overrides"]["block_size"] == 263168 and row["suffix_reserve"] == 1024
+        assert row["config_overrides"]["rope_adjustments"]["factor"] == 8
+        assert row["p3_256k_bprime"] == bprime and row["kv_budget_source"] == f"p3_256k_b{bprime}"
+        assert row["kv_budget_bytes"] == target
+        assert row["kv_capacity_per_layer"] == target // 147456
+        assert row["projected_cache_bytes"] == row["kv_capacity_per_layer"] * 147456
+
+
+@pytest.mark.parametrize("conflict", ["--main", "--lengths=128k", "--suites=ppl"])
+def test_p3_rejects_stage_overrides(conflict):
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        preview("--p3-256k-bprime", "357", conflict)
+    assert error.value.returncode == 2
 
 
 def test_main_and_long():

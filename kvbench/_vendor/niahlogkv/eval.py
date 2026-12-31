@@ -396,7 +396,10 @@ def extract_results_to_csv(results: dict, benchmark: str, output_path: Path) -> 
     从 results 中提取各数据集的 acc 或 acc_norm 数值，输出为 CSV 文件。
     - HellaSwag 数据集：提取 acc_norm,none
     - 其他数据集：提取 acc,none
+    - 单长度 RULER 缺少 acc 时，提取该长度的分数
     """
+    from kvbench._vendor.niahlogkv.long_eval_plan import RULER
+
     csv_rows = []
     tasks = benchmark.split(",") if benchmark != "debug" else ["piqa"]
 
@@ -415,6 +418,10 @@ def extract_results_to_csv(results: dict, benchmark: str, output_path: Path) -> 
             metric_name = "acc"
 
         value = task_results.get(metric_key, None)
+        if value is None and task in RULER:
+            scores = [score for key, score in task_results.items() if re.fullmatch(r"[0-9]+,none", key)]
+            if len(scores) == 1:
+                value = scores[0]
 
         csv_rows.append({
             "dataset": task,

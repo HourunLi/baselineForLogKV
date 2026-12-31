@@ -10,6 +10,9 @@
 # 一次启动，先跑主评测，再跑 32K 到 1M 的全部长评
 bash majob.sh configs/kvzip_8b.yaml
 
+# 256K 单档预算，只跑 NIAH-8（含 S-1）、CWE 和 FWE。将 357 换为 40、90、170 或 680 可运行其余四档。
+bash majob.sh configs/kvzip_8b.yaml --p3-256k-bprime 357 --limit 100
+
 # 只运行 64K 和 128K
 bash majob.sh configs/kvzip_8b.yaml --lengths 64k,128k
 
@@ -19,6 +22,8 @@ bash majob.sh configs/kvzip_8b.yaml --main
 # 128K 每任务一条，验证真实权重、算子、显存和数据
 bash majob.sh configs/kvzip_8b.yaml --lengths 128k --limit 1 --output outputs/probe/KVzip
 ```
+
+五档入口按 LogKV P3 的常驻字节数匹配 KVzip 容量。B′ 为 40、90、170、357、680 时，目标依次为 1.535、2.205、3.276、5.099、7.508 GiB。每档输出位于各自的 `p3_256k_b{B′}/long256k/niah/` 目录。该入口固定长度和任务，不与 `--main`、`--lengths` 或 `--suites` 合用。
 
 默认共 14 个阶段。主评测先跑 49 个 main 入口（含常识推理、原版 LongBench 等）和 20 个 NIAH 入口，默认不限样本。随后依次跑 32K、64K、128K、256K、512K、1M，每档分长任务和 RULER 两个阶段，每任务默认最多 100 条。长评覆盖 BABILong、PPL、Books、Turns、LongBench v2、InfiniteBench 和 RULER。InfiniteBench 到 256K，RULER SQuAD 到 128K。与主评测重叠的 32K 任务分别保存，统计时避免重复计分。
 

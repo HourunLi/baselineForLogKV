@@ -17,7 +17,8 @@
     "Initialize H2O weights on meta, rebuild the original CPU RoPE, skip unused prefix logits and share causal next-token scores for identical single-token choice contexts.",
     "Repackage the above H2O evaluator as kvbench. Replace H2O with the local frozen attention adapter. Record request input digests, live slots, peak memory and reserved cache bytes. Expose context-only compression before multi-turn questions and teacher-forced continuations.",
     "Pin Base model and tokenizer per Ulysses A6@2f81f4bc. Reuse adjacent tokenized prompts, skip unscored single-label decode after dense prefill, record per-option digests and actual compressed reads, reuse device position IDs and avoid empty RoPE concatenations.",
-    "Adapt document boundaries, question isolation and request metadata from baselineForLogKV H2O@aa8197cead736b30e2350d8beed08700f14743e0. Preserve native main tasks, reserve the final conditioning token for perplexity and track reads for the first prediction."
+    "Adapt document boundaries, question isolation and request metadata from baselineForLogKV H2O@aa8197cead736b30e2350d8beed08700f14743e0. Preserve native main tasks, reserve the final conditioning token for perplexity and track reads for the first prediction.",
+    "Export a single measured RULER length to CSV when the standard accuracy metric is absent (baselineForLogKV snapKV@1597ff2)."
   ],
   "long_evaluation_reference": {
     "branch": "Ulysses",
