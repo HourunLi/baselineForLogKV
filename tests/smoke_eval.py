@@ -96,6 +96,13 @@ def on_cpu(self, *args, **kwargs):
 
 
 os.chdir(output)
+overwrite = os.getenv("EVAL_OVERWRITE") == "1"
+if overwrite:
+    report = output / "eval_results.json"
+    artifacts = [report, output / "eval_results_cache.json",
+                 *(report.with_suffix(s) for s in (".csv", ".inference_metrics.xlsx", ".kv_compression.csv"))]
+    for path in artifacts:
+        path.write_bytes(b"previous")
 with (
     patch.object(evaluator, "EVAL_TASKS_DIR", tasks),
     patch.object(evaluator, "_check_task_data"),  # All five tasks have local synthetic JSONL data.
@@ -106,7 +113,11 @@ with (
                    benchmark=row["benchmark"], config_overrides=row["config_overrides"], limit=1,
                    output_path=str(output), log_kv_alpha_exact_tokens=0, log_kv_gamma_cue_tokens=0)
 
-report, = output.glob("eval_results_[0-9]*.json")
+if overwrite:
+    assert all(path.read_bytes() not in (b"", b"previous") for path in artifacts)
+    assert not list(output.glob("eval_results_[0-9]*"))
+else:
+    report, = output.glob("eval_results_[0-9]*.json")
 payload = json.loads(report.read_text())
 result = payload["results"]
 assert set(result["results"]) == set(names)
