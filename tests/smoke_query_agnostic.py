@@ -101,13 +101,25 @@ def on_cpu(self, *args, **kwargs):
 
 
 os.chdir(output)
+overwrite = os.getenv("EVAL_OVERWRITE") == "1"
+if overwrite:
+    report = output / "eval_results.json"
+    artifacts = [report, output / "eval_results_cache.json",
+                 *(report.with_suffix(s) for s in (".csv", ".inference_metrics.xlsx", ".kv_compression.csv"))]
+    for path in artifacts:
+        path.write_bytes(b"previous")
 with patch.object(evaluator, "EVAL_TASKS_DIR", tasks), patch.object(evaluator, "_check_task_data"), patch.object(torch.cuda, "set_device"), \
         patch.object(evaluator.LogKVLM, "__init__", on_cpu):
     evaluator.main(checkpoint_dir=str(checkpoint), tokenizer_dir=str(checkpoint), arch_name="Qwen/Qwen3-8B-Base",
                    benchmark=row["benchmark"], config_overrides=row["config_overrides"], limit=1,
                    output_path=str(output), log_kv_alpha_exact_tokens=0, log_kv_gamma_cue_tokens=0)
 
-report, = output.glob("eval_results_[0-9]*.json")
+if overwrite:
+    assert all(path.read_bytes() not in (b"", b"previous") for path in artifacts)
+    assert not list(output.glob("eval_results_[0-9]*"))
+else:
+    report, = output.glob("eval_results_[0-9]*.json")
+    assert not (output / "eval_results.json").exists()
 payload = json.loads(report.read_text())
 result = payload["results"]
 assert set(result["results"]) == set(names)

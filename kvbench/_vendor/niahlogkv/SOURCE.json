@@ -20,7 +20,8 @@
     "Reuse the CentroidKV long-only launch path and private evaluator. Send document boundaries through rank-zero dispatch, keep whole-prompt token IDs, and freeze document KV before scoring or generation.",
     "Bound rank-zero request construction, Arrow materialization, tokenization and sample logging. Keep lm-eval 0.4.11 renderers, scoring and original JSON schemas. The 512K/1M RULER renderer streams equivalent rows under the original cache identity.",
     "Overlap one bounded CPU token batch with distributed inference. Skip unused final-layer outputs after KV updates. Elide unneeded Qwen offsets and Python token lists for equivalent long RULER length checks.",
-    "Export a single measured RULER length to CSV when the standard accuracy metric is absent."
+    "Export a single measured RULER length to CSV when the standard accuracy metric is absent.",
+    "Adapt opt-in fixed result filenames and companion cleanup from baselineForLogKV KVzip@eafe1aee3c0bb3216f1a9df424ee25887e9c49d7 (Apache-2.0, see LICENSE.md)."
   ],
   "long_evaluation_reference": {
     "branch": "Ulysses",

@@ -395,7 +395,7 @@ class SafeJSONEncoder(json.JSONEncoder):
         return super().default(obj)
 
 
-def extract_results_to_csv(results: dict, benchmark: str, output_path: Path) -> None:
+def extract_results_to_csv(results: dict, benchmark: str, output_path: Path, *, strict: bool = False) -> None:
     """
     从 results 中提取各数据集的 acc 或 acc_norm 数值，输出为 CSV 文件。
     - HellaSwag 数据集：提取 acc_norm,none
@@ -442,6 +442,8 @@ def extract_results_to_csv(results: dict, benchmark: str, output_path: Path) -> 
             writer.writerows(csv_rows)
         print(f"📊 CSV 结果已保存到: {csv_file}")
     except Exception as e:
+        if strict:
+            raise
         print(f"❌ 保存 CSV 失败: {e}")
 
 BASE = os.environ.get('BASELINE_HF_CACHE', os.environ.get('HF_HOME', '/home/ma-user/work/bucket-pangu-green/lihourun/data/hf_cache'))
@@ -2800,20 +2802,25 @@ def main(
                 }
 
                 base = Path(output_path).expanduser()
-                if base.suffix.lower() == ".json":
+                overwrite = os.getenv("EVAL_OVERWRITE") == "1"
+                if overwrite:
+                    output_file = base if base.suffix.lower() == ".json" else base / "eval_results.json"
+                elif base.suffix.lower() == ".json":
                     output_file = base.with_name(f"{base.stem}_{ts}{base.suffix}")
                 else:
                     output_file = base / f"eval_results_{ts}.json"
                 output_file.parent.mkdir(parents=True, exist_ok=True)
 
+                compression_csv = output_file.with_suffix(".kv_compression.csv")
                 if compression_samples:
-                    compression_csv = output_file.with_suffix(".kv_compression.csv")
                     columns = list(dict.fromkeys(key for row in compression_samples for key in row))
                     with open(compression_csv, "w", encoding="utf-8", newline="") as f:
                         writer = csv.DictWriter(f, fieldnames=columns)
                         writer.writeheader()
                         writer.writerows(compression_samples)
                     print(f"📊 KV 槽位压缩明细已保存至 {compression_csv}")
+                elif overwrite:
+                    compression_csv.unlink(missing_ok=True)
 
                 with open(output_file, "w", encoding="utf-8") as f:
                     json.dump(json_output, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
@@ -2849,10 +2856,12 @@ def main(
                             ppl_df.to_excel(writer, sheet_name="loglikelihood", index=False)
                     print(f"📊 推理时延指标已保存至 {inference_xlsx}")
                 except Exception as e:
+                    if overwrite:
+                        inference_xlsx.unlink(missing_ok=True)
                     print(f"⚠️ 推理时延 xlsx 保存失败: {e}")
 
                 # 🌟 第五步：生成 CSV 结果文件
-                extract_results_to_csv(results, benchmark, output_file)
+                extract_results_to_csv(results, benchmark, output_file, strict=overwrite)
                 _host_memory("after result serialization")
 
         eval_done = True

@@ -10,6 +10,8 @@ bash majob.sh configs/h2o_8b.yaml
 
 使用原始 Qwen3-8B-Base 与配套 tokenizer，免训练。加 `--print-config` 可核对权重、任务、各层容量和预算。结果在 `outputs/H2O/query_agnostic/base/`。默认每个任务最多 100 条，缺数据或识别不到问题边界时停止。
 
+默认结果文件名带时间戳。设置 `EVAL_OVERWRITE=1` 后，每个阶段直接覆盖该目录下的 `eval_results.json` 和配套的 CSV、XLSX 文件。若本轮没有压缩记录或 XLSX 写入失败，会移除对应的旧文件。
+
 只跑 32K、64K、128K、256K、512K、1M 的长评。每档的 `long*/main` 包含 BABILong、长文 PPL、Books 各曲线点、四轮 NIAH、LongBench v2 和支持到 256K 的 InfiniteBench。`long*/niah` 跑 RULER，SQuAD 至 128K，后续各档 12 项。共 12 个阶段，独立 main 主评测关闭。
 
 ### 长评的主机内存
