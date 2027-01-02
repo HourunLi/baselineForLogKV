@@ -31,8 +31,10 @@ ULYSSES_BYTES = {
 # Ulysses@37df00c P3 K24/P2048, excluding shared RoPE, all 36 Qwen3-8B layers.
 P3_BYTES = {
     33792: 3_233_008_512,
+    66560: 3_984_425_856,
     132096: 4_731_709_824,
     263168: 5_474_874_240,
+    525312: 6_222_144_384,
     1049600: 6_222_144_384,
 }
 PUBLISHED = HConfig(hidden_size=1536, num_heads=48, num_hidden_layers=21, vocab_size=32000,

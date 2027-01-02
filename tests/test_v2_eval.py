@@ -99,6 +99,7 @@ def test_v2_handoff_and_scoring(tmp_path, report, monkeypatch):
 @pytest.mark.parametrize("name,output,indices,windows,counts", [
     ("lla_8b_v2_3", "out/v2-p3", (0, 3, 5), (33792, 263168, 1049600), [19, 18, 17]),
     ("lla_8b_v2_4", "out/v2-p3-4", (0, 2, 3, 5), (33792, 132096, 263168, 1049600), [19, 19, 18, 17]),
+    ("lla_8b_v2_64k_512k", "out/v2-p3-64k-512k", (1, 4), (66560, 525312), [19, 17]),
 ])
 def test_v2_lengths_have_the_same_tasks_as_v1(tmp_path, name, output, indices, windows, counts):
     env = dict(os.environ, PATH=f"{Path(sys.executable).parent}:{os.environ['PATH']}",
@@ -120,7 +121,9 @@ def test_v2_lengths_have_the_same_tasks_as_v1(tmp_path, name, output, indices, w
     assert [len(main.split(",")) + len(ruler.split(",")) for _, _, main, ruler, _ in stages] == counts
     budgets = [json.loads(line) for line in log.splitlines() if line.startswith("{")]
     assert len(budgets) == len(windows)
+    assert budget.P3_BYTES[66560] == 3_984_425_856
     assert budget.P3_BYTES[132096] == 4_731_709_824
+    assert budget.P3_BYTES[525312] == 6_222_144_384
     for window, plan in zip(windows, budgets):
         cache = MixerCache(replace(budget.QWEN8B, block_size=window, v2=True), 1, "meta", torch.bfloat16)
         measured = 36 * sum(buf.nbytes for buf in cache.buffers())

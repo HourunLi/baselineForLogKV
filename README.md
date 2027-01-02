@@ -24,6 +24,12 @@ bash majob.sh configs/lla_8b_v2_train.yaml
 bash majob.sh configs/lla_8b_v2_4.yaml
 ```
 
+只补跑 64K 和 512K 时，使用同一份 V2 CPT 导出。
+
+```bash
+bash majob.sh configs/lla_8b_v2_64k_512k.yaml
+```
+
 所有命令沿用 torch218、原有离线路径与数据。正式训练与评测命令均支持追加 `--print-config` 预览。训练命令追加 `--preflight` 可只检查输入文件和容量，正式训练和 smoke 都会自动执行这一步。评测命令追加 `--preflight` 可预检评测权重和离线环境。原版 825M 和旧 8B 入口独立保留。
 
 ### 训练配方
@@ -89,19 +95,23 @@ Smoke 在 rank 0 逐步打印 `[smoke] stage=...`。计时从读取批次到参�
 python -m lla_bench.bench_triton
 ```
 
-### 四档与三档长评
+### V2 长评任务和预算
 
 四档长评覆盖 RULER、BABILong、文档 PPL、书籍 PPL、Turns、LongBench2 和 InfiniteBench，每个任务上限 100 条。`ruler_qa_squad` 最高跑到 128K，InfiniteBench 最高跑到 256K。32K、128K、256K、1M 分别有 19、19、18、17 个任务入口，共 73 个，结果默认写至 `results/qwen8b-hattention/v2-p3-4`。
 
-只需原有 32K、256K、1M 三档时，仍可运行 `bash majob.sh configs/lla_8b_v2_3.yaml`，结果默认写至 `results/qwen8b-hattention/v2-p3`。两套配置沿用相同的样本、提示、生成和评分设置，只接受通过 V2 完整训练记录和权重校验的导出，不启动训练或独立 main 评测。
+64K 和 512K 补评覆盖各自支持的全部任务，分别有 19 和 17 个入口，每个任务上限 100 条。结果默认写至 `results/qwen8b-hattention/v2-p3-64k-512k`。
+
+只需原有 32K、256K、1M 三档时，仍可运行 `bash majob.sh configs/lla_8b_v2_3.yaml`，结果默认写至 `results/qwen8b-hattention/v2-p3`。三套配置沿用相同的样本、提示、生成和评分设置，只接受通过 V2 完整训练记录和权重校验的导出，不启动训练或独立 main 评测。
 
 模型训练 16 个读出层级，超出训练长度时重复最后一级读出参数。实际常驻矩阵与卷积历史按分配字节统计，以 Ulysses P3 K24/P2048 为上限，不扩容凑满预算。
 
 | 评测长度 | 含生成余量的窗口 | P3 上限（字节） | V2 按几何尺寸计算（字节） |
 | --- | ---: | ---: | ---: |
 | 32K | 33,792 | 3,233,008,512 | 1,209,729,024 |
+| 64K | 66,560 | 3,984,425,856 | 1,285,226,496 |
 | 128K | 132,096 | 4,731,709,824 | 1,360,723,968 |
 | 256K | 263,168 | 5,474,874,240 | 1,436,221,440 |
+| 512K | 525,312 | 6,222,144,384 | 1,511,718,912 |
 | 1M | 1,049,600 | 6,222,144,384 | 1,587,216,384 |
 
 ## 作者发布的 825M 权重与三档长评

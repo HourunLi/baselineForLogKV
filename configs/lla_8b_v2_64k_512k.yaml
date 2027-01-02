@@ -1,0 +1,3 @@
+config: lla_8b_v2_3.yaml
+eval_lengths: [64k, 512k]
+output_path: ${LLA_OUTPUT_DIR:-results/qwen8b-hattention}/v2-p3-64k-512k
