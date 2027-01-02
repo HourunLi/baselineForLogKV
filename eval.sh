@@ -16,7 +16,7 @@ if [[ ${1:-} == --print-config ]]; then
     shift
 fi
 CONFIG_FILE=${1:-configs/infini_eval.yaml}
-if [[ ${CONFIG_FILE} == configs/infini_[34].yaml ]]; then
+if [[ ${CONFIG_FILE} == configs/infini_[34].yaml || ${CONFIG_FILE} == configs/infini_64k_512k.yaml ]]; then
     export INFINI_ULYSSES=pre-rope
     unset LIMIT LONG_EVAL_LIMIT EVAL_LENGTHS RULER_LONG_SAMPLES EVAL_MAIN EVAL_SUITES
     export NIAH_ONLY=0 YARN_MODE=per_length RULER_SSL_NO_VERIFY=0
@@ -63,6 +63,8 @@ if mode:
     output_name = P3 if pre_rope else ULYSSES
     if sys.argv[1] == "configs/infini_4.yaml":
         output_name += "-4"
+    elif sys.argv[1] == "configs/infini_64k_512k.yaml":
+        output_name += "-64k-512k"
     cfg["output_path"] = Path(os.getenv("INFINI_OUTPUT_DIR") or folder.parent / "evaluate") / output_name
     windows = [LENGTHS[name] + MARGIN for name in cfg["eval_lengths"]] if mode != "main" else [32768]
     emit("BUDGET_PREVIEW", "\n".join(json.dumps(ulysses_budget(w, pre_rope=pre_rope)) for w in windows))

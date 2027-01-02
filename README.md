@@ -1,8 +1,8 @@
 # Infini-Attention × Qwen3-8B-Base
 
-本分支在原始 Qwen3-8B-Base 上训练 GQA Infini-Attention。新版修正压缩记忆的位置编码，使用独立的训练目录，提供三档和四档长测入口。旧命令和旧 CPT 保持原有计算。
+本分支在原始 Qwen3-8B-Base 上训练 GQA Infini-Attention。新版修正压缩记忆的位置编码，使用独立的训练目录，提供三档和四档长测入口，也可单独补评 64K 和 512K。旧命令和旧 CPT 保持原有计算。
 
-## 新版训练和 32K、128K、256K、1M 长测
+## 新版训练和长测
 
 已有原始 Hugging Face 模型、ProLong 和评测数据时，在 ModelArts 的 torch218 环境分两个作业执行，每节点一次。第一个作业预检、准备数据、训练并导出。等它成功后再提交第二个纯评测作业。
 
@@ -10,13 +10,19 @@
 bash majob.sh configs/infini_cpt_v2.yaml
 ```
 
-已有完整的 V2 CPT 时，只需运行四档长测。
+已有完整的 V2 CPT 时，可直接运行四档长测。
 
 ```bash
 bash majob.sh configs/infini_4.yaml
 ```
 
 四档分别跑 19、19、18、17 个任务入口，共 73 个，结果写入 `evaluate/ulysses-p3-k24-p2048-pre-rope-4/`。如只需原来的 32K、256K、1M 三档，仍可运行 `bash majob.sh configs/infini_3.yaml`，共 54 个入口，输出目录不变。
+
+只补评 64K 和 512K 时，复用同一份 V2 CPT，每节点运行一次以下命令。两档分别跑 19 和 17 个任务入口，结果单独写入 `evaluate/ulysses-p3-k24-p2048-pre-rope-64k-512k/`。
+
+```bash
+bash majob.sh configs/infini_64k_512k.yaml
+```
 
 每个节点启动时在本地 `/tmp/infini-pyc.*` 创建独立的 Python 字节码缓存。该次启动的各阶段和本机各 rank 共用它，退出时清理。遇到共享目录中损坏的 `.pyc` 时无需手动删除。
 
@@ -42,15 +48,17 @@ bash majob.sh configs/infini_cpt_v2.yaml --resume /home/ma-user/work/bucket-pang
 
 评测只自动选择 `pre-rope/*/cpt` 中唯一完整的新版正式导出。多个候选时用 `INFINI_CHECKPOINT_DIR` 指定完整的 `cpt` 目录。旧 CPT、试跑、半程分片或文件哈希不匹配均不能用作新正式导出。
 
-两套长测均覆盖 RULER、BABILong、普通 PPL、书籍 PPL、Turns、LongBench2 和 InfiniteBench，每任务上限 100，不执行独立 main 评测。`ruler_qa_squad` 最高跑到 128K，InfiniteBench 最高跑到 256K。普通 PPL 和书籍 PPL 路径同下方 Ulysses 长测。可加 `--print-config` 或 `--preflight` 检查。
+三套长测均覆盖 RULER、BABILong、普通 PPL、书籍 PPL、Turns、LongBench2 和 InfiniteBench，每任务上限 100，不执行独立 main 评测。`ruler_qa_squad` 最高跑到 128K，InfiniteBench 最高跑到 256K。普通 PPL 和书籍 PPL 路径同下方 Ulysses 长测。可加 `--print-config` 或 `--preflight` 检查。
 
 推理保留训练时的 2,048-token 分段。按 [Ulysses P3](https://github.com/HourunLi/LogKV/tree/37df00c50e0e1e0a1cf651f889c20cdbd7e11210) 的单序列常驻字节作上限。每档报告实际分配和峰值，单独给出满窗口 BF16 KV 压缩倍数。原生缓存低于上限。
 
 | 长度 | P3 上限（B） | Infini 常驻（B） | 满窗口压缩率 |
 |---|---:|---:|---:|
 | 32K + 1,024 | 3,233,008,512 | 321,011,712 | 15.52× |
+| 64K + 1,024 | 3,984,425,856 | 321,011,712 | 30.57× |
 | 128K + 1,024 | 4,731,709,824 | 321,011,712 | 60.68× |
 | 256K + 1,024 | 5,474,874,240 | 321,011,712 | 120.89× |
+| 512K + 1,024 | 6,222,144,384 | 321,011,712 | 241.30× |
 | 1M + 1,024 | 6,222,144,384 | 321,011,712 | 482.13× |
 
 ### A800 上的融合注意力

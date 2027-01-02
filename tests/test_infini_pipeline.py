@@ -10,10 +10,11 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize("mode", ["long", "main", "v2", "four"])
+@pytest.mark.parametrize("mode", ["long", "main", "v2", "four", "64k_512k"])
 def test_ulysses_preview(tmp_path, mode):
     repo = Path(__file__).resolve().parents[1]
-    config = {"v2": "configs/infini_3.yaml", "four": "configs/infini_4.yaml"}.get(mode, "configs/infini_eval.yaml")
+    presets = {"v2": "3", "four": "4", "64k_512k": "64k_512k"}
+    config = f"configs/infini_{presets.get(mode, 'eval')}.yaml"
     for name in ("majob.sh", "eval.sh", config):
         (tmp_path / name).parent.mkdir(exist_ok=True)
         shutil.copy(repo / name, tmp_path / name)
@@ -24,7 +25,7 @@ def test_ulysses_preview(tmp_path, mode):
     env = dict(os.environ, PYTHONPATH=pythonpath, TEST_PYTHON=sys.executable, EVAL_MAIN="1",
                EVAL_LENGTHS="512k", EVAL_SUITES="books", LIMIT="1", NIAH_ONLY="1",
                YARN_MODE="fixed", LONG_PPL_DOCS="1", INFINI_OUTPUT_DIR=str(tmp_path))
-    args = [config] if mode in ("v2", "four") else ["eval", "--ulysses", mode]
+    args = [config] if mode in presets else ["eval", "--ulysses", mode]
     lines = subprocess.check_output(["bash", "majob.sh", *args, "--print-config"],
                                     cwd=tmp_path, env=env, text=True).splitlines()
     budgets = [json.loads(row) for row in lines if row.startswith('{"budget_source"')]
@@ -38,13 +39,17 @@ def test_ulysses_preview(tmp_path, mode):
             assert len(passes) == 6 and sum(counts) == 109
         else:
             p3 = "ulysses-p3-k24-p2048-pre-rope"
-            output = p3 + "-4" if mode == "four" else p3
+            output = p3 + {"v2": "", "four": "-4", "64k_512k": "-64k-512k"}[mode]
             assert f"Results: {tmp_path / output}" in lines
             assert ("Long-context passes (YARN_MODE=per_length, EVAL_SUITES=ruler,babilong,ppl,books,turns,"
                     "longbench2,infinitebench, main line first: 0):") in lines
             expected = [(32768, 3233008512, 19), (262144, 5474874240, 18), (1048576, 6222144384, 17)]
             if mode == "four":
                 expected.insert(1, (131072, 4731709824, 19))
+            elif mode == "64k_512k":
+                expected = [(65536, 3984425856, 19), (524288, 6222144384, 17)]
+                assert [json.loads(row[1])["rope_adjustments"]["factor"] for row in passes] == [2, 16]
+                assert [len(row[4].split(",")) for row in passes] == [13, 12]
             assert [json.loads(row[2]) for row in passes] == [[length] for length, _, _ in expected]
             assert [b["dense_reference_window_tokens"] for b in budgets] == [length + 1024 for length, _, _ in expected]
             assert [b["reference_logkv_bytes"] for b in budgets] == [size for _, size, _ in expected]
