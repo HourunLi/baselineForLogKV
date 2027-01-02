@@ -391,6 +391,16 @@ def run_evaluation(evaluator, kwargs, backend, contract, options=None, budget_re
         if resolved is not None:
             result["resolved_eval"] = resolved
         path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        if os.getenv("EVAL_OVERWRITE") == "1":
+            # Publish only after verifying and annotating this run's new report.
+            target = output / "eval_results.json"
+            for suffix in (".csv", ".inference_metrics.xlsx", ".kv_compression.csv"):
+                source, dest = path.with_suffix(suffix), target.with_suffix(suffix)
+                if source.exists():
+                    source.replace(dest)
+                else:
+                    dest.unlink(missing_ok=True)  # Don't leave a previous run's optional report.
+            path = path.replace(target)
         print(f"Annotated {path}")
 
 

@@ -417,6 +417,8 @@ def extract_results_to_csv(results: dict, benchmark: str, output_path: Path) -> 
         print(f"📊 CSV 结果已保存到: {csv_file}")
     except Exception as e:
         print(f"❌ 保存 CSV 失败: {e}")
+        if os.getenv("EVAL_OVERWRITE") == "1":
+            raise
 
 BASE = os.environ.get('CHUNKKV_HF_CACHE', os.environ.get('HF_HOME', '/home/ma-user/work/bucket-pangu-green/lihourun/data/hf_cache'))
 os.environ['HF_HOME'] = BASE
@@ -2795,6 +2797,8 @@ def main(
                     print(f"📊 推理时延指标已保存至 {inference_xlsx}")
                 except Exception as e:
                     print(f"⚠️ 推理时延 xlsx 保存失败: {e}")
+                    if os.getenv("EVAL_OVERWRITE") == "1":
+                        inference_xlsx.unlink(missing_ok=True)
 
                 # 🌟 第五步：生成 CSV 结果文件
                 extract_results_to_csv(results, benchmark, output_file)

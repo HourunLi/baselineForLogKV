@@ -355,3 +355,38 @@ def test_environment_check_follows_code_and_cache_requirements(monkeypatch, vers
     else:
         with pytest.raises(RuntimeError, match=message.replace(".", r"\.")):
             runner.check_environment()
+
+
+def test_overwrite_publishes_only_fresh_annotated_results(tmp_path, monkeypatch, datasets_cache):
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("EVAL_OVERWRITE", "1")
+    monkeypatch.setattr(runner, "install_chunkkv_adapter", lambda *args: None)
+    output = tmp_path / "results"
+    kwargs = dict(output_path=str(output), tokenizer_dir="base", config_overrides={"block_size": 66560})
+
+    def main(**kwargs):
+        path = Path("eval_results_20261013_000000.json")
+        path.write_text(json.dumps({"results": {"run": run}}))
+        Path("eval_results_cache.json").write_text(run)
+        if run == "no-reports":
+            return
+        for suffix in (".csv", ".inference_metrics.xlsx", ".kv_compression.csv"):
+            path.with_suffix(suffix).write_text(run)
+
+    evaluator = SimpleNamespace(main=main, __file__=str(tmp_path / "runtime/eval.py"))
+    for run in ("first", "second"):
+        runner.run_evaluation(evaluator, kwargs, "chunkkv", {"run": run}, resolved={"run": run})
+        result = json.loads((output / "eval_results.json").read_text())
+        assert result["results"] == result["comparison_contract"] == result["resolved_eval"] == {"run": run}
+        assert not list(output.glob("eval_results_[0-9]*"))
+        for suffix in (".csv", ".inference_metrics.xlsx", ".kv_compression.csv", "_cache.json"):
+            assert (output / f"eval_results{suffix}").read_text() == run
+
+    run = "no-reports"
+    runner.run_evaluation(evaluator, kwargs, "chunkkv", {"run": run})
+    assert {p.name for p in output.iterdir()} == {"eval_results.json", "eval_results_cache.json"}
+    result = json.loads((output / "eval_results.json").read_text())
+    evaluator.main = lambda **kwargs: None
+    with pytest.raises(RuntimeError, match="one new evaluation result"):
+        runner.run_evaluation(evaluator, kwargs, "chunkkv", {"run": "failed"})
+    assert json.loads((output / "eval_results.json").read_text()) == result

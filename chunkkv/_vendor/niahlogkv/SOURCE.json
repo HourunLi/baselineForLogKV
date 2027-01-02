@@ -11,7 +11,8 @@
     "Report the same dense KV denominator for reference and full attention backends",
     "Resolve legacy LitGPT prompt style paths within the bundled package",
     "Label the ChunkKV adapter correctly and skip the dense-only 256K path",
-    "Export a single measured RULER length to CSV when the standard accuracy metric is absent."
+    "Export a single measured RULER length to CSV when the standard accuracy metric is absent.",
+    "In overwrite mode, propagate CSV errors and discard incomplete optional XLSX files before publication."
   ],
   "query_agnostic_reference": {
     "repository": "https://github.com/HourunLi/baselineForLogKV",
