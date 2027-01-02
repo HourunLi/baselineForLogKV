@@ -8,6 +8,7 @@ samples per task, and the method settings default to ``configs/chunkkv/qwen3_1.7
 
 import argparse
 import ast
+from contextlib import nullcontext
 from datetime import datetime
 import importlib.metadata
 import importlib.util
@@ -17,9 +18,11 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import traceback
 
 import yaml
@@ -324,17 +327,53 @@ def run_evaluation(evaluator, kwargs, backend, contract, options=None, budget_re
                    include_path=None):
     """Keep reference main's lifecycle/output, then attach baseline-owned provenance."""
     output = Path(kwargs["output_path"]).resolve()
-    kwargs = {**kwargs, "output_path": str(output)}
     root = Path(evaluator.__file__).parent.resolve()
     if output.is_relative_to(root):
         raise ValueError("Evaluation outputs must be outside the bundled runtime directory")
     output.mkdir(parents=True, exist_ok=True)
     is_main = int(os.environ.get("RANK", "0")) == 0
-    before = set(output.glob("eval_results_[0-9]*.json")) if is_main else set()
     if backend == "chunkkv":
         install_chunkkv_adapter(evaluator, options)
     if include_path is not None:
         install_long_tasks(evaluator, include_path)
+    # Object-storage mounts may allow writes but reject renames. Stage reports locally on rank zero.
+    overwrite = is_main and os.getenv("EVAL_OVERWRITE") == "1"
+    with TemporaryDirectory() if overwrite else nullcontext(output) as directory:
+        path = _run_reference(evaluator, kwargs, output, Path(directory), is_main)
+        if not is_main:
+            return
+        result = json.loads(path.read_text())
+        if not isinstance(result.get("results"), dict):
+            raise RuntimeError("Reference evaluator did not save structured task results")
+        if backend != "logkv":
+            # LogKV method fields describe a different cache; ChunkKV's budget is in cache_budget.
+            result = {k: v for k, v in result.items() if not k.startswith("log_kv_") and k != "swa_window_size"}
+        result.update(model_backend=backend, comparison_contract=contract,
+                      tokenizer_dir=kwargs["tokenizer_dir"],
+                      max_seq_length=kwargs["config_overrides"]["block_size"])
+        if backend == "dense":
+            result["log_kv_dense_mode"] = True
+        if budget_reference:
+            result["chunkkv_budget_reference"] = budget_reference
+        if resolved is not None:
+            result["resolved_eval"] = resolved
+        report = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+        if overwrite:
+            target = output / "eval_results.json"
+            for suffix in (".csv", ".inference_metrics.xlsx", ".kv_compression.csv"):
+                source, dest = path.with_suffix(suffix), target.with_suffix(suffix)
+                if source.exists():
+                    shutil.copyfile(source, dest)
+                else:
+                    dest.unlink(missing_ok=True)  # Don't leave a previous run's optional report.
+            path = target
+        path.write_text(report)
+        print(f"Annotated {path}")
+
+
+def _run_reference(evaluator, kwargs, output, reports, is_main):
+    kwargs = {**kwargs, "output_path": str(reports)}
+    before = set(reports.glob("eval_results_[0-9]*.json")) if is_main else set()
     import datasets
 
     # map/filter caches otherwise share a filename across ranks on the mounted cache.
@@ -371,37 +410,11 @@ def run_evaluation(evaluator, kwargs, backend, contract, options=None, budget_re
         if caching_enabled:
             datasets.enable_caching()
     if is_main:
-        created = set(output.glob("eval_results_[0-9]*.json")) - before
+        created = set(reports.glob("eval_results_[0-9]*.json")) - before
         if len(created) != 1:
             raise RuntimeError("Expected one new evaluation result; refusing to annotate missing or old results")
         path, = created
-        result = json.loads(path.read_text())
-        if not isinstance(result.get("results"), dict):
-            raise RuntimeError("Reference evaluator did not save structured task results")
-        if backend != "logkv":
-            # LogKV method fields describe a different cache; ChunkKV's budget is in cache_budget.
-            result = {k: v for k, v in result.items() if not k.startswith("log_kv_") and k != "swa_window_size"}
-        result.update(model_backend=backend, comparison_contract=contract,
-                      tokenizer_dir=kwargs["tokenizer_dir"],
-                      max_seq_length=kwargs["config_overrides"]["block_size"])
-        if backend == "dense":
-            result["log_kv_dense_mode"] = True
-        if budget_reference:
-            result["chunkkv_budget_reference"] = budget_reference
-        if resolved is not None:
-            result["resolved_eval"] = resolved
-        path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-        if os.getenv("EVAL_OVERWRITE") == "1":
-            # Publish only after verifying and annotating this run's new report.
-            target = output / "eval_results.json"
-            for suffix in (".csv", ".inference_metrics.xlsx", ".kv_compression.csv"):
-                source, dest = path.with_suffix(suffix), target.with_suffix(suffix)
-                if source.exists():
-                    source.replace(dest)
-                else:
-                    dest.unlink(missing_ok=True)  # Don't leave a previous run's optional report.
-            path = path.replace(target)
-        print(f"Annotated {path}")
+        return path
 
 
 def main():

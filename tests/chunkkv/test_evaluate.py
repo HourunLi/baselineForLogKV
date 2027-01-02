@@ -362,10 +362,20 @@ def test_overwrite_publishes_only_fresh_annotated_results(tmp_path, monkeypatch,
     monkeypatch.setenv("EVAL_OVERWRITE", "1")
     monkeypatch.setattr(runner, "install_chunkkv_adapter", lambda *args: None)
     output = tmp_path / "results"
+    output.mkdir()
+    old = output / "eval_results_20261013_000000.json"
+    old.write_text("historical report")
+
+    def reject_rename(*args, **kwargs):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "rename", reject_rename)
+    monkeypatch.setattr(os, "replace", reject_rename)
     kwargs = dict(output_path=str(output), tokenizer_dir="base", config_overrides={"block_size": 66560})
 
     def main(**kwargs):
-        path = Path("eval_results_20261013_000000.json")
+        path = Path(kwargs["output_path"]) / old.name
+        assert path.parent != output
         path.write_text(json.dumps({"results": {"run": run}}))
         Path("eval_results_cache.json").write_text(run)
         if run == "no-reports":
@@ -378,13 +388,20 @@ def test_overwrite_publishes_only_fresh_annotated_results(tmp_path, monkeypatch,
         runner.run_evaluation(evaluator, kwargs, "chunkkv", {"run": run}, resolved={"run": run})
         result = json.loads((output / "eval_results.json").read_text())
         assert result["results"] == result["comparison_contract"] == result["resolved_eval"] == {"run": run}
-        assert not list(output.glob("eval_results_[0-9]*"))
+        assert list(output.glob("eval_results_[0-9]*")) == [old]
+        assert old.read_text() == "historical report"
         for suffix in (".csv", ".inference_metrics.xlsx", ".kv_compression.csv", "_cache.json"):
             assert (output / f"eval_results{suffix}").read_text() == run
 
+    published = {p: p.read_bytes() for p in output.glob("eval_results.*")}
+    run = "invalid-metadata"
+    with pytest.raises(TypeError, match="not JSON serializable"):
+        runner.run_evaluation(evaluator, kwargs, "chunkkv", {"run": object()})
+    assert len(published) == 4 and all(p.read_bytes() == data for p, data in published.items())
+
     run = "no-reports"
     runner.run_evaluation(evaluator, kwargs, "chunkkv", {"run": run})
-    assert {p.name for p in output.iterdir()} == {"eval_results.json", "eval_results_cache.json"}
+    assert {p.name for p in output.iterdir()} == {"eval_results.json", "eval_results_cache.json", old.name}
     result = json.loads((output / "eval_results.json").read_text())
     evaluator.main = lambda **kwargs: None
     with pytest.raises(RuntimeError, match="one new evaluation result"):
